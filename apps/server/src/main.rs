@@ -33,7 +33,7 @@ use cob_server_protocol::{
     DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, ProtocolError, ServerMessage, write_message,
 };
 use cobdeck_server::state::{LockError, ServerLock, StateLayout};
-use cobdeck_server::{ServerConfig, transport};
+use cobdeck_server::{ServerConfig, server_host_home, transport};
 
 const USAGE: &str = "\
 cobdeck-server — remote workspace server for CobDeck
@@ -272,7 +272,9 @@ fn server_config(args: &Args) -> ServerConfig {
 }
 
 fn build_core(args: &Args, layout: &StateLayout) -> Core {
-    let mut core = Core::new().with_agents_dir(layout.agents_dir());
+    let mut core = Core::new()
+        .with_agents_dir(layout.agents_dir())
+        .with_home_dir(server_host_home());
     if let Some(ms) = args.upload_progress_ms {
         core = core.with_upload_progress_interval(Duration::from_millis(ms));
     }
@@ -515,5 +517,22 @@ mod tests {
     fn usage_documents_daemon_and_attach() {
         assert!(USAGE.contains("--daemon"));
         assert!(USAGE.contains("--attach"));
+    }
+
+    #[test]
+    fn build_core_reports_the_resolved_server_home() {
+        let args = parse(&["--stdio"]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StateLayout::new(dir.path());
+        let core = build_core(&args, &layout);
+        let value = core
+            .call(
+                cob_server_protocol::METHOD_HOST_INFO,
+                &serde_json::json!({}),
+            )
+            .unwrap();
+        let info: cob_server_protocol::HostInfoResult = serde_json::from_value(value).unwrap();
+        assert!(!info.home.is_empty());
+        assert_eq!(info.home, server_host_home().display().to_string());
     }
 }

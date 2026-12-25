@@ -6,9 +6,10 @@
 //! queue, so it can replace the previous snapshot atomically.
 
 use cob_server_protocol::{
-    AgentChangedEnvelope, AgentListResult, AgentRespondParams, AgentRespondResult, AgentSnapshot,
-    AgentSnapshotParams, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN,
-    METHOD_AGENT_SNAPSHOT, OperationResult, SessionInput, TOPIC_AGENT_CHANGED,
+    AgentChangedEnvelope, AgentDiscoveryResult, AgentListResult, AgentRespondParams,
+    AgentRespondResult, AgentSnapshot, AgentSnapshotParams, METHOD_AGENT_DISCOVER,
+    METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN, METHOD_AGENT_SNAPSHOT,
+    OperationResult, SessionInput, TOPIC_AGENT_CHANGED,
 };
 use tokio::sync::mpsc;
 
@@ -52,6 +53,15 @@ impl Client {
             },
         )
         .await
+    }
+
+    /// `agent.discover` RPC: local agent discovery on the server host in
+    /// registry order.
+    pub async fn agent_discover(&self) -> Result<AgentDiscoveryResult, ClientError> {
+        let value = self
+            .request(METHOD_AGENT_DISCOVER, serde_json::json!({}))
+            .await?;
+        decode_result(METHOD_AGENT_DISCOVER, value)
     }
 
     /// `agent.seen` RPC: acknowledge the session's `finished_unread` latch.

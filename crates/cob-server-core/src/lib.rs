@@ -13,6 +13,7 @@ mod agents;
 mod error;
 mod files;
 mod git;
+mod host;
 mod search;
 mod sessions;
 mod transfer;

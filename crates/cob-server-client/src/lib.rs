@@ -37,8 +37,10 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 mod agent;
+mod host;
 mod session;
 pub use agent::*;
+pub use host::*;
 pub use session::*;
 
 /// Default deadline for one RPC request.
@@ -1126,19 +1128,21 @@ async fn read_frame_async<R: AsyncBufRead + Unpin>(
 mod tests {
     use super::*;
     use cob_server_protocol::{
-        AgentChangedEnvelope, AgentIdentity, AgentListResult, AgentRespondResult, AgentSnapshot,
-        AgentStatusDto, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN,
-        METHOD_AGENT_SNAPSHOT, METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
-        METHOD_SESSION_CREATE, METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_LIST,
-        METHOD_SESSION_RESIZE, METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT,
-        OperationResult, PendingInteraction, ProgramStateDto, ProgramStatusRecord,
-        SessionAckParams, SessionAttachMode, SessionAttachParams, SessionAttachResult,
-        SessionCreateParams, SessionCreateResult, SessionDetachParams, SessionEventDto,
-        SessionEventEnvelope, SessionInfo, SessionInput, SessionInputParams, SessionListResult,
-        SessionResizeParams, SessionSetPaletteParams, TOPIC_AGENT_CHANGED, TOPIC_FILES_CHANGED,
-        TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA, TOPIC_TERMINAL_SNAPSHOT, TerminalDeltaEnvelope,
-        TerminalFrame, TerminalFrameDelta, TerminalPalette, TerminalSnapshotEnvelope,
-        TerminalSnapshotParams, TerminalSnapshotResult,
+        AgentChangedEnvelope, AgentDiscoveryEntry, AgentDiscoveryResult, AgentHealthDto,
+        AgentIdentity, AgentListResult, AgentRespondResult, AgentSnapshot, AgentStatusDto,
+        HostDirEntry, HostDirResult, HostInfoResult, HostListDirsResult, METHOD_AGENT_DISCOVER,
+        METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN, METHOD_AGENT_SNAPSHOT,
+        METHOD_HOST_CANONICAL_DIR, METHOD_HOST_INFO, METHOD_HOST_LIST_DIRS, METHOD_SESSION_ACK,
+        METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE, METHOD_SESSION_DETACH,
+        METHOD_SESSION_INPUT, METHOD_SESSION_LIST, METHOD_SESSION_RESIZE,
+        METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, OperationResult, PendingInteraction,
+        ProgramStateDto, ProgramStatusRecord, SessionAckParams, SessionAttachMode,
+        SessionAttachParams, SessionAttachResult, SessionCreateParams, SessionCreateResult,
+        SessionDetachParams, SessionEventDto, SessionEventEnvelope, SessionInfo, SessionInput,
+        SessionInputParams, SessionListResult, SessionResizeParams, SessionSetPaletteParams,
+        TOPIC_AGENT_CHANGED, TOPIC_FILES_CHANGED, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA,
+        TOPIC_TERMINAL_SNAPSHOT, TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta,
+        TerminalPalette, TerminalSnapshotEnvelope, TerminalSnapshotParams, TerminalSnapshotResult,
     };
     use cob_term_core::{CellData, Frame, FrameData, FrameDelta, Palette};
     use serde_json::json;
@@ -3480,5 +3484,204 @@ mod tests {
     fn agent_watch_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<AgentWatch>();
+    }
+
+    #[tokio::test]
+    async fn host_typed_api_round_trips_and_passes_errors() {
+        let (client, server) = scripted_client(|mut server| async move {
+            let (id, params) = server.expect_request(METHOD_HOST_INFO).await;
+            assert_eq!(params, json!({}));
+            server
+                .reply_ok(
+                    id,
+                    &HostInfoResult {
+                        home: "/home/dev".into(),
+                    },
+                )
+                .await;
+
+            let (id, params) = server.expect_request(METHOD_HOST_LIST_DIRS).await;
+            assert_eq!(params, json!({"path": "/home/dev"}));
+            server
+                .reply_ok(
+                    id,
+                    &HostListDirsResult {
+                        path: "/home/dev".into(),
+                        dirs: vec![HostDirEntry {
+                            name: "src".into(),
+                            path: "/home/dev/src".into(),
+                        }],
+                    },
+                )
+                .await;
+
+            let (id, params) = server.expect_request(METHOD_HOST_CANONICAL_DIR).await;
+            assert_eq!(params, json!({"path": "/home/dev/link"}));
+            server
+                .reply_ok(
+                    id,
+                    &HostDirResult {
+                        path: "/home/dev/real".into(),
+                    },
+                )
+                .await;
+
+            let (id, params) = server.expect_request(METHOD_HOST_CANONICAL_DIR).await;
+            assert_eq!(params, json!({"path": "/missing"}));
+            server
+                .reply_error(
+                    id,
+                    ProtocolError::new(ErrorCode::NotFound, "not found: /missing"),
+                )
+                .await;
+
+            let (id, params) = server.expect_request(METHOD_HOST_LIST_DIRS).await;
+            assert_eq!(params, json!({"path": "/home/dev/file.txt"}));
+            server
+                .reply_error(
+                    id,
+                    ProtocolError::new(
+                        ErrorCode::NotADirectory,
+                        "not a directory: /home/dev/file.txt",
+                    ),
+                )
+                .await;
+        })
+        .await;
+
+        let info = client.host_info().await.unwrap();
+        assert_eq!(info.home, "/home/dev");
+        let listing = client.host_list_dirs("/home/dev").await.unwrap();
+        assert_eq!(listing.path, "/home/dev");
+        assert_eq!(
+            listing.dirs,
+            vec![HostDirEntry {
+                name: "src".into(),
+                path: "/home/dev/src".into(),
+            }]
+        );
+        let canonical = client.host_canonical_dir("/home/dev/link").await.unwrap();
+        assert_eq!(canonical.path, "/home/dev/real");
+        match client.host_canonical_dir("/missing").await.unwrap_err() {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::NotFound);
+                assert_eq!(error.message, "not found: /missing");
+            }
+            other => panic!("expected not_found, got {other:?}"),
+        }
+        match client
+            .host_list_dirs("/home/dev/file.txt")
+            .await
+            .unwrap_err()
+        {
+            ClientError::Protocol(error) => assert_eq!(error.code, ErrorCode::NotADirectory),
+            other => panic!("expected not_a_directory, got {other:?}"),
+        }
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_typed_api_reports_malformed_results() {
+        let (client, server) = scripted_client(|mut server| async move {
+            let (id, _) = server.expect_request(METHOD_HOST_INFO).await;
+            server.reply_ok(id, &json!({"home": 5})).await;
+
+            let (id, _) = server.expect_request(METHOD_HOST_LIST_DIRS).await;
+            server.reply_ok(id, &json!({"path": "/srv"})).await;
+
+            let (id, _) = server.expect_request(METHOD_HOST_CANONICAL_DIR).await;
+            server.reply_ok(id, &json!({"path": null})).await;
+        })
+        .await;
+
+        let cases = [
+            (client.host_info().await.unwrap_err(), METHOD_HOST_INFO),
+            (
+                client.host_list_dirs("/srv").await.unwrap_err(),
+                METHOD_HOST_LIST_DIRS,
+            ),
+            (
+                client.host_canonical_dir("/srv").await.unwrap_err(),
+                METHOD_HOST_CANONICAL_DIR,
+            ),
+        ];
+        for (error, method) in cases {
+            match error {
+                ClientError::Malformed(message) => {
+                    assert!(message.contains(method), "{message}");
+                }
+                other => panic!("expected malformed {method} result, got {other:?}"),
+            }
+        }
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_discover_round_trips_and_surfaces_errors_and_malformed_results() {
+        let result = AgentDiscoveryResult {
+            agents: vec![
+                AgentDiscoveryEntry {
+                    id: "claude".into(),
+                    installed: true,
+                    path: Some("/usr/local/bin/claude".into()),
+                    version: Some("2.1.0".into()),
+                    health: AgentHealthDto::Ok,
+                },
+                AgentDiscoveryEntry {
+                    id: "codex".into(),
+                    installed: false,
+                    path: None,
+                    version: None,
+                    health: AgentHealthDto::Missing,
+                },
+            ],
+        };
+        let expected = result.clone();
+        let (client, server) = scripted_client(move |mut server| async move {
+            let (id, params) = server.expect_request(METHOD_AGENT_DISCOVER).await;
+            assert_eq!(params, json!({}));
+            server.reply_ok(id, &result).await;
+
+            let (id, params) = server.expect_request(METHOD_AGENT_DISCOVER).await;
+            assert_eq!(params, json!({}));
+            server
+                .reply_error(
+                    id,
+                    ProtocolError::new(ErrorCode::PermissionDenied, "discovery denied"),
+                )
+                .await;
+
+            let (id, params) = server.expect_request(METHOD_AGENT_DISCOVER).await;
+            assert_eq!(params, json!({}));
+            server
+                .reply_ok(
+                    id,
+                    &json!({"agents": [{"id": "claude", "installed": true}]}),
+                )
+                .await;
+        })
+        .await;
+
+        let discovered = client.agent_discover().await.unwrap();
+        assert_eq!(discovered, expected);
+        assert_eq!(discovered.agents[1].path, None);
+        assert_eq!(discovered.agents[1].version, None);
+        match client.agent_discover().await.unwrap_err() {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::PermissionDenied);
+                assert_eq!(error.message, "discovery denied");
+            }
+            other => panic!("expected permission_denied, got {other:?}"),
+        }
+        match client.agent_discover().await.unwrap_err() {
+            ClientError::Malformed(message) => {
+                assert!(message.contains(METHOD_AGENT_DISCOVER), "{message}");
+            }
+            other => panic!("expected malformed agent.discover result, got {other:?}"),
+        }
+        client.close().await;
+        server.await.unwrap();
     }
 }

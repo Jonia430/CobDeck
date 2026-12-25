@@ -25,6 +25,13 @@
 //!   server clears the latch in the session tracker and the resulting
 //!   [`AgentSnapshot`] change is pushed on [`TOPIC_AGENT_CHANGED`]. An unknown
 //!   session is `not_found`.
+//! - `agent.discover` takes no parameters and returns [`AgentDiscoveryResult`]:
+//!   the server host's local agent discovery in registry order, with one
+//!   [`AgentDiscoveryEntry`] per registry agent. `installed` is true when the
+//!   agent executable was found, `path` is that executable, `version` is the
+//!   bounded version probe result when available (omitted otherwise) and
+//!   `health` mirrors `cob_agent::AgentHealth` (`ok`, `missing`,
+//!   `probe_failed`). It requires [`CAPABILITY_AGENT`].
 //! - Malformed parameters map to `invalid_params`; an unknown session or
 //!   interaction maps to `not_found`.
 //!
@@ -47,6 +54,9 @@ pub const METHOD_AGENT_RESPOND: &str = "agent.respond";
 /// unknown session is `not_found`; malformed parameters map to
 /// `invalid_params`.
 pub const METHOD_AGENT_SEEN: &str = "agent.seen";
+/// `agent.discover` takes no parameters and returns [`AgentDiscoveryResult`]:
+/// local agent discovery on the server host in registry order.
+pub const METHOD_AGENT_DISCOVER: &str = "agent.discover";
 
 /// Topic of snapshots pushed when a session's agent state changes.
 pub const TOPIC_AGENT_CHANGED: &str = "agent.changed";
@@ -153,6 +163,38 @@ pub struct AgentListResult {
     pub agents: Vec<AgentSnapshot>,
 }
 
+/// Health of one discovered agent, matching `cob_agent::AgentHealth`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHealthDto {
+    Ok,
+    Missing,
+    ProbeFailed,
+}
+
+/// One agent discovered on the server host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDiscoveryEntry {
+    /// Registry agent id, e.g. `claude`.
+    pub id: String,
+    /// Whether the agent executable was found on the server host.
+    pub installed: bool,
+    /// Resolved executable path; omitted when the agent is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Version reported by the bounded probe; omitted when unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Discovery health of the agent.
+    pub health: AgentHealthDto,
+}
+
+/// Result of `agent.discover`: one entry per registry agent in registry order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDiscoveryResult {
+    pub agents: Vec<AgentDiscoveryEntry>,
+}
+
 /// Parameters of `agent.snapshot` and `agent.seen`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSnapshotParams {
@@ -251,6 +293,7 @@ mod tests {
         assert_eq!(METHOD_AGENT_SNAPSHOT, "agent.snapshot");
         assert_eq!(METHOD_AGENT_RESPOND, "agent.respond");
         assert_eq!(METHOD_AGENT_SEEN, "agent.seen");
+        assert_eq!(METHOD_AGENT_DISCOVER, "agent.discover");
         assert_eq!(TOPIC_AGENT_CHANGED, "agent.changed");
     }
 
@@ -466,6 +509,63 @@ mod tests {
         snapshot.finished_unread = false;
         let wire = json_round_trip(&snapshot);
         assert_eq!(wire["finished_unread"], false);
+    }
+
+    #[test]
+    fn agent_discovery_dtos_round_trip_and_health_is_snake_case() {
+        let cases = [
+            (AgentHealthDto::Ok, "ok"),
+            (AgentHealthDto::Missing, "missing"),
+            (AgentHealthDto::ProbeFailed, "probe_failed"),
+        ];
+        for (health, label) in cases {
+            assert_eq!(
+                serde_json::to_value(health).unwrap(),
+                serde_json::json!(label)
+            );
+            let decoded: AgentHealthDto = serde_json::from_value(serde_json::json!(label)).unwrap();
+            assert_eq!(decoded, health);
+        }
+
+        let result = AgentDiscoveryResult {
+            agents: vec![
+                AgentDiscoveryEntry {
+                    id: "claude".into(),
+                    installed: true,
+                    path: Some("/usr/local/bin/claude".into()),
+                    version: Some("2.1.0".into()),
+                    health: AgentHealthDto::Ok,
+                },
+                AgentDiscoveryEntry {
+                    id: "codex".into(),
+                    installed: false,
+                    path: None,
+                    version: None,
+                    health: AgentHealthDto::Missing,
+                },
+            ],
+        };
+        let value = json_round_trip(&result);
+        assert_eq!(value["agents"][0]["id"], "claude");
+        assert_eq!(value["agents"][0]["health"], "ok");
+        assert_eq!(value["agents"][0]["version"], "2.1.0");
+        assert_eq!(value["agents"][1]["installed"], false);
+        let absent = value["agents"][1].as_object().unwrap();
+        assert!(!absent.contains_key("path"));
+        assert!(!absent.contains_key("version"));
+
+        let minimal: AgentDiscoveryEntry = serde_json::from_value(serde_json::json!({
+            "id": "opencode",
+            "installed": true,
+            "health": "probe_failed"
+        }))
+        .unwrap();
+        assert_eq!(minimal.path, None);
+        assert_eq!(minimal.version, None);
+        assert_eq!(minimal.health, AgentHealthDto::ProbeFailed);
+        let minimal_wire = serde_json::to_value(&minimal).unwrap();
+        assert!(!minimal_wire.as_object().unwrap().contains_key("path"));
+        assert!(!minimal_wire.as_object().unwrap().contains_key("version"));
     }
 
     #[test]

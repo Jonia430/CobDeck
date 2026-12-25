@@ -20,22 +20,23 @@ use cob_server_protocol::{
     FilesChangedPayload, FilesFindParams, FilesSearchParams, GitBranchDeleteParams,
     GitBranchParams, GitBranchesParams, GitChangedPayload, GitCommitParams, GitDiffParams,
     GitDiscardParams, GitLogParams, GitPathsParams, GitPushParams, GitShowParams, GitStatusParams,
-    GitStatusResult, ListFilesParams, ListWorkspacesResult, METHOD_EVENTS_SINCE, METHOD_FILES_COPY,
-    METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_DOWNLOAD_BEGIN,
-    METHOD_FILES_DOWNLOAD_CANCEL, METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH,
-    METHOD_FILES_DOWNLOAD_STATUS, METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ,
-    METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_RESTORE_TRASH, METHOD_FILES_SEARCH,
-    METHOD_FILES_STAT, METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL,
-    METHOD_FILES_UPLOAD_CHUNK, METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_UPLOAD_STATUS,
-    METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE,
-    METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
-    METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE,
-    METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, OperationResult, ProtocolError, RestoreTrashParams,
-    TOPIC_FILES_CHANGED, TOPIC_FILES_DOWNLOAD_PROGRESS, TOPIC_FILES_UPLOAD_PROGRESS,
-    TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams, UploadCancelParams,
-    UploadChunkParams, UploadEventState, UploadFinishParams, UploadProgressEvent,
-    UploadStatusParams, WorkspaceInfo, WriteFileParams,
+    GitStatusResult, HostDirResult, HostPathParams, ListFilesParams, ListWorkspacesResult,
+    METHOD_AGENT_DISCOVER, METHOD_EVENTS_SINCE, METHOD_FILES_COPY, METHOD_FILES_CREATE,
+    METHOD_FILES_DELETE, METHOD_FILES_DOWNLOAD_BEGIN, METHOD_FILES_DOWNLOAD_CANCEL,
+    METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH, METHOD_FILES_DOWNLOAD_STATUS,
+    METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES,
+    METHOD_FILES_RENAME, METHOD_FILES_RESTORE_TRASH, METHOD_FILES_SEARCH, METHOD_FILES_STAT,
+    METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK,
+    METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_UPLOAD_STATUS, METHOD_FILES_WRITE,
+    METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH,
+    METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG,
+    METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE,
+    METHOD_HOST_CANONICAL_DIR, METHOD_HOST_INFO, METHOD_HOST_LIST_DIRS, METHOD_WORKSPACE_CLOSE,
+    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, OperationResult,
+    ProtocolError, RestoreTrashParams, TOPIC_FILES_CHANGED, TOPIC_FILES_DOWNLOAD_PROGRESS,
+    TOPIC_FILES_UPLOAD_PROGRESS, TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams,
+    UploadCancelParams, UploadChunkParams, UploadEventState, UploadFinishParams,
+    UploadProgressEvent, UploadStatusParams, WorkspaceInfo, WriteFileParams,
 };
 use notify::{RecursiveMode, Watcher};
 use serde::Serialize;
@@ -46,7 +47,7 @@ use crate::agents::AgentHost;
 use crate::error::CoreError;
 use crate::search::CancelSignal;
 use crate::sessions::SessionHost;
-use crate::{files, git, search, transfer};
+use crate::{files, git, host, search, transfer};
 
 /// Maximum number of events retained per workspace for `events.since`.
 pub const EVENT_LOG_LIMIT: usize = 256;
@@ -133,6 +134,7 @@ pub struct Core {
     transfer_progress_log_limit: usize,
     transfer_lifecycle_log_limit: usize,
     transfer_idle_timeout: Duration,
+    host_home: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -414,6 +416,7 @@ impl Core {
             transfer_progress_log_limit: TRANSFER_PROGRESS_LOG_LIMIT,
             transfer_lifecycle_log_limit: TRANSFER_LIFECYCLE_LOG_LIMIT,
             transfer_idle_timeout: transfer::TRANSFER_IDLE_TIMEOUT,
+            host_home: None,
         }
     }
 
@@ -485,6 +488,15 @@ impl Core {
     pub fn with_agents_dir(mut self, dir: PathBuf) -> Self {
         let sessions = std::mem::take(&mut self.sessions);
         self.sessions = sessions.with_agents_dir(dir);
+        self
+    }
+
+    /// Override the server login directory reported by `host.info`. When
+    /// unset, the home directory is resolved from `HOME`, then the current
+    /// working directory; the server resolves the platform home directory and
+    /// passes it here.
+    pub fn with_home_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.host_home = Some(dir.into());
         self
     }
 
@@ -671,6 +683,24 @@ impl Core {
         cancel: Option<&CancelSignal>,
     ) -> Result<Value, ProtocolError> {
         match method {
+            METHOD_HOST_INFO => {
+                let result = host::host_info(self.host_home.as_deref());
+                to_value(&result)
+            }
+            METHOD_HOST_LIST_DIRS => {
+                let params: HostPathParams = parse_params(params)?;
+                let result = host::list_dirs(&params.path).map_err(ProtocolError::from)?;
+                to_value(&result)
+            }
+            METHOD_HOST_CANONICAL_DIR => {
+                let params: HostPathParams = parse_params(params)?;
+                let result = host::canonical_dir(&params.path).map_err(ProtocolError::from)?;
+                to_value(&HostDirResult { path: result })
+            }
+            METHOD_AGENT_DISCOVER => {
+                let result = host::discover_agents();
+                to_value(&result)
+            }
             METHOD_WORKSPACE_OPEN => {
                 let params: OpenWorkspaceParams = parse_params(params)?;
                 let info = self
@@ -1869,6 +1899,11 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    use cob_agent::resolve_registry;
+    use cob_server_protocol::{
+        AgentDiscoveryResult, AgentHealthDto, HostInfoResult, HostListDirsResult,
+    };
+
     fn wait_for_events(stream: &EventStream, timeout: Duration) -> Vec<CoreEvent> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -1922,6 +1957,178 @@ mod tests {
                 serde_json::from_value(event.record.payload).expect("download event payload")
             })
             .collect()
+    }
+
+    #[test]
+    fn host_info_reports_configured_home_and_defaults_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new().with_home_dir(dir.path());
+        let info: HostInfoResult =
+            serde_json::from_value(core.call(METHOD_HOST_INFO, &serde_json::json!({})).unwrap())
+                .unwrap();
+        assert_eq!(info.home, dir.path().display().to_string());
+
+        let default: HostInfoResult = serde_json::from_value(
+            Core::new()
+                .call(METHOD_HOST_INFO, &serde_json::json!({}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!default.home.is_empty());
+    }
+
+    #[test]
+    fn host_list_dirs_lists_directories_sorted_and_ignores_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        for name in ["beta", "Alpha", "gamma"] {
+            std::fs::create_dir(canonical.join(name)).unwrap();
+        }
+        std::fs::create_dir(canonical.join("beta").join("nested")).unwrap();
+        std::fs::write(canonical.join("notes.txt"), b"x").unwrap();
+
+        let core = Core::new();
+        let listing: HostListDirsResult = serde_json::from_value(
+            core.call(
+                METHOD_HOST_LIST_DIRS,
+                &serde_json::json!({ "path": canonical.display().to_string() }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listing.path, canonical.display().to_string());
+        let names: Vec<&str> = listing
+            .dirs
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["Alpha", "beta", "gamma"]);
+        for entry in &listing.dirs {
+            assert_eq!(
+                entry.path,
+                canonical.join(&entry.name).display().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn host_list_dirs_caps_at_two_thousand_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        for index in 0..2003 {
+            std::fs::create_dir(canonical.join(format!("dir-{index:04}"))).unwrap();
+        }
+
+        let core = Core::new();
+        let listing: HostListDirsResult = serde_json::from_value(
+            core.call(
+                METHOD_HOST_LIST_DIRS,
+                &serde_json::json!({ "path": canonical.display().to_string() }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listing.dirs.len(), crate::host::MAX_HOST_DIRS);
+        let mut sorted = listing.dirs.clone();
+        sorted.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        assert_eq!(listing.dirs, sorted);
+    }
+
+    #[test]
+    fn host_directory_rpcs_map_invalid_missing_and_not_a_directory_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let child = root.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let file = root.join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let core = Core::new();
+
+        let canonical: HostDirResult = serde_json::from_value(
+            core.call(
+                METHOD_HOST_CANONICAL_DIR,
+                &serde_json::json!({ "path": child.display().to_string() }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(canonical.path, child.display().to_string());
+
+        for method in [METHOD_HOST_CANONICAL_DIR, METHOD_HOST_LIST_DIRS] {
+            let error = core
+                .call(
+                    method,
+                    &serde_json::json!({ "path": file.display().to_string() }),
+                )
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::NotADirectory, "{method}");
+            let error = core
+                .call(
+                    method,
+                    &serde_json::json!({ "path": root.join("missing").display().to_string() }),
+                )
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::NotFound, "{method}");
+            for invalid in [
+                serde_json::json!({ "path": "relative/dir" }),
+                serde_json::json!({ "path": "" }),
+                serde_json::json!({ "path": format!("{}\0x", root.display()) }),
+                serde_json::json!({}),
+            ] {
+                let error = core.call(method, &invalid).unwrap_err();
+                assert_eq!(error.code, ErrorCode::InvalidParams, "{method}: {invalid}");
+            }
+        }
+    }
+
+    #[test]
+    fn agent_discover_returns_registry_order_with_consistent_entries() {
+        let core = Core::new();
+        let result: AgentDiscoveryResult = serde_json::from_value(
+            core.call(METHOD_AGENT_DISCOVER, &serde_json::json!({}))
+                .unwrap(),
+        )
+        .unwrap();
+        let registry = resolve_registry(&[], &[]);
+        let expected: Vec<String> = registry
+            .iter()
+            .map(|agent| agent.definition.id.clone())
+            .collect();
+        let actual: Vec<String> = result.agents.iter().map(|entry| entry.id.clone()).collect();
+        assert_eq!(actual, expected);
+        for entry in &result.agents {
+            if entry.installed {
+                assert!(
+                    entry.path.as_deref().is_some_and(|path| !path.is_empty()),
+                    "installed agent {} must report its executable path",
+                    entry.id
+                );
+                assert!(
+                    matches!(
+                        entry.health,
+                        AgentHealthDto::Ok | AgentHealthDto::ProbeFailed
+                    ),
+                    "unexpected health for installed agent {}: {:?}",
+                    entry.id,
+                    entry.health
+                );
+                if entry.health == AgentHealthDto::ProbeFailed {
+                    assert_eq!(entry.version, None, "{}", entry.id);
+                }
+                if entry.version.is_some() {
+                    assert_eq!(entry.health, AgentHealthDto::Ok, "{}", entry.id);
+                }
+            } else {
+                assert_eq!(entry.path, None, "{}", entry.id);
+                assert_eq!(entry.version, None, "{}", entry.id);
+                assert_eq!(entry.health, AgentHealthDto::Missing, "{}", entry.id);
+            }
+        }
     }
 
     #[test]

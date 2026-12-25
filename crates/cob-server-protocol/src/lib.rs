@@ -23,8 +23,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod agent;
+mod host;
 mod session;
 pub use agent::*;
+pub use host::*;
 pub use session::*;
 
 /// Highest protocol version understood by this build.

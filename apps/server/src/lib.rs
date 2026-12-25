@@ -9,6 +9,7 @@ pub mod transport;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,20 +21,20 @@ use cob_server_core::{
 use cob_server_protocol::{
     AgentChangedEnvelope, AgentRespondParams, AgentRespondResult, AgentSnapshot,
     AgentSnapshotParams, CAPABILITY_AGENT, CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES,
-    CAPABILITY_GIT, CAPABILITY_HEALTH, CAPABILITY_SEARCH, CAPABILITY_SESSION, CAPABILITY_TERMINAL,
-    CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode,
-    EventsLaggedPayload, HealthResult, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN,
-    METHOD_AGENT_SNAPSHOT, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_FIND,
-    METHOD_FILES_SEARCH, METHOD_GIT_BRANCHES, METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_SHOW,
-    METHOD_GIT_STATUS, METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
-    METHOD_SESSION_CREATE, METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_LIST,
-    METHOD_SESSION_RESIZE, METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, OperationResult,
-    PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerInfo, ServerMessage, SessionAckParams,
-    SessionAttachParams, SessionCloseParams, SessionCreateParams, SessionDetachParams,
-    SessionInputParams, SessionResizeParams, SessionSetPaletteParams, SubscribeEventsParams,
-    SubscribeEventsResult, TOPIC_AGENT_CHANGED, TOPIC_EVENTS_LAGGED, TOPIC_TERMINAL_SNAPSHOT,
-    TerminalSnapshotEnvelope, TerminalSnapshotParams, UnsubscribeEventsParams,
-    UnsubscribeEventsResult, decode, echo_payload, write_message,
+    CAPABILITY_GIT, CAPABILITY_HEALTH, CAPABILITY_HOST, CAPABILITY_SEARCH, CAPABILITY_SESSION,
+    CAPABILITY_TERMINAL, CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS,
+    ErrorCode, EventsLaggedPayload, HealthResult, METHOD_AGENT_DISCOVER, METHOD_AGENT_LIST,
+    METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN, METHOD_AGENT_SNAPSHOT, METHOD_EVENTS_SUBSCRIBE,
+    METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_FIND, METHOD_FILES_SEARCH, METHOD_GIT_BRANCHES,
+    METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_SHOW, METHOD_GIT_STATUS, METHOD_SESSION_ACK,
+    METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE, METHOD_SESSION_DETACH,
+    METHOD_SESSION_INPUT, METHOD_SESSION_LIST, METHOD_SESSION_RESIZE, METHOD_SESSION_SET_PALETTE,
+    METHOD_TERMINAL_SNAPSHOT, OperationResult, PROTOCOL_VERSION, PlatformInfo, ProtocolError,
+    ServerInfo, ServerMessage, SessionAckParams, SessionAttachParams, SessionCloseParams,
+    SessionCreateParams, SessionDetachParams, SessionInputParams, SessionResizeParams,
+    SessionSetPaletteParams, SubscribeEventsParams, SubscribeEventsResult, TOPIC_AGENT_CHANGED,
+    TOPIC_EVENTS_LAGGED, TOPIC_TERMINAL_SNAPSHOT, TerminalSnapshotEnvelope, TerminalSnapshotParams,
+    UnsubscribeEventsParams, UnsubscribeEventsResult, decode, echo_payload, write_message,
 };
 
 /// How many heartbeat intervals may pass without a pong before the server
@@ -78,6 +79,7 @@ impl ServerConfig {
                 CAPABILITY_SESSION.to_string(),
                 CAPABILITY_TERMINAL.to_string(),
                 CAPABILITY_AGENT.to_string(),
+                CAPABILITY_HOST.to_string(),
             ],
             heartbeat_interval: Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS),
             session_idle_ttl_secs: DEFAULT_SESSION_IDLE_TTL_SECS,
@@ -109,6 +111,22 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Resolve the server host login directory reported by `host.info`.
+///
+/// Prefers `HOME`, then the platform home directory, then the current working
+/// directory. Server core construction passes the result through
+/// `Core::with_home_dir` so `--stdio`, `--daemon` and in-process test
+/// connections share the same resolution order.
+pub fn server_host_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(home);
+    }
+    if let Some(home) = dirs::home_dir() {
+        return home;
+    }
+    std::env::current_dir().unwrap_or_default()
 }
 
 /// Whether the connection loop should keep reading.
@@ -221,12 +239,13 @@ impl Cancellation {
 /// Thread-safe cancellation table shared between a connection and its
 /// transport reader.
 ///
-/// In-flight background requests (`files.search`, `files.find`, and read-only
-/// Git queries) register a token by request id. A `Cancel` message decoded on
-/// the reader thread flips that token immediately instead of waiting for the
-/// connection loop. Cancels for ids that have not registered yet are
-/// remembered and applied when the request reaches the loop; cancels for
-/// unknown or already finished ids have no effect on the connection.
+/// In-flight background requests (`files.search`, `files.find`, read-only Git
+/// queries and `agent.discover`) register a token by request id. A `Cancel`
+/// message decoded on the reader thread flips that token immediately instead
+/// of waiting for the connection loop. Cancels for ids that have not
+/// registered yet are remembered and applied when the request reaches the
+/// loop; cancels for unknown or already finished ids have no effect on the
+/// connection.
 #[derive(Clone, Default)]
 pub struct CancelRegistry {
     inner: Arc<Mutex<CancelRegistryState>>,
@@ -287,8 +306,8 @@ impl CancelRegistry {
 
     /// Drop a remembered early cancel for an id that has no active background
     /// job. In-flight searches keep their entry until the worker thread
-    /// finishes and calls [`Self::finish`]; cancelled pending Git queries have
-    /// their entry cleared by the connection loop.
+    /// finishes and calls [`Self::finish`]; cancelled pending read-only queries
+    /// have their entry cleared by the connection loop.
     fn discard_early(&self, id: u64) {
         let mut state = self
             .inner
@@ -309,6 +328,18 @@ enum JobKind {
     /// Read-only Git query: Core has no cancellation hook, so the connection
     /// loop answers `Cancel` itself and discards the worker's late result.
     GitQuery,
+    /// `agent.discover`: local agent probing runs off the connection loop, so
+    /// `Cancel` is answered like a read-only query and a late result is
+    /// discarded.
+    AgentDiscovery,
+}
+
+impl JobKind {
+    /// Whether a `Cancel` is answered immediately by the connection loop and
+    /// the worker's late result is discarded.
+    fn cancels_immediately(self) -> bool {
+        matches!(self, Self::GitQuery | Self::AgentDiscovery)
+    }
 }
 
 /// One request running on a worker thread. The response is written only by
@@ -375,12 +406,12 @@ impl PendingJobs {
         Ok(())
     }
 
-    /// Cancel one pending job. A pending Git query is answered immediately
-    /// with `cancelled` because Core cannot interrupt it; the job and its
-    /// cancellation entry are removed so the worker's late result is dropped
-    /// and never produces a second response. Pending searches stay with their
-    /// cooperatively cancelled worker, and unknown or finished ids are a
-    /// no-op returning `false`.
+    /// Cancel one pending job. A pending read-only query (Git query or agent
+    /// discovery) is answered immediately with `cancelled` because its worker
+    /// cannot be interrupted; the job and its cancellation entry are removed so
+    /// the worker's late result is dropped and never produces a second
+    /// response. Pending searches stay with their cooperatively cancelled
+    /// worker, and unknown or finished ids are a no-op returning `false`.
     fn cancel<W: Write>(
         &mut self,
         id: u64,
@@ -390,7 +421,7 @@ impl PendingJobs {
         let Some(position) = self
             .jobs
             .iter()
-            .position(|job| job.id == id && job.kind == JobKind::GitQuery)
+            .position(|job| job.id == id && job.kind.cancels_immediately())
         else {
             return Ok(false);
         };
@@ -462,7 +493,10 @@ pub struct Connection {
 
 impl Connection {
     pub fn new(config: ServerConfig) -> Self {
-        Self::with_core(config, Arc::new(Core::new()))
+        Self::with_core(
+            config,
+            Arc::new(Core::new().with_home_dir(server_host_home())),
+        )
     }
 
     /// Build a connection over an existing workspace core.
@@ -827,6 +861,10 @@ impl Connection {
                 self.spawn_search(id, other, params);
                 None
             }
+            other if other == METHOD_AGENT_DISCOVER => {
+                self.spawn_agent_discovery(id);
+                None
+            }
             other if is_git_query(other) => {
                 self.spawn_git_query(id, other, params);
                 None
@@ -846,6 +884,24 @@ impl Connection {
         let params = params.clone();
         self.spawn_job(id, JobKind::Search, move |token| {
             core.call_cancellable(&method, &params, Some(token.signal()))
+        });
+    }
+
+    /// Run `agent.discover` on its own worker thread so version probing never
+    /// blocks the connection loop or heartbeats. Like a read-only Git query, a
+    /// cancel that arrived before the worker started skips discovery; a cancel
+    /// while it runs is answered by the connection loop and the late result is
+    /// dropped.
+    fn spawn_agent_discovery(&mut self, id: u64) {
+        let core = Arc::clone(&self.core);
+        self.spawn_job(id, JobKind::AgentDiscovery, move |token| {
+            if token.is_cancelled() {
+                return Err(ProtocolError::new(
+                    ErrorCode::Cancelled,
+                    "request cancelled",
+                ));
+            }
+            core.call(METHOD_AGENT_DISCOVER, &serde_json::json!({}))
         });
     }
 
@@ -2492,61 +2548,63 @@ mod tests {
     #[test]
     fn pending_git_cancel_writes_once_and_ignores_late_results() {
         // Controlled channels make both late-result orderings deterministic.
-        for send_before_cancel in [false, true] {
-            let registry = CancelRegistry::new();
-            let token = registry.register(41);
-            let (tx, rx) = mpsc::channel();
-            let mut jobs = PendingJobs::default();
-            jobs.push(PendingJob {
-                id: 41,
-                kind: JobKind::GitQuery,
-                receiver: rx,
-            });
-            let mut out = Vec::new();
-            if send_before_cancel {
-                tx.send(Ok(json!({"stale": true}))).unwrap();
-            }
-            registry.cancel(41);
-            assert!(token.is_cancelled());
-            assert!(jobs.cancel(41, &registry, &mut out).unwrap());
-            assert!(jobs.is_empty());
-            assert_registry_empty(&registry);
-
-            let replies = messages(&out);
-            assert_eq!(replies.len(), 1);
-            match &replies[0] {
-                ServerMessage::Response {
+        for kind in [JobKind::GitQuery, JobKind::AgentDiscovery] {
+            for send_before_cancel in [false, true] {
+                let registry = CancelRegistry::new();
+                let token = registry.register(41);
+                let (tx, rx) = mpsc::channel();
+                let mut jobs = PendingJobs::default();
+                jobs.push(PendingJob {
                     id: 41,
-                    result: None,
-                    error: Some(error),
-                } => assert_eq!(error.code, ErrorCode::Cancelled),
-                other => panic!("expected cancelled response, got {other:?}"),
-            }
+                    kind,
+                    receiver: rx,
+                });
+                let mut out = Vec::new();
+                if send_before_cancel {
+                    tx.send(Ok(json!({"stale": true}))).unwrap();
+                }
+                registry.cancel(41);
+                assert!(token.is_cancelled());
+                assert!(jobs.cancel(41, &registry, &mut out).unwrap());
+                assert!(jobs.is_empty());
+                assert_registry_empty(&registry);
 
-            // A result sent after the cancelled response has nowhere to go.
-            if !send_before_cancel {
-                assert!(tx.send(Ok(json!({"late": true}))).is_err());
-            }
-            jobs.drain_ready(&mut out).unwrap();
-            assert_eq!(messages(&out).len(), 1);
-            assert!(jobs.is_empty());
-            assert_registry_empty(&registry);
+                let replies = messages(&out);
+                assert_eq!(replies.len(), 1);
+                match &replies[0] {
+                    ServerMessage::Response {
+                        id: 41,
+                        result: None,
+                        error: Some(error),
+                    } => assert_eq!(error.code, ErrorCode::Cancelled),
+                    other => panic!("expected cancelled response, got {other:?}"),
+                }
 
-            // A pending search is left to its cooperatively cancelled worker;
-            // unknown ids are a no-op.
-            let _search_token = registry.register(42);
-            let (_search_tx, search_rx) = mpsc::channel();
-            jobs.push(PendingJob {
-                id: 42,
-                kind: JobKind::Search,
-                receiver: search_rx,
-            });
-            assert!(!jobs.cancel(42, &registry, &mut out).unwrap());
-            assert_eq!(jobs.len(), 1);
-            assert!(!jobs.cancel(999, &registry, &mut out).unwrap());
-            assert_eq!(messages(&out).len(), 1);
-            registry.finish(42);
-            assert_registry_empty(&registry);
+                // A result sent after the cancelled response has nowhere to go.
+                if !send_before_cancel {
+                    assert!(tx.send(Ok(json!({"late": true}))).is_err());
+                }
+                jobs.drain_ready(&mut out).unwrap();
+                assert_eq!(messages(&out).len(), 1);
+                assert!(jobs.is_empty());
+                assert_registry_empty(&registry);
+
+                // A pending search is left to its cooperatively cancelled
+                // worker; unknown ids are a no-op.
+                let _search_token = registry.register(42);
+                let (_search_tx, search_rx) = mpsc::channel();
+                jobs.push(PendingJob {
+                    id: 42,
+                    kind: JobKind::Search,
+                    receiver: search_rx,
+                });
+                assert!(!jobs.cancel(42, &registry, &mut out).unwrap());
+                assert_eq!(jobs.len(), 1);
+                assert!(!jobs.cancel(999, &registry, &mut out).unwrap());
+                assert_eq!(messages(&out).len(), 1);
+                registry.finish(42);
+                assert_registry_empty(&registry);
+            }
         }
     }
 
@@ -2868,11 +2926,13 @@ mod tests {
     }
 
     use cob_server_protocol::{
-        AgentChangedEnvelope, AgentListResult, AgentRespondResult, AgentSnapshot,
-        SessionAttachMode, SessionAttachResult, SessionCreateResult, SessionEventDto,
-        SessionEventEnvelope, SessionInput, SessionListResult, TOPIC_SESSION_EVENT,
-        TOPIC_TERMINAL_DELTA, TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta,
-        TerminalSnapshotEnvelope, TerminalSnapshotResult,
+        AgentChangedEnvelope, AgentDiscoveryResult, AgentHealthDto, AgentListResult,
+        AgentRespondResult, AgentSnapshot, HostDirResult, HostInfoResult, HostListDirsResult,
+        METHOD_HOST_CANONICAL_DIR, METHOD_HOST_INFO, METHOD_HOST_LIST_DIRS, SessionAttachMode,
+        SessionAttachResult, SessionCreateResult, SessionEventDto, SessionEventEnvelope,
+        SessionInput, SessionListResult, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA,
+        TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta, TerminalSnapshotEnvelope,
+        TerminalSnapshotResult,
     };
 
     fn session_config() -> ServerConfig {
@@ -3892,5 +3952,161 @@ mod tests {
         assert_eq!(error.code, ErrorCode::NotFound);
         let error = request_err(&mut connection, 7, METHOD_AGENT_SEEN, json!({}));
         assert_eq!(error.code, ErrorCode::InvalidParams);
+    }
+
+    #[test]
+    fn default_config_advertises_host_capability() {
+        let capabilities = ServerConfig::new().capabilities;
+        assert!(capabilities.contains(&CAPABILITY_HOST.to_string()));
+        assert!(capabilities.contains(&CAPABILITY_AGENT.to_string()));
+    }
+
+    #[test]
+    fn handshake_welcome_advertises_host_capability() {
+        let mut wire = Vec::new();
+        write_message(&mut wire, &hello()).unwrap();
+        write_message(&mut wire, &ClientMessage::Goodbye).unwrap();
+        let mut output = Vec::new();
+        run_blocking(&mut Cursor::new(wire), &mut output, ServerConfig::new()).unwrap();
+        let replies = messages(&output);
+        match &replies[0] {
+            ServerMessage::Welcome { capabilities, .. } => {
+                assert!(capabilities.contains(&CAPABILITY_HOST.to_string()));
+            }
+            other => panic!("expected welcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_info_defaults_to_non_empty_server_home() {
+        let mut connection = Connection::new(config());
+        let info: HostInfoResult =
+            serde_json::from_value(request_ok(&mut connection, 1, METHOD_HOST_INFO, json!({})))
+                .unwrap();
+        assert!(!info.home.is_empty());
+        assert_eq!(info.home, server_host_home().display().to_string());
+    }
+
+    #[test]
+    fn host_rpcs_report_info_list_dirs_and_canonicalize() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::create_dir(root.join("Docs")).unwrap();
+        std::fs::write(root.join("readme.txt"), b"x").unwrap();
+
+        let core = Arc::new(Core::new().with_home_dir(root.clone()));
+        let mut connection = Connection::with_core(config(), core);
+
+        let info: HostInfoResult =
+            serde_json::from_value(request_ok(&mut connection, 1, METHOD_HOST_INFO, json!({})))
+                .unwrap();
+        assert_eq!(info.home, root.display().to_string());
+
+        let listing: HostListDirsResult = serde_json::from_value(request_ok(
+            &mut connection,
+            2,
+            METHOD_HOST_LIST_DIRS,
+            json!({ "path": root.display().to_string() }),
+        ))
+        .unwrap();
+        assert_eq!(listing.path, root.display().to_string());
+        let names: Vec<&str> = listing
+            .dirs
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["Docs", "src"]);
+        assert_eq!(
+            listing.dirs[0].path,
+            root.join("Docs").display().to_string()
+        );
+
+        let canonical: HostDirResult = serde_json::from_value(request_ok(
+            &mut connection,
+            3,
+            METHOD_HOST_CANONICAL_DIR,
+            json!({ "path": root.join("src").display().to_string() }),
+        ))
+        .unwrap();
+        assert_eq!(canonical.path, root.join("src").display().to_string());
+
+        let error = request_err(
+            &mut connection,
+            4,
+            METHOD_HOST_CANONICAL_DIR,
+            json!({ "path": "relative" }),
+        );
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        let error = request_err(
+            &mut connection,
+            5,
+            METHOD_HOST_LIST_DIRS,
+            json!({ "path": root.join("readme.txt").display().to_string() }),
+        );
+        assert_eq!(error.code, ErrorCode::NotADirectory);
+        let error = request_err(
+            &mut connection,
+            6,
+            METHOD_HOST_LIST_DIRS,
+            json!({ "path": root.join("missing").display().to_string() }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn agent_discover_runs_on_a_background_worker() {
+        let core = Arc::new(Core::new());
+        let mut connection = Connection::with_core(session_config(), Arc::clone(&core));
+        let mut out = Vec::new();
+        connection.on_message(hello(), &mut out).unwrap();
+
+        let immediate = connection.handle_request(2, METHOD_AGENT_DISCOVER, &json!({}));
+        assert!(
+            immediate.is_none(),
+            "agent.discover must be deferred to a background worker"
+        );
+        wait_for_jobs(&mut connection, &mut out);
+
+        let replies = messages(&out);
+        let index = response_index(&replies, 2).expect("agent.discover response");
+        match &replies[index] {
+            ServerMessage::Response {
+                id: 2,
+                result: Some(value),
+                error: None,
+            } => {
+                let result: AgentDiscoveryResult = serde_json::from_value(value.clone()).unwrap();
+                assert!(
+                    !result.agents.is_empty(),
+                    "agent.discover must return the registry entries"
+                );
+                let mut seen = HashSet::new();
+                for entry in &result.agents {
+                    assert!(seen.insert(entry.id.clone()), "duplicate id {}", entry.id);
+                    if entry.installed {
+                        assert!(
+                            entry.path.as_deref().is_some_and(|path| !path.is_empty()),
+                            "installed agent {} must report a path",
+                            entry.id
+                        );
+                        assert!(
+                            matches!(
+                                entry.health,
+                                AgentHealthDto::Ok | AgentHealthDto::ProbeFailed
+                            ),
+                            "unexpected health for {}: {:?}",
+                            entry.id,
+                            entry.health
+                        );
+                    } else {
+                        assert_eq!(entry.path, None, "{}", entry.id);
+                        assert_eq!(entry.version, None, "{}", entry.id);
+                        assert_eq!(entry.health, AgentHealthDto::Missing, "{}", entry.id);
+                    }
+                }
+            }
+            other => panic!("expected agent.discover result, got {other:?}"),
+        }
     }
 }
