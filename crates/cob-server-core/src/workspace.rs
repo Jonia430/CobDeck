@@ -29,8 +29,9 @@ use cob_server_protocol::{
     METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK,
     METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_UPLOAD_STATUS, METHOD_FILES_WRITE,
     METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH,
-    METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG,
-    METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE,
+    METHOD_GIT_BRANCHES, METHOD_GIT_CHERRY_PICK, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
+    METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_MERGE, METHOD_GIT_PUSH, METHOD_GIT_REBASE,
+    METHOD_GIT_SHOW, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE,
     METHOD_HOST_CANONICAL_DIR, METHOD_HOST_INFO, METHOD_HOST_LIST_DIRS, METHOD_WORKSPACE_CLOSE,
     METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, OperationResult,
     ProtocolError, RestoreTrashParams, TOPIC_FILES_CHANGED, TOPIC_FILES_DOWNLOAD_PROGRESS,
@@ -109,6 +110,9 @@ const GIT_WRITES: &[&str] = &[
     METHOD_GIT_STAGE,
     METHOD_GIT_UNSTAGE,
     METHOD_GIT_DISCARD,
+    METHOD_GIT_MERGE,
+    METHOD_GIT_REBASE,
+    METHOD_GIT_CHERRY_PICK,
     METHOD_GIT_COMMIT,
     METHOD_GIT_PUSH,
     METHOD_GIT_BRANCH_CREATE,
@@ -1250,6 +1254,23 @@ impl Core {
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_git_write(&workspace_id, |workspace| {
                     git::discard(&workspace.root, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_GIT_MERGE | METHOD_GIT_REBASE | METHOD_GIT_CHERRY_PICK => {
+                let params: cob_server_protocol::GitIntegrationParams = parse_params(params)?;
+                let operation = match method {
+                    METHOD_GIT_MERGE => "merge",
+                    METHOD_GIT_REBASE => "rebase",
+                    _ => "cherry-pick",
+                };
+                let result = self.with_git_write(&params.workspace_id, |workspace| {
+                    let result = git::integrate(&workspace.root, operation, &params);
+                    // A failed command can leave a changed index and a paused operation.
+                    if matches!(&result, Err(error) if error.code == ErrorCode::Conflict) {
+                        self.broadcast.publish(workspace.state.publish_git_change());
+                    }
+                    result
                 })?;
                 to_value(&result)
             }
@@ -5475,24 +5496,167 @@ mod tests {
         assert!(drain_download_events(&download_stream).is_empty());
     }
 
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn integration_fixture(root: &Path) {
+        run_git(root, &["init", "-b", "main"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        run_git(root, &["config", "core.autocrlf", "false"]);
+        std::fs::write(root.join("file"), "base\n").unwrap();
+        run_git(root, &["add", "file"]);
+        run_git(root, &["commit", "-m", "base"]);
+        run_git(root, &["switch", "-c", "topic"]);
+        std::fs::write(root.join("file"), "topic\n").unwrap();
+        run_git(root, &["commit", "-am", "topic"]);
+        run_git(root, &["switch", "main"]);
+    }
+
+    #[test]
+    fn integration_operations_recover_and_replay() {
+        for (method, label) in [
+            (METHOD_GIT_MERGE, "merge"),
+            (METHOD_GIT_REBASE, "rebase"),
+            (METHOD_GIT_CHERRY_PICK, "cherry-pick"),
+        ] {
+            assert!(Core::is_git_write(method));
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            integration_fixture(root);
+            let core = Core::new();
+            let id = core.open_workspace(&root.to_string_lossy()).unwrap().id;
+            let call = |action: &str, target: Option<&str>, key: &str| {
+                core.call(method, &serde_json::json!({
+                    "workspace_id": id, "action": action, "target": target, "idempotency_key": key
+                }))
+            };
+            let status = || {
+                core.call(METHOD_GIT_STATUS, &serde_json::json!({"workspace_id":id}))
+                    .unwrap()
+            };
+            assert_eq!(
+                call("start", Some("--abort"), "invalid").unwrap_err().code,
+                ErrorCode::InvalidParams
+            );
+            assert!(call("continue", None, "wrong").is_err());
+            let base = run_git(root, &["rev-parse", "HEAD"]);
+            let start = || call("start", Some("topic"), "clean").unwrap();
+            assert_eq!(start(), start());
+            assert_eq!(run_git(root, &["show", "HEAD:file"]), "topic");
+            run_git(root, &["reset", "--hard", &base]);
+            std::fs::write(root.join("file"), "main\n").unwrap();
+            run_git(root, &["commit", "-am", "main"]);
+            let before = run_git(root, &["rev-parse", "HEAD"]);
+            for action in ["abort", "continue"] {
+                assert_eq!(
+                    call("start", Some("topic"), "conflict").unwrap_err().code,
+                    ErrorCode::Conflict
+                );
+                assert_eq!(status()["operation"], label);
+                assert!(!run_git(root, &["ls-files", "-u"]).is_empty());
+                if action == "continue" {
+                    std::fs::write(root.join("file"), "resolved\n").unwrap();
+                    core.call(
+                        METHOD_GIT_STAGE,
+                        &serde_json::json!({"workspace_id":id,"paths":["file"]}),
+                    )
+                    .unwrap();
+                }
+                call(action, None, action).unwrap_or_else(|e| panic!("{method} {action}: {e:?}"));
+                assert_eq!(status()["operation"], "");
+                if action == "abort" {
+                    assert_eq!(run_git(root, &["rev-parse", "HEAD"]), before);
+                } else {
+                    assert_eq!(run_git(root, &["show", "HEAD:file"]), "resolved");
+                }
+                assert!(run_git(root, &["status", "--porcelain"]).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn integration_merge_runs_hooks_in_linked_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        integration_fixture(&root);
+        run_git(&root, &["worktree", "add", "-b", "linked", "../linked"]);
+        let linked = dir.path().join("linked");
+        run_git(&linked, &["commit", "--allow-empty", "-m", "diverge"]);
+        let hook = root.join(".git/hooks/pre-merge-commit");
+        std::fs::write(&hook, "#!/bin/sh\necho blocked > hook-marker\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let core = Core::new();
+        let id = core.open_workspace(&linked.to_string_lossy()).unwrap().id;
+        let err = core
+            .call(
+                METHOD_GIT_MERGE,
+                &serde_json::json!({"workspace_id":id,"action":"start","target":"topic"}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(linked.join("hook-marker").exists());
+        core.call(
+            METHOD_GIT_MERGE,
+            &serde_json::json!({"workspace_id":id,"action":"abort"}),
+        )
+        .unwrap();
+        assert_eq!(run_git(&linked, &["show", "HEAD:file"]), "base");
+    }
+
+    #[test]
+    fn integration_cherry_pick_smudges_local_lfs() {
+        if !std::process::Command::new("git")
+            .args(["lfs", "version"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        integration_fixture(root);
+        run_git(root, &["lfs", "install", "--local", "--skip-repo"]);
+        run_git(root, &["switch", "topic"]);
+        run_git(root, &["lfs", "track", "*.bin"]);
+        std::fs::write(root.join("asset.bin"), b"local content").unwrap();
+        run_git(root, &["add", ".gitattributes", "asset.bin"]);
+        run_git(root, &["commit", "-m", "asset"]);
+        run_git(root, &["switch", "main"]);
+        let core = Core::new();
+        let id = core.open_workspace(&root.to_string_lossy()).unwrap().id;
+        core.call(
+            METHOD_GIT_CHERRY_PICK,
+            &serde_json::json!({"workspace_id":id,"action":"start","target":"topic"}),
+        )
+        .unwrap();
+        assert!(run_git(root, &["show", "HEAD:asset.bin"]).contains("oid sha256:"));
+        assert_eq!(
+            std::fs::read(root.join("asset.bin")).unwrap(),
+            b"local content"
+        );
+    }
+
     #[test]
     fn idempotent_git_mutations_replay() {
         use cob_server_protocol::GitCommitResult;
-
-        fn run_git(dir: &Path, args: &[&str]) -> String {
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

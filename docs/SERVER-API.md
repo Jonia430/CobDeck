@@ -114,13 +114,23 @@ files.download.finish 保留范围下载语义，允许空范围、跳读和重�
 | git.unstage | GitPathsParams | OperationResult |
 | git.discard | GitDiscardParams | OperationResult |
 | git.commit | GitCommitParams | GitCommitResult |
+| git.merge | GitIntegrationParams | OperationResult |
+| git.rebase | GitIntegrationParams | OperationResult |
+| git.cherry_pick | GitIntegrationParams | OperationResult |
 | git.push | GitPushParams | OperationResult |
 | git.push.status | GitPushParams（键必填） | GitPushStatus |
 | git.branch.create | GitBranchParams | OperationResult |
 | git.branch.switch | GitBranchParams | OperationResult |
 | git.branch.delete | GitBranchDeleteParams | OperationResult |
 
-只读查询复用 gix 等仓库实现，必要时调用系统 Git。patch 上限 2 MiB，留意截断字段。重命名保留原路径。写操作后重读状态。复杂合并和变基尚无 RPC。
+只读查询复用 gix 等仓库实现，必要时调用系统 Git。patch 上限 2 MiB，留意截断字段。重命名保留原路径。写操作后重读状态。
+
+**合并、变基与拣选**
+
+- 三个方法均传 `workspace_id`、`action` 和可选的 `idempotency_key`。每一步用独立的键。旧服务端可能返回 `unknown_method`。
+- `action=start` 必须提供 `target`，如 `topic` 或提交 ID。服务端解析为单个提交后执行。merge 合入当前分支，rebase 将当前分支变基到该提交，cherry_pick 拣选该提交。沿用主机 Git 的 hooks 和过滤器，关闭交互编辑。
+- 返回 `conflict` 时先读 `git.status`。若 `operation` 为对应的 `merge`、`rebase` 或 `cherry-pick`，可编辑冲突文件并用 `git.stage` 暂存，再调用原方法传 `action=continue`，或用 `action=abort` 中止。这两步省略 `target`。变基可能多次暂停。若没有进行中的操作，检查工作树、钩子和主机配置后再试。
+- 失败不缓存，断连后先核实 HEAD 与操作状态。中止作用于该工作树中当前同类操作，未绑定发起连接。暂不支持交互式变基、跳过提交或指定合并提交的主线父节点。
 
 **Git 推送与重连**
 

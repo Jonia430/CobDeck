@@ -3,7 +3,7 @@
 //! This crate is a pure protocol contract: message types, command DTOs,
 //! structured errors, and line-delimited JSON framing. It has no GPUI, Tokio,
 //! session, or desktop dependency so the desktop control endpoint, the
-//! `cobdeck ctl` CLI, and future frontends (MCP server, tmux shim) can share
+//! `cobdeck ctl` CLI, and future frontends (tmux shim) can share
 //! one wire definition.
 //!
 //! # Wire framing

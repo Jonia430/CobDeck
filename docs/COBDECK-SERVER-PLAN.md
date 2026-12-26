@@ -253,7 +253,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - `diff`/`log`/`branches` 已切到 gix 主路径并保留系统 Git fallback（§31），filters/LFS pointer/submodule/异常仓库/等时间戳排序等兼容测试与差异修复已完成（§33）；后续扩展到 hooks、真实 LFS 进程与更复杂仓库布局。
    - 接入 merge/rebase/cherry-pick/abort/continue/resolve 等复杂写操作。
    - push 的凭据交互、超时与进度流建模。
-8. **Agent 控制面与多 agent 协作（2026-12-21 更新已确认范围；协议 crate 已落地，控制面/CLI 待实现）**
+8. **Agent 控制面与多 agent 协作（协议见 §43，本地发现、身份和查询见 §62，协作命令由 G 跟进）**
    - 目标：让 CobDeck 内的 agent 能自动发现并操作 CobDeck 及同 workspace 的其他 agent——自己开 tab/分屏、启动子 agent、注入输入、读取屏幕、等待子 agent 空闲/退出、把焦点拉回自身，实现类似 tmux 的多 agent 协作，而不依赖外部 tmux。
    - 身份与自省：调用方以稳定 `pane_id` + 每 pane 独立的 capability token 识别（token 随终端启动环境注入）；tab/workspace 归属每次由布局实时反查，不依赖启动时环境变量快照。`whoami` 返回调用方 pane、当前 tab、workspace、cwd、agent 状态、host 等；`list` 的只读范围为 **B 档：仅调用方所在 workspace 内的全部 tab/pane 元数据**（id、标题、cwd、agent 状态、是否自己创建、是否可控制），不跨 workspace、不跨 host。
    - 布局与命名：`split` 在目标 pane（默认自身，可 `--pane`）所在 tab 内拆分（row/column，支持 `--cwd`/`--cmd`/`--title`/`--ratio`/`--no-focus`）；`new-tab` 在调用方所在 workspace 新建 tab（支持标题/cwd/命令/`--no-focus`）；`rename-pane` 改 `custom_title`；`rename-tab` 允许改自己创建的 tab，也允许改自己当前所在的 tab（不限定原为默认编号标题）。`send`/`capture`/`kill`/`rename-pane`/`split`/`focus` 仍限于自身 + 自己创建的 pane。
@@ -262,7 +262,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - Agent 状态：`whoami`/`list` 直接读取 `SessionHandle::meta()` 的归一化状态（`SessionStatus`：Starting/Unknown/Working/Thinking/Waiting/Blocked/Idle/Exited/Error）及 agent id/name/version、task、exit_code；不新建 agent 上报协议（上游 OSC 7501 Program Status Protocol rev 0.4 属后续，控制面不等它）。`wait --agent-idle` 要求 `meta.agent.is_some()`，并先观察到离开 Idle 再回到 Idle，避免 send 后立即误返回；普通 shell 报错并提示改用 `--exit`/`--pattern`。
    - 明确不暴露：工作区创建/删除/重命名/切换 active、改 workspace root/tag；跨 workspace/window 移动 tab/pane；host 切换与连接管理；设置、文件写、git 写；远程 pane（SSH/server）首版返回 `unsupported`；抢 OS 窗口焦点。
    - 首版技术选型：新增纯协议 crate `cob-control-protocol`（NDJSON 编解码，无 GPUI 依赖；已于第六波 T38 落地，§43：信封/11 个命令 DTO/`AgentStatus`/稳定错误码/纯 std 行编解码，仅依赖 serde/serde_json）+ 桌面端 `apps/desktop/src/control/` 本地控制面（回环 TCP `127.0.0.1:0` + NDJSON、状态目录 discovery 文件、监听在 `crate::runtime::runtime()`，需改 UI 状态的命令经每窗口 GPUI 任务回主线程）；外部入口为同二进制的 `cobdeck ctl` CLI（状态目录管理员 token 仅给外部 CLI，不注入 agent 环境；权限始终围绕 caller pane）。新 pane 注入 `COBDECK_CONTROL_ENDPOINT`/`COBDECK_CONTROL_TOKEN`/`COBDECK_PANE_ID`/`COBDECK_EXE`，不注入 workspace 快照。
-   - 推进顺序：共享协议 crate（已完成）→ 桌面本地控制面 → `cobdeck ctl` CLI（MVP）→ MCP server（`cobdeck mcp`）→ tmux 兼容 shim（PATH 前置 + `$TMUX`/`$TMUX_PANE` 翻译 `split-window`/`send-keys`/`capture-pane`/`list-panes` 子集，用于只认 tmux 的官方多 agent 功能）→ skill/指令一键安装 → 远程 pane 控制面（经 `cobdeck-server` 协议扩展）。与 M3 相关但不由 M3 验收口径约束，暂列独立待办。
+   - 推进顺序：共享协议 crate（已完成）→ 桌面本地控制面 → `cobdeck ctl` CLI（MVP）→ tmux 兼容 shim（PATH 前置 + `$TMUX`/`$TMUX_PANE` 翻译 `split-window`/`send-keys`/`capture-pane`/`list-panes` 子集，用于只认 tmux 的官方多 agent 功能）→ skill/指令一键安装 → 远程 pane 控制面（经 `cobdeck-server` 协议扩展）。MCP server（`cobdeck mcp`）不做（2026-12-26 决定）。与 M3 相关但不由 M3 验收口径约束，暂列独立待办。
 9. **长期演进**。命名 Session 与选择器、终端 RPC 命名与版本迁移、独立本地 Server 进程另行排期。首版本地布局仍由桌面保存，本地任务跟随桌面生命周期。
 
 ## 11. M0 骨架落地记录（2026-12-18）
@@ -1648,3 +1648,75 @@ cobdeck-server（每 Linux 用户一个 daemon，~/.cobdeck，单实例锁）
 - Windows GNU 临时仓库验证了模拟 AskPass、含测试口令的错误脱敏、阶段解析、超时、失败重试、成功幂等回放、阻塞期间断开和新连接查询，并比较裸仓库分支与本地 HEAD。未实测外部 HTTPS/SSH 托管、系统凭据管理器、Linux/macOS。未增加桌面凭据窗口或进度 UI。
 - 验证使用 `scripts/env.ps1`，将 TEMP、TMP、TMPDIR 指向工作区根下的独立测试目录。`cargo test -p cobdeck-server -p cob-server-core -p cob-server-protocol --no-fail-fast -- --test-threads=3` 共 236 项通过，日志见 `target/d-verify.log`。早期运行各出现一次文件搜索和单实例锁断言失败，最终复测均通过。`cargo fmt --all -- --check` 与 `git diff --check` 通过。
 - 未提交文件涉及 `crates/cob-server-core/src/{lib,push,workspace}.rs`、`crates/cob-server-protocol/src/lib.rs`、`apps/server/{src/lib,tests/stdio}.rs` 及三份 Server 文档。下一项为 E 轮复杂 Git 写操作。
+
+## 61. Git 合并、变基与拣选（2026-12-26）
+
+- E 轮共用 §57 写队列、仓库锁与成功幂等回放。新增 `git.merge`、`git.rebase`、`git.cherry_pick`，均支持 start、continue、abort。启动时解析单个提交，恢复前校验操作类型。Git 返回冲突时发布变更事件，客户端重读状态、编辑并用 `git.stage` 暂存。参数和恢复边界见 [Server API](SERVER-API.md)。
+- 临时仓库逐项检查成功、重放、冲突、暂存解决、继续、中止后 HEAD 和工作树。另测 linked worktree 的 pre-merge-commit 拒绝与中止，以及安装 Git LFS 时拣选本地对象后的指针和工作树内容。
+- 范围限服务端。未实测 Linux/macOS、远端 LFS、签名和交互式 hooks。未新增桌面 UI。未提交文件为 `crates/cob-server-core/src/{git,workspace}.rs`、`crates/cob-server-protocol/src/lib.rs` 和三份 Server 文档。下一项按会话表核对 F 轮进展。
+
+- Windows GNU 初测 5 项失败，其中 LFS 记录了 MSYS `sh.exe` 创建对象被拒绝。使用独立临时目录并确认 Git 可启动 shell 后，两轮三包回归各 239 项通过，0 失败，见 `target/e-recheck.log` 和 `target/e-script.log`。Git 跟踪确认执行了 `pre-merge-commit` 和 `git-lfs filter-process`。未修改测试断言或服务端逻辑。
+- 新增 `scripts/test-server.ps1`。在允许 Git 启动子进程的 Windows 环境运行 `powershell -NoProfile -File .\scripts\test-server.ps1`，预检 Git shell 和 LFS，使用 `target/server-test-$PID`，执行 `cargo test -p cobdeck-server -p cob-server-core -p cob-server-protocol --no-fail-fast -- --test-threads=3`。`cargo fmt -p cob-server-core -p cob-server-protocol -- --check` 和相关文件的 `git diff --check` 通过。
+
+## 62. 本地 Agent 控制服务（2026-12-26）
+
+- F 轮未提交，涉及 `apps/desktop/Cargo.toml`、`Cargo.lock`、桌面端 `src/main.rs`、`src/control/mod.rs`、`src/app.rs`、`src/app/control.rs`、`src/terminal_pane.rs` 和两份计划文档。G 轮并行修改部分相同文件。
+- 每个桌面进程监听 `127.0.0.1:0`，在状态目录生成 `control-<pid>-<uuid>.json`，含 version、endpoint、admin_token。服务释放时删除本实例文件，异常退出可能残留。Unix 创建模式 0600，Windows 继承状态目录 ACL。可读此文件的同用户进程拥有管理员权限，不能用 pane token 隔离有权读取状态目录的程序。
+- 每连接一行 NDJSON，外层为 `{"caller":"<pane_id>","token":"<token>","request":{"type":"request","id":1,"command":"whoami"}}`，可选外层 `workspace_id` 仅用于校验。响应为协议 Response 信封。管理员也必须指定唯一 caller。仅本地 shell 注入 §10 第 8 项的四个变量，重启换发 token，退出或失效后拒绝。
+- GPUI 主线程通过窗口弱引用实时查布局，按 caller 所在工作区返回 tab 和本地终端元数据。跨区、身份不匹配和歧义返回 `permission_denied`，管理员指定远端 pane 返回 `unsupported`。无效凭据不透露远端 pane 是否存在。
+
+- Windows GNU 下加载 `scripts/env.ps1`，将 `COBDECK_STATE_DIR` 指向独立的 `target/f-state-$PID`，执行 `cargo test -p cobdeck control --no-fail-fast`，1 项通过，399 项被过滤，见 `target/f-test.log`。初次测试因 GPUI 确定性调度器拒绝真实 I/O 线程唤醒而失败，启用测试执行器的 `allow_parking()` 后通过。覆盖真实回环 TCP、发现、非活动工作区查找、标签变化、跨区拒绝、重启撤销及模拟远端拒绝。F 涉及的 Rust 文件通过 `rustfmt --edition 2024 --config skip_children=true --check`，`git diff --check` 通过。未验证双窗口实机、真实 SSH、Linux 和 macOS。下一项 G 继续验证协作命令。
+
+## 63. CLI 与本地多 Agent 协作（2026-12-26）
+
+- G 轮已接入 F 的窗口路由，未提交。改动位于根 Cargo.toml、Cargo.lock、`crates/cob-control-cli/`、`apps/desktop/Cargo.toml`、桌面端 `src/main.rs`、`src/app.rs`、`src/control/mod.rs`、`src/app/control.rs`、`src/app/collaboration.rs`、`src/terminal_pane.rs` 和两份计划文档。部分文件与 F 共享。
+- `cobdeck ctl` 在桌面初始化前处理 11 个命令。pane 使用 §62 注入的环境变量，外部调用使用 `cobdeck ctl --discovery <文件> --caller <pane_id> list`，两种身份不可混用。只连接回环地址，输出 NDJSON Response。成功退出码 0，服务或连接错误 1，参数错误 2。
+- 命令示例为 `split --direction column --ratio 0.5 --no-focus`、`new-tab --title worker --cwd <目录> --cmd <命令>`、`rename-pane --pane <id> --title worker`、`rename-tab --tab <id> --title build`、`send --pane <id> "echo ready"`、`capture --pane <id>`、`wait --pane <id> --pattern ready --timeout-ms 5000`、`focus`、`kill --pane <id>`。send 默认追加回车，可传 --no-enter。wait 三选一，另有 --exit 和 --agent-idle。
+- 服务在 GPUI 主线程核对所有窗口，只有唯一匹配且通过身份和工作区校验后才执行命令。每窗口按实体记录自建 pane 和 tab，list 展示归属。读取、发送、分屏、焦点和终止限自身及直接自建 pane。可改当前 tab 或自建 tab 的标题。创建记录不持久化。
+- whoami 和 list 可以查询调用方所在的非活动本地工作区，其余命令限活动本地工作区。wait 由 Tokio 每隔最多 40 ms 重新投递检查，逐次校验身份和实时布局，断开即停止等待。读写分别限时 5 秒，每次窗口响应限时 3 秒。默认等待 30 秒，agent-idle 需要检测到 Agent 且先观察到忙碌再空闲。
+
+- Windows GNU 验证。运行 `cargo test --offline --target-dir target/g-cli -p cob-control-cli -p cob-control-protocol`，6 项 CLI 和 22 项协议测试通过。加载 `scripts/env.ps1`，将 COBDECK_STATE_DIR 指向 `target/g-ctl-isolated`，运行 `cargo test --offline -p cobdeck collaboration_isolated_local_panes -- --test-threads=1`，隔离 GPUI 测试 1 项通过（日志 `target/g-test.log`）。测试直接调用窗口接口，核对分屏、发送字节数、读取返回类型、未知目标拒绝和焦点恢复。等待条件使用模拟状态和文本验证，未断言真实 shell 回显。
+
+- 加载项目环境后 `cargo check --offline -p cobdeck` 通过，保留 5 条未使用代码警告（待 F 路由接入）。G 涉及的 Rust 文件格式检查和 `git diff --check` 通过。
+
+- 2026-12-26 与 F 联调完成，未提交。F 的唯一窗口路由和等待调度已接入 `DeckApp::collaborate`：九个协作命令先经 `control_snapshot` 鉴权并取实时布局，`wait` 在 `control` 的 40 ms 重投递循环中逐次重新鉴权，断连即停。`cargo check --offline -p cobdeck` 不再有未使用代码警告。
+- 联调修复：gpui-base Dock 的 `Panel::set_active` 在每个单面板分组首次显示时触发，原 `DockPanePanel::set_active` 将其当作焦点切换回调 `dock_pane_activated`，覆盖布局的 active pane，导致 `split --no-focus` 后活动窗格变成新分屏。移除该回调，`set_active` 只同步终端可见性；面板点击仍走 `dock_pane_activate`、编辑器/Diff 的鼠标捕获和终端的 `Activated` 事件。涉及 `apps/desktop/src/pane_dock.rs` 和 `apps/desktop/src/app.rs`。
+- Windows GNU 验证：加载 `scripts/env.ps1`，TEMP/TMP/TMPDIR 和 `COBDECK_STATE_DIR` 指向 `target` 下独立目录。`cargo test --offline -p cob-control-cli -p cob-control-protocol` 28 项通过（CLI 6、协议 22）；`cargo test --offline -p cobdeck` 399 项通过、1 项忽略（日志 `target/g-full-test.log`），含 `collaboration_isolated_local_panes` 的真实 shell 回显、越权拒绝、超时、分屏与新建标签 `--no-focus` 及焦点恢复。`cargo fmt --all -- --check`、`git diff --check`、`.\scripts\check-layers.ps1` 通过。未验证真实双窗口、真实 Agent（`--agent-idle` 仍用模拟状态）、Linux 和 macOS。下一项 H 按 §64 复核实际调用后决定排期，或先穿插 V1–V4。
+
+## 64. 协作扩展评估（2026-12-26）
+
+已复核 §61–63 的工作区实现。F、G 已提供本地控制服务和 ctl，MCP server 按 §10 第 8 项决定不做。H 完成设计评估，以下三项按需求独立排期，不新增运行时功能。建议先用 V3 收集真实 Agent 需求，能直接用 ctl 的客户端优先试点技能安装。
+
+### tmux 兼容子集
+
+已核对 [CLI](../crates/cob-control-cli/src/lib.rs)、[目标校验](../crates/cob-control-cli/src/dispatch.rs) 和 [桌面执行](../apps/desktop/src/app/collaboration.rs)。适配器需解析 ctl 的 JSON 响应，不能把整个响应直接输出给客户端。list 可见不等于可操作，目标必须唯一、可控且为自身或直接创建的 pane。省略目标时指向调用方，失效的显式目标不得省略。子 Agent 需要回写父 pane 时会被拒绝，建议由父级等待并读取结果。
+
+先收集目标 Agent 及版本在隔离环境中实际执行的参数、退出码和所需输出格式，脱敏后作为回归样例。只有必须按 tmux 方式调用的客户端才启用适配。仅在用户选定的本地 pane 前置 PATH、设置 TMUX 和 TMUX_PANE，已有 tmux 环境保持原样。按调用方维护 %编号到稳定 pane_id 的映射，每次重新检查权限，失效编号不能指向新 pane。
+
+| 候选调用 | 控制命令与验收边界 |
+|---|---|
+| split-window | 用 split --direction row 或 column 映射方向，后台创建加 --no-focus，验证左右、上下、焦点及返回的新编号。首版不接受 shell 命令串 |
+| list-panes | List 仅输出授权范围，先支持样例需要的编号格式，验证多窗口不串号 |
+| send-keys | Send 只接收字面文本和显式末尾 Enter，无 Enter 时必须传 --no-enter。验证空格、中文和只发送一次 |
+| capture-pane -p | capture 经 control_text 读取最新帧可见文本，验证换行和空屏，拒绝历史范围 |
+
+先解析完整参数再执行。未知格式、组合键、命令链和越权目标均返回非零，诊断走 stderr，不转交系统 tmux。若客户端依赖真实 socket 或历史缓冲，暂停该客户端的兼容承诺。
+
+### 技能和指令安装
+
+优先验证能直接使用 ctl 的客户端。先确定一个客户端版本、项目级加载目录及其对项目指令的信任方式。建议由用户主动预览并安装随包提供的版本化模板，仅说明命令、权限和超时处理，禁止写入凭据、端点或固定 pane 编号。首版仅管理独立文件，需合并共享指令文件的客户端暂缓。
+
+限制写入选定项目，拒绝链接或目录联接越界。首次安装不得覆盖同名文件，按清单记录相对路径、版本和内容摘要。同版重装无变化，升级仅替换未修改的受管文件，卸载保留用户修改。用临时项目验证冲突、只读目录、写入中断回滚和卸载，再用目标 Agent 验证模板可发现且能执行 whoami。
+
+### 远端控制授权与协议
+
+先确认需求是本地 Agent 操作已连接的远端 pane，还是远端 Agent 主动发起控制。建议仅评估前者的只读试点。后者需要独立的远端身份签发与撤销设计。沿用 [Server API](SERVER-API.md) 的 SSH 通道，禁止转发桌面 token、管理员凭据或开放反向控制端口。SSH 登录用户可启动 shell，控制授权仅约束该接口。
+
+1. 桌面验证调用方 token，实时核对窗口和工作区。用户明确授予指定调用方对指定远端 Session 和 pane 的操作集合，默认拒绝。读取屏幕单独授权。
+2. 建议协商 control.v1 能力，缺失时返回 unsupported。由服务端向当前已附着连接签发短期授权句柄，绑定连接、工作区、Session、pane 实例和操作集合。桌面保留句柄，按调用方隔离。每次请求携带请求 ID、句柄、目标和操作，服务端复核归属及有效期，拒绝客户端自行声明的权限。
+3. 先验证受限 List。Capture 需先确认可见帧来源和大小限制，禁止用原始 PTY 回放替代。Send、Split、Kill 暂不开放。撤权、分离、断线或实例替换即失效，重连重新授权。日志只记操作、脱敏标识和结果。
+4. 用隔离 daemon 验证旧版本降级、跨连接复用、跨工作区访问、未授权读取、过期、撤销和重连后旧句柄拒绝。失败不得泄露目标内容或回退到直接终端输入。
+
+### 验证和交接
+
+本轮复跑 cargo test -p cob-control-protocol -p cob-control-cli --offline --quiet，协议 22 项、CLI 6 项全部通过。git diff --check -- docs 通过。桌面集成结果见 §63，本轮未重跑。H 仅更新 docs/COBDECK-SERVER-PLAN.md 和 docs/SERVER-WORK-SESSIONS.md，未提交。各平台真实 Agent、tmux 适配、安装及远端授权均未实测。下一项建议 V3，其他 V1–V4 验收可独立推进。

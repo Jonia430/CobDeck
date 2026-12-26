@@ -407,6 +407,94 @@ pub fn commit(
     })
 }
 
+pub(crate) fn integrate(
+    root: &Path,
+    op: &str,
+    params: &cob_server_protocol::GitIntegrationParams,
+) -> Result<OperationResult, CoreError> {
+    use cob_server_protocol::{ErrorCode, GitIntegrationAction as Action};
+    use std::process::{Command, Stdio};
+    let repo = open_repo(root)?;
+    let active = repo.operation().label();
+    let command = || {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(repo.root())
+            .env("GIT_EDITOR", ":")
+            .env("GIT_SEQUENCE_EDITOR", ":")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    };
+    let failed = |_| CoreError::new(ErrorCode::Internal, "cannot execute git");
+    let mut cmd = command();
+    cmd.arg(op);
+    match (&params.action, params.target.as_deref()) {
+        (Action::Start, Some(target)) => {
+            if !active.is_empty() {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "git operation already in progress",
+                ));
+            }
+            if target.is_empty() || target.starts_with('-') || target.chars().any(char::is_control)
+            {
+                return Err(CoreError::invalid_params("invalid git target"));
+            }
+            // Pass only a single verified commit to the mutating command.
+            let resolved = command()
+                .args([
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{target}^{{commit}}"),
+                ])
+                .stdout(Stdio::piped())
+                .output()
+                .map_err(failed)?;
+            let hash = std::str::from_utf8(&resolved.stdout)
+                .unwrap_or_default()
+                .trim();
+            if !resolved.status.success()
+                || !matches!(hash.len(), 40 | 64)
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(CoreError::invalid_params("expected one git commit"));
+            }
+            if op == "merge" {
+                cmd.arg("--no-edit");
+            }
+            cmd.arg(hash);
+        }
+        (Action::Continue | Action::Abort, None) => {
+            if active != op {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "git operation does not match",
+                ));
+            }
+            cmd.arg(if params.action == Action::Continue {
+                "--continue"
+            } else {
+                "--abort"
+            });
+        }
+        _ => return Err(CoreError::invalid_params("target required only for start")),
+    }
+    if !cmd.status().map_err(failed)?.success() {
+        return Err(CoreError::new(
+            ErrorCode::Conflict,
+            if repo.operation().label() == op {
+                "git operation paused; inspect git.status before continuing or aborting"
+            } else {
+                "git operation failed; check working tree and hooks"
+            },
+        ));
+    }
+    Ok(OperationResult::ok())
+}
+
 pub fn push(root: &Path, _params: GitPushParams) -> Result<OperationResult, CoreError> {
     let repo = open_repo(root)?;
     repo.push().map_err(CoreError::from_git)?;

@@ -79,6 +79,7 @@ impl EventEmitter<PaneEvent> for TerminalPane {}
 #[derive(Clone)]
 enum Transport {
     Local {
+        token: String,
         host: Arc<SessionHost>,
         cwd: PathBuf,
     },
@@ -196,12 +197,12 @@ impl TerminalPane {
         line_timestamps: bool,
     ) -> Self {
         let host = Arc::new(SessionHost::new());
-        let session = Self::start_session(&host, &cwd, palette);
+        let (session, token) = Self::start_session(&host, &cwd, palette, &pane_id, cx);
         let history = CommandHistoryStore::load(prefs::local_history_path());
         let base_title = SharedString::from(session.label().to_string());
         Self::with_session(
             pane_id,
-            Transport::Local { cwd, host },
+            Transport::Local { cwd, host, token },
             session,
             history,
             base_title,
@@ -384,8 +385,12 @@ impl TerminalPane {
         host: &SessionHost,
         cwd: &std::path::Path,
         palette: cob_term_core::Palette,
-    ) -> Arc<SessionHandle> {
+        pane_id: &str,
+        cx: &Context<Self>,
+    ) -> (Arc<SessionHandle>, String) {
+        let token = uuid::Uuid::new_v4().to_string();
         let config = SessionConfig {
+            env: crate::control::environment(cx, pane_id, &token),
             cwd: Some(cwd.to_path_buf()),
             cols: 120,
             rows: 32,
@@ -393,8 +398,11 @@ impl TerminalPane {
             label: String::new(),
             ..Default::default()
         };
-        host.create_embedded(config)
-            .expect("failed to start local shell")
+        (
+            host.create_embedded(config)
+                .expect("failed to start local shell"),
+            token,
+        )
     }
 
     fn install_view(&mut self, cx: &mut Context<Self>) {
@@ -1198,6 +1206,60 @@ impl TerminalPane {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_token(&self) -> String {
+        let Transport::Local { token, .. } = &self.transport else {
+            panic!()
+        };
+        token.clone()
+    }
+
+    pub(crate) fn accepts_token(&self, supplied: &str) -> bool {
+        matches!(&self.transport,Transport::Local{token,..} if token==supplied)
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.meta().status.is_terminal())
+    }
+
+    pub(crate) fn control_info(&self, is_self: bool) -> Option<cob_control_protocol::PaneInfo> {
+        use cob_control_protocol::{AgentInfo, AgentState, AgentStatus, PaneInfo};
+        if self.is_remote() {
+            return None;
+        }
+        let meta = self.session.as_ref()?.meta();
+        let status = match meta.status {
+            SessionStatus::Starting => AgentStatus::Starting,
+            SessionStatus::Unknown => AgentStatus::Unknown,
+            SessionStatus::Working => AgentStatus::Working,
+            SessionStatus::Thinking => AgentStatus::Thinking,
+            SessionStatus::Waiting => AgentStatus::Waiting,
+            SessionStatus::Blocked => AgentStatus::Blocked,
+            SessionStatus::Idle => AgentStatus::Idle,
+            SessionStatus::Exited => AgentStatus::Exited,
+            SessionStatus::Error => AgentStatus::Error,
+        };
+        Some(PaneInfo {
+            pane_id: self.pane_id.clone(),
+            title: Some(self.title().to_string()),
+            custom_title: self.custom_title.as_ref().map(ToString::to_string),
+            cwd: self.working_dir().map(|p| p.display().to_string()),
+            agent: AgentState {
+                status,
+                agent: meta.agent.as_ref().map(|a| AgentInfo {
+                    id: a.id.clone(),
+                    name: a.name.clone(),
+                    version: a.version.clone(),
+                }),
+                task: meta.task.clone(),
+                exit_code: meta.exit_code,
+            },
+            is_self,
+            created_by_caller: false,
+            controllable: is_self,
+        })
+    }
+
     pub fn cwd_display(&self) -> String {
         match &self.transport {
             Transport::Local { cwd, .. } => cwd.display().to_string(),
@@ -1256,6 +1318,15 @@ impl TerminalPane {
         {
             session.write_text(text.to_string());
         }
+    }
+
+    pub(crate) fn control_text(&self, cx: &App) -> String {
+        self.session
+            .as_ref()
+            .and_then(|s| s.frames().peek())
+            .or_else(|| self.view.as_ref()?.read(cx).frame.clone())
+            .map(|frame| frame.visible_text())
+            .unwrap_or_default()
     }
 
     /// The handle that receives terminal keystrokes: the terminal view once
@@ -1354,8 +1425,10 @@ impl TerminalPane {
         self.connect_error = None;
         self.focus_on_ready = false;
         match self.transport.clone() {
-            Transport::Local { cwd, host } => {
-                let session = Self::start_session(&host, &cwd, self.palette);
+            Transport::Local { cwd, host, .. } => {
+                let (session, token) =
+                    Self::start_session(&host, &cwd, self.palette, &self.pane_id, cx);
+                self.transport = Transport::Local { cwd, host, token };
                 self.base_title = SharedString::from(session.label().to_string());
                 self.session = Some(session);
                 self.connecting = false;

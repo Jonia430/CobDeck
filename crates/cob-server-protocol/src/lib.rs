@@ -103,6 +103,9 @@ pub const METHOD_GIT_BRANCHES: &str = "git.branches";
 pub const METHOD_GIT_STAGE: &str = "git.stage";
 pub const METHOD_GIT_UNSTAGE: &str = "git.unstage";
 pub const METHOD_GIT_DISCARD: &str = "git.discard";
+pub const METHOD_GIT_MERGE: &str = "git.merge";
+pub const METHOD_GIT_REBASE: &str = "git.rebase";
+pub const METHOD_GIT_CHERRY_PICK: &str = "git.cherry_pick";
 pub const METHOD_GIT_COMMIT: &str = "git.commit";
 pub const METHOD_GIT_PUSH: &str = "git.push";
 /// Poll a keyed push across connections to the same daemon.
@@ -1199,6 +1202,23 @@ pub struct GitDiscardParams {
     pub staged: bool,
     /// Optional idempotency key for safe retries of this mutation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitIntegrationAction {
+    Start,
+    Continue,
+    Abort,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitIntegrationParams {
+    pub workspace_id: String,
+    pub action: GitIntegrationAction,
+    pub target: Option<String>,
     pub idempotency_key: Option<String>,
 }
 

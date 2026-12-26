@@ -1,0 +1,11 @@
+[package]
+name = "cob-control-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cob-control-protocol = { path = "../cob-control-protocol" }
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context"] }
+serde_json.workspace = true

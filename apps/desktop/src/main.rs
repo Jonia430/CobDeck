@@ -10,6 +10,7 @@ mod app;
 mod backend;
 mod command_history;
 mod connections;
+mod control;
 mod diff_pane;
 mod editor;
 mod editor_model;
@@ -105,6 +106,15 @@ fn init_logging() {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("ctl")) {
+        // The Windows GUI subsystem has no console when launched interactively.
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+        std::process::exit(cob_control_cli::run(std::env::args_os().skip(1)));
+    }
     install_panic_hook();
     init_logging();
     let state_dir = prefs::ensure_state_dir();
@@ -130,6 +140,7 @@ fn main() {
             gpui_kit::init(cx);
             editor::register_extra_grammars();
             prefs::install(cx);
+            control::install(cx);
             app::bind_keys(cx);
 
             // The window opens where the last run left it: the 0.x shell keeps

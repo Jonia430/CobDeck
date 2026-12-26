@@ -1231,6 +1231,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cob-control-cli"
+version = "0.2.6"
+dependencies = [
+ "clap",
+ "cob-control-protocol",
+ "serde_json",
+]
+
+[[package]]
 name = "cob-control-protocol"
 version = "0.2.6"
 dependencies = [
@@ -1481,6 +1490,8 @@ dependencies = [
  "cob-brand",
  "cob-config",
  "cob-connections",
+ "cob-control-cli",
+ "cob-control-protocol",
  "cob-fs",
  "cob-git",
  "cob-gitcmd",
@@ -1513,6 +1524,7 @@ dependencies = [
  "tokio",
  "tree-sitter",
  "tree-sitter-containerfile",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

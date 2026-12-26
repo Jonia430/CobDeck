@@ -937,22 +937,14 @@ impl BasePanel for DockPanePanel {
         false
     }
 
-    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        // Every CobDeck pane owns a single-panel Dock group, so this edge
+        // reports that the group became visible, not that the user focused
+        // the pane. Layout owns the active pane; panel clicks and terminal
+        // activation call `dock_pane_activate` or `activate_pane` themselves.
         if let Some(terminal) = self.content.terminal().cloned() {
             terminal.update(cx, |terminal, cx| terminal.set_visible(active, cx));
         }
-        if !active {
-            return;
-        }
-
-        let owner = self.owner.clone();
-        let tab_id = self.tab_id.clone();
-        let pane_id = self.pane_id.clone();
-        cx.defer_in(window, move |_, window, cx| {
-            let _ = owner.update(cx, |app, cx| {
-                app.dock_pane_activated(&tab_id, &pane_id, window, cx);
-            });
-        });
     }
 
     fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, cx: &mut Context<Self>) {

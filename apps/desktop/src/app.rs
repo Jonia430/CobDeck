@@ -6319,9 +6319,12 @@ impl DeleteDialogMode {
     }
 }
 
+pub(crate) mod collaboration;
+mod control;
 mod session_tree;
 
 pub struct DeckApp {
+    collaboration: collaboration::Collaboration,
     tree: Option<session_tree::Tree>,
     workspaces: WorkspaceSet,
     active_ws: String,
@@ -8139,6 +8142,7 @@ impl DeckApp {
             .map(|host| vec![host.id()])
             .unwrap_or_default();
 
+        crate::control::register(window.window_handle(), cx);
         let mut app = Self {
             workspaces,
             active_ws,
@@ -8164,6 +8168,7 @@ impl DeckApp {
             server_sessions: ServerSessionRegistry::new(),
             root_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle().tab_stop(false),
+            collaboration: Default::default(),
             window_id: window.window_handle().window_id(),
             tool_panels: Vec::new(),
             pane_docks: HashMap::new(),
@@ -19324,6 +19329,236 @@ mod session_pane_zoom_tests {
     }
 
     #[gpui_kit::test]
+    fn collaboration_isolated_local_panes(cx: &mut TestAppContext) {
+        use cob_control_protocol::{ControlErrorCode as Code, ControlResult as R};
+        use std::time::Duration;
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| crate::control::install_in(cx, dir.path().to_owned()));
+        let path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let endpoint = data["endpoint"].as_str().unwrap().parse().unwrap();
+        let shell = open_shell(cx);
+        let (caller, token, peer) = shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.create_terminal_tab(None, window, cx);
+                let peer = app
+                    .current_space()
+                    .unwrap()
+                    .layout
+                    .active()
+                    .unwrap()
+                    .active_pane
+                    .clone()
+                    .unwrap();
+                app.create_terminal_tab(None, window, cx);
+                let space = app.current_space().unwrap();
+                let id = space.layout.active().unwrap().active_pane.clone().unwrap();
+                let token = space.panes[&id].terminal().unwrap().read(cx).test_token();
+                (id, token, peer)
+            })
+        });
+        let start = |args: &[&str]| {
+            let id = caller.clone();
+            let token = token.clone();
+            let args: Vec<std::ffi::OsString> = std::iter::once("ctl")
+                .chain(args.iter().copied())
+                .map(Into::into)
+                .collect();
+            std::thread::spawn(move || {
+                cob_control_cli::run_pane(endpoint, &id, &token, args).unwrap()
+            })
+        };
+        let run = |cx: &gpui_kit::VisualTestContext, args: &[&str]| {
+            let task = start(args);
+            while !task.is_finished() {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            task.join().unwrap()
+        };
+        let Some(R::Whoami(me)) = run(shell.cx, &["whoami"]).result else {
+            panic!()
+        };
+        assert_eq!(me.pane_id, caller);
+        for cmd in [
+            "send",
+            "capture",
+            "wait",
+            "kill",
+            "focus",
+            "split",
+            "rename-pane",
+        ] {
+            let mut args = vec![cmd, "--pane", &peer];
+            match cmd {
+                "send" => args.push("denied"),
+                "wait" => args.push("--exit"),
+                "rename-pane" => args.extend(["--title", "denied"]),
+                _ => {}
+            }
+            assert_eq!(
+                run(shell.cx, &args).error.unwrap().code,
+                Code::PermissionDenied
+            );
+        }
+        let Some(R::Split(child)) = run(
+            shell.cx,
+            &[
+                "split",
+                "--direction",
+                "row",
+                "--ratio",
+                "0.4",
+                "--no-focus",
+            ],
+        )
+        .result
+        else {
+            panic!()
+        };
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            let active = app.current_space().unwrap().layout.active().unwrap();
+            assert_eq!(active.active_pane.as_deref(), Some(caller.as_str()));
+        });
+        let id = child.pane_id.as_str();
+        assert!(
+            run(
+                shell.cx,
+                &["rename-pane", "--pane", id, "--title", "worker"]
+            )
+            .is_ok()
+        );
+        let Some(R::List(list)) = run(shell.cx, &["list"]).result else {
+            panic!()
+        };
+        let info = list
+            .tabs
+            .iter()
+            .flat_map(|t| &t.panes)
+            .find(|p| p.pane_id == id)
+            .unwrap();
+        assert!(info.created_by_caller && info.controllable);
+        assert_eq!(info.custom_title.as_deref(), Some("worker"));
+        let pending = start(&[
+            "wait",
+            "--pane",
+            id,
+            "--pattern",
+            "\nG_READY",
+            "--timeout-ms",
+            "10000",
+        ]);
+        let Some(R::Send(sent)) = run(shell.cx, &["send", "--pane", id, "echo G_READY"]).result
+        else {
+            panic!()
+        };
+        assert_eq!(sent.bytes, 13);
+        while !pending.is_finished() {
+            assert!(run(shell.cx, &["whoami"]).is_ok());
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let waited = pending.join().unwrap();
+        assert!(matches!(waited.result, Some(R::Wait(_))), "{waited:?}");
+        let Some(R::Capture(capture)) = run(shell.cx, &["capture", "--pane", id]).result else {
+            panic!()
+        };
+        assert!(
+            capture.text.lines().any(|line| line.trim() == "G_READY"),
+            "{:?}",
+            capture.text
+        );
+        assert_eq!(
+            run(
+                shell.cx,
+                &[
+                    "wait",
+                    "--pane",
+                    id,
+                    "--pattern",
+                    "G_ABSENT",
+                    "--timeout-ms",
+                    "5100"
+                ]
+            )
+            .error
+            .unwrap()
+            .code,
+            Code::Timeout
+        );
+        assert_eq!(
+            run(shell.cx, &["wait", "--pane", id, "--agent-idle"])
+                .error
+                .unwrap()
+                .code,
+            Code::InvalidRequest
+        );
+        let Some(R::NewTab(tab)) =
+            run(shell.cx, &["new-tab", "--title", "work", "--no-focus"]).result
+        else {
+            panic!()
+        };
+        assert!(
+            run(
+                shell.cx,
+                &["rename-tab", "--tab", &tab.tab_id, "--title", "build"]
+            )
+            .is_ok()
+        );
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            assert_eq!(
+                app.current_space()
+                    .unwrap()
+                    .layout
+                    .active()
+                    .unwrap()
+                    .active_pane
+                    .as_ref(),
+                Some(&caller)
+            );
+        });
+        assert!(run(shell.cx, &["focus", "--pane", &tab.pane_id]).is_ok());
+        let Some(R::List(list)) = run(shell.cx, &["list"]).result else {
+            panic!()
+        };
+        assert!(
+            list.tabs
+                .iter()
+                .any(|t| t.active && t.created_by_caller && t.title == "build")
+        );
+        assert!(run(shell.cx, &["focus"]).is_ok());
+        assert!(run(shell.cx, &["kill", "--pane", &tab.pane_id]).is_ok());
+        assert!(run(shell.cx, &["send", "--pane", id, "exit"]).is_ok());
+        let exited = run(
+            shell.cx,
+            &["wait", "--pane", id, "--exit", "--timeout-ms", "10000"],
+        );
+        assert!(matches!(exited.result, Some(R::Wait(_))), "{exited:?}");
+        shell.cx.update(|window, cx| {
+            let app = shell.app.read(cx);
+            let space = app.current_space().unwrap();
+            let active = space.layout.active().unwrap();
+            assert!(
+                space.panes[&caller]
+                    .terminal()
+                    .unwrap()
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert_eq!(active.active_pane.as_ref(), Some(&caller));
+        });
+    }
+
+    #[gpui_kit::test]
     fn dragging_a_pane_to_the_tab_bar_creates_a_new_tab(cx: &mut TestAppContext) {
         let mut shell = open_shell(cx);
         let workspace_id = shell.workspace_a.clone();
@@ -19581,6 +19816,108 @@ mod session_pane_zoom_tests {
             assert!(!app.spaces.contains_key(&workspace_id));
             assert!(!app.pane_docks.contains_key(&key));
         });
+    }
+
+    #[gpui_kit::test]
+    fn control_routes_live_layout_and_revokes_restarted_pane(cx: &mut TestAppContext) {
+        // Real TCP and PTY events wake GPUI from the Tokio worker threads.
+        cx.executor().allow_parking();
+        use cob_control_protocol::{
+            ControlCommand, ControlErrorCode, ControlResult, Envelope, Request,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| crate::control::install_in(cx, dir.path().to_owned()));
+        let path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let discovery: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let endpoint = discovery["endpoint"].as_str().unwrap();
+        assert!(endpoint.starts_with("127.0.0.1:"));
+        let mut shell = open_shell(cx);
+        let ws = shell.workspace_b.clone();
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("control-tab", "test", "control-pane"));
+        set_layout(&mut shell, &ws, layout);
+        let pane = shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                let space = app.spaces.get_mut(&ws).unwrap();
+                DeckApp::install_local_terminal(
+                    space,
+                    "control-pane".into(),
+                    space.root.clone(),
+                    window,
+                    cx,
+                )
+            })
+        });
+        let token = shell.cx.update(|_, cx| pane.read(cx).test_token());
+        let exchange = |shell: &mut TestShell<'_>, token: &str, scope: Option<&str>, command| {
+            let frame = serde_json::json!({"caller":"control-pane","token":token,"workspace_id":scope,
+                "request":Envelope::Request(Request::new(42,command))});
+            let mut socket = std::net::TcpStream::connect(endpoint).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(6)))
+                .unwrap();
+            cob_control_protocol::write_line(&mut socket, &frame).unwrap();
+            let reader = std::thread::spawn(move || {
+                cob_control_protocol::read_message::<_, Envelope>(&mut std::io::BufReader::new(
+                    socket,
+                ))
+                .unwrap()
+                .unwrap()
+            });
+            while !reader.is_finished() {
+                shell.cx.run_until_parked();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let Envelope::Response(response) = reader.join().unwrap() else {
+                panic!()
+            };
+            assert_eq!(response.id, 42);
+            response
+        };
+        let me = exchange(&mut shell, &token, None, ControlCommand::Whoami);
+        let Some(ControlResult::Whoami(me)) = me.result else {
+            panic!("{:?}", me.error)
+        };
+        assert_eq!(me.workspace_id, ws);
+        assert_eq!(me.tab_id, "control-tab");
+        let other = shell.workspace_a.clone();
+        let refused = exchange(&mut shell, &token, Some(&other), ControlCommand::List);
+        assert_eq!(
+            refused.error.unwrap().code,
+            ControlErrorCode::PermissionDenied
+        );
+        let mut moved = Layout::new();
+        moved.add_tab(TabLayout::new("moved", "new", "control-pane"));
+        set_layout(&mut shell, &ws, moved);
+        let list = exchange(&mut shell, &token, None, ControlCommand::List);
+        let Some(ControlResult::List(list)) = list.result else {
+            panic!()
+        };
+        assert_eq!(list.tabs.len(), 1);
+        assert_eq!(list.tabs[0].tab_id, "moved");
+        assert!(list.tabs[0].panes[0].is_self);
+        shell
+            .cx
+            .update(|window, cx| pane.update(cx, |pane, cx| pane.restart_from_ui(window, cx)));
+        let stale = exchange(&mut shell, &token, None, ControlCommand::Whoami);
+        assert_eq!(
+            stale.error.unwrap().code,
+            ControlErrorCode::PermissionDenied
+        );
+        let admin = discovery["admin_token"].as_str().unwrap();
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, _| {
+                app.spaces.get_mut(&ws).unwrap().remote_root = Some("/remote".into());
+            })
+        });
+        let remote = exchange(&mut shell, admin, None, ControlCommand::List);
+        assert_eq!(remote.error.unwrap().code, ControlErrorCode::Unsupported);
     }
 
     #[gpui_kit::test]
@@ -22163,27 +22500,6 @@ impl DeckApp {
             ));
         }
         wrapper.into_any_element()
-    }
-
-    pub(crate) fn dock_pane_activated(
-        &mut self,
-        tab_id: &str,
-        pane_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(space) = self.current_space_mut() else {
-            return;
-        };
-        if !space.layout.activate_tab(tab_id) || !space.layout.set_active_pane(tab_id, pane_id) {
-            return;
-        }
-        if let Some(editor) = space.panes.get(pane_id).and_then(PaneItem::editor).cloned() {
-            editor.update(cx, |pane, cx| pane.check_external(window, cx));
-        }
-        self.focus_active_tab(window, cx);
-        self.persist_layouts(cx);
-        cx.notify();
     }
 
     pub(crate) fn dock_pane_activate(
