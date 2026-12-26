@@ -14,6 +14,65 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
+#[ignore = "requires COBDECK_REAL_SSH_* and an installed remote Server"]
+async fn real_ssh_workspace() -> anyhow::Result<()> {
+    use cob_server_bootstrap::{SshServerTransport, ensure_compatible_server};
+    use std::env::var;
+    let config = cob_ssh::SshConfig {
+        host: var("COBDECK_REAL_SSH_HOST")?,
+        port: 22,
+        user: var("COBDECK_REAL_SSH_USER")?,
+        auth: cob_ssh::SshAuth::Password(var("COBDECK_REAL_SSH_PASSWORD")?.into()),
+        cols: 120,
+        rows: 32,
+        scrollback: 10000,
+        accept_unknown_host_key: false,
+        known_hosts_path: Some(var("COBDECK_REAL_SSH_KNOWN_HOSTS")?.into()),
+        known_hosts_fallback_path: None,
+        inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
+    };
+    let control = cob_ssh::connect_control(config.clone()).await?.control;
+    let transport = SshServerTransport::new(&control);
+    let home = transport.deployment_home().await?;
+    let shell = control.open_shell(&config).await?;
+    eprintln!("SSH shell opened");
+    let version = env!("CARGO_PKG_VERSION");
+    let install = if let Some(path) = std::env::var_os("COBDECK_REAL_SSH_INSTALL_X64") {
+        cob_server_bootstrap::ensure_server(
+            &transport,
+            &home,
+            version,
+            &std::fs::read(path)?,
+            Some(ServerTarget::LinuxX86_64),
+        )
+        .await?
+    } else {
+        ensure_compatible_server(&transport, &home, version, |_| {
+            anyhow::bail!("remote Server missing")
+        })
+        .await?
+    };
+    eprintln!("uploaded={}", install.uploaded);
+    let stream = open_stdio_stream(&control, &install).await?;
+    let (client, _) = Client::connect(stream, ClientIdentity::default()).await?;
+    client.host_info().await?;
+    client.attach_tree().await?;
+    let ws: WorkspaceInfo = client
+        .request_typed(METHOD_WORKSPACE_OPEN, &OpenWorkspaceParams { root: home })
+        .await?;
+    eprintln!("workspace.open OK");
+    client
+        .request(METHOD_FILES_LIST, json!({"workspace_id":ws.id,"path":""}))
+        .await?;
+    client.health().await?;
+    shell.terminal.kill();
+    client.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn attaches_remote_server_over_ssh_exec_stream() {
     let workspace = tempfile::tempdir().unwrap();
     let state_dir = tempfile::tempdir().unwrap();
@@ -70,6 +129,8 @@ async fn attaches_remote_server_over_ssh_exec_stream() {
         );
     }
     assert_eq!(client.health().await.unwrap().status, "ok");
+    client.host_info().await.unwrap();
+    client.attach_tree().await.unwrap();
 
     let opened: WorkspaceInfo = client
         .request_typed(
@@ -89,9 +150,49 @@ async fn attaches_remote_server_over_ssh_exec_stream() {
         .await
         .unwrap();
     assert!(listing["entries"].is_array());
+    client.attach_tree().await.unwrap();
+    assert_eq!(client.health().await.unwrap().status, "ok");
 
     client.close().await;
     drop(session);
+}
+
+#[test]
+fn closed_ssh_client_can_be_dropped_on_the_ui_thread() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (client, _ssh, _session, _state) = runtime.block_on(async {
+        let state = tempfile::tempdir().unwrap();
+        let ssh = TestSshServer::start().await.unwrap();
+        ssh.set_exec_program(
+            env!("CARGO_BIN_EXE_cobdeck-server"),
+            vec![
+                "--stdio".into(),
+                "--state-dir".into(),
+                state.path().display().to_string(),
+            ],
+        );
+        let session = ssh.connect().await.unwrap();
+        let stream = session
+            .control
+            .open_exec_stream("server", Duration::from_secs(5))
+            .await
+            .unwrap();
+        let (client, _) = Client::connect(stream, ClientIdentity::default())
+            .await
+            .unwrap();
+        // Reproduce a closed reader while retaining its write half in the UI.
+        session.control.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !client.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        (client, ssh, session, state)
+    });
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    drop(client);
 }
 
 #[tokio::test]

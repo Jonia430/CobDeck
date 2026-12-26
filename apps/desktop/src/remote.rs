@@ -1,5 +1,4 @@
-//! Authenticate the SSH control connection, bootstrap Server and read the
-//! login directory via host.info. Terminals are created separately by Server.
+//! Authenticate SSH independently of the optional workspace Server.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -157,25 +156,18 @@ pub(crate) async fn connect(
             client: None,
         });
     }
-    // Deployment needs an absolute directory before host.info is available.
+    // Only resolve the login directory here. Server deployment belongs to the
+    // background workspace connection and must never gate an SSH login.
     let transport = cob_server_bootstrap::SshServerTransport::new(&session.control);
-    let bootstrap = tokio::time::timeout(Duration::from_secs(6), transport.deployment_home())
+    let home = tokio::time::timeout(Duration::from_secs(6), transport.deployment_home())
         .await
-        .map_err(|error| format!("{} (SSH pwd): {error}", tr("Server 部署失败")))?
-        .map_err(|error| format!("{}: {error}", tr("Server 部署失败")))?;
-    let client = crate::remote_server::connect_server_client(&session.control, &bootstrap)
-        .await
-        .map_err(|error| format!("{error:#}"))?;
-    let home = client
-        .host_info()
-        .await
-        .map_err(|error| format!("{} (host.info): {error}", tr("Server 部署失败")))?
-        .home;
+        .map_err(|error| format!("{} (SSH pwd): {error}", tr("SSH 连接失败")))?
+        .map_err(|error| format!("{} (SSH pwd): {error}", tr("SSH 连接失败")))?;
     if !home.starts_with('/') || home.contains('\0') {
-        return Err(format!("Invalid host.info home: {home:?}"));
+        return Err(format!("Invalid SSH login directory: {home:?}"));
     }
     Ok(RemoteStart {
-        client: Some(client),
+        client: None,
         session,
         config,
         home,
@@ -188,8 +180,10 @@ pub(crate) struct RemoteWindow {
     pub(crate) user: String,
     pub(crate) host: String,
     pub(crate) port: u16,
-    /// Absent only in transport-only tests.
+    /// Absent while the background Server deployment is pending or unavailable.
     pub(crate) client: Option<std::sync::Arc<cob_server_client::Client>>,
+    /// Serialize deployment across workspaces on this authenticated connection.
+    pub(crate) server_connect: Arc<tokio::sync::Mutex<Option<Arc<cob_server_client::Client>>>>,
     pub(crate) home: String,
     /// Resolved connection config used for reconnects.
     pub(crate) config: SshConfig,
@@ -250,6 +244,31 @@ pub(crate) fn split_remote_query(query: &str, home: &str) -> Option<(String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ssh_login_does_not_require_a_server_or_start_deployment() {
+        let server = cob_ssh::test_support::TestSshServer::start().await.unwrap();
+        // The fixture supports the SSH home probe, but rejects every Server
+        // deployment command and SFTP request. Login must still succeed.
+        let start = connect(server.config.clone(), None).await.unwrap();
+        assert_eq!(start.home, "/srv/work");
+        assert!(start.client.is_none());
+        assert!(start.session.control.is_connected_now());
+        assert_eq!(
+            server
+                .channel_opens
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let shell = start
+            .session
+            .control
+            .open_shell(&start.config)
+            .await
+            .unwrap();
+        shell.terminal.kill();
+        start.session.control.shutdown().await;
+    }
 
     fn form(auth: SshFormAuth) -> SshFormData {
         SshFormData {

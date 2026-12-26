@@ -121,14 +121,7 @@ pub(crate) async fn connect_server_client(
         Ok(ServerFs::handshake_client(control, home, &install, ClientIdentity::default()).await?)
     }
     .await;
-    result.map_err(|error| {
-        let label = if error.is::<ServerAssetError>() {
-            tr("本地安装包不完整，请重新安装包含 Server 的完整版本")
-        } else {
-            tr("Server 部署失败")
-        };
-        error.context(label.to_string())
-    })
+    result.map_err(|error| error.context(tr("Server 部署失败").to_string()))
 }
 
 #[cfg(test)]

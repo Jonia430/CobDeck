@@ -2200,7 +2200,8 @@ impl SshControl {
             }
         }
         Ok(ExecStream {
-            stream: channel.into_stream(),
+            stream: Some(channel.into_stream()),
+            runtime: tokio::runtime::Handle::current(),
             lease,
         })
     }
@@ -2278,8 +2279,18 @@ async fn reap_idle_shell_transports(inner: &Arc<ControlInner>) {
 /// lifetime to the pooled transport: when the transport fails, reads and
 /// writes return an I/O error instead of waiting forever.
 pub struct ExecStream {
-    stream: russh::ChannelStream<russh::client::Msg>,
+    stream: Option<russh::ChannelStream<russh::client::Msg>>,
+    runtime: tokio::runtime::Handle,
     lease: ChannelLease,
+}
+
+impl Drop for ExecStream {
+    fn drop(&mut self) {
+        // russh's ChannelCloseOnDrop spawns a close task. The last client
+        // reference can be released by a UI thread, outside Tokio entirely.
+        let _entered = self.runtime.enter();
+        drop(self.stream.take());
+    }
 }
 
 impl ExecStream {
@@ -2304,7 +2315,7 @@ impl AsyncRead for ExecStream {
         if let Some(error) = self.link_lost() {
             return Poll::Ready(Err(error));
         }
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        Pin::new(self.stream.as_mut().expect("live exec stream")).poll_read(cx, buf)
     }
 }
 
@@ -2317,18 +2328,18 @@ impl AsyncWrite for ExecStream {
         if let Some(error) = self.link_lost() {
             return Poll::Ready(Err(error));
         }
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        Pin::new(self.stream.as_mut().expect("live exec stream")).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Some(error) = self.link_lost() {
             return Poll::Ready(Err(error));
         }
-        Pin::new(&mut self.stream).poll_flush(cx)
+        Pin::new(self.stream.as_mut().expect("live exec stream")).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        Pin::new(self.stream.as_mut().expect("live exec stream")).poll_shutdown(cx)
     }
 }
 

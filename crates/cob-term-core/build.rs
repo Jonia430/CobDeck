@@ -81,7 +81,14 @@ fn main() {
         std::fs::copy(&source, &staged).expect("stage libghostty-vt-static.a");
     }
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=ghostty-vt-static");
+    // Zig's static compiler runtime can export fallback calloc/free symbols.
+    // Resolve allocation through musl before loading the Ghostty archive.
+    if target_os == "linux" && target_env == "musl" {
+        println!("cargo:rustc-link-lib=static:-bundle=c");
+        println!("cargo:rustc-link-lib=static:-bundle=ghostty-vt-static");
+    } else {
+        println!("cargo:rustc-link-lib=static=ghostty-vt-static");
+    }
     // The Zig static library references the NT native API directly.
     if target_os == "windows" {
         println!("cargo:rustc-link-lib=ntdll");

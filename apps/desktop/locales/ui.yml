@@ -1,4 +1,7 @@
 _version: 2
+"远程工作区 {root} 的文件服务暂不可用，SSH 终端仍可使用：{error}":
+  en: "File services for remote workspace {root} are unavailable. SSH terminals remain usable: {error}"
+  zh-CN: "远程工作区 {root} 的文件服务暂不可用，SSH 终端仍可使用：{error}"
 "点击连接":
   en: "Click to connect"
   zh-CN: "点击连接"

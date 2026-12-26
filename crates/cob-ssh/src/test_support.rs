@@ -101,6 +101,7 @@ impl russh::server::Server for TestServer {
             counters: self.counters.clone(),
             exec_program,
             exec_inputs: HashMap::new(),
+            scripts: HashMap::new(),
             stream_channels: HashSet::new(),
             open_channels: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -117,6 +118,7 @@ struct TestHandler {
     counters: Counters,
     exec_program: Option<ExecProgram>,
     exec_inputs: HashMap<ChannelId, mpsc::UnboundedSender<Vec<u8>>>,
+    scripts: HashMap<ChannelId, Vec<u8>>,
     stream_channels: HashSet<ChannelId>,
     /// Open session channels, shared with spawned exec bridge tasks so they
     /// can retire their channel when the child exits.
@@ -336,6 +338,10 @@ impl ServerHandler for TestHandler {
         }
         session.channel_success(channel)?;
         let command = String::from_utf8_lossy(command);
+        if command.ends_with(" -s") {
+            self.scripts.insert(channel, Vec::new());
+            return Ok(());
+        }
         if command.trim() == "stream-echo" {
             self.stream_channels.insert(channel);
             return Ok(());
@@ -374,6 +380,16 @@ impl ServerHandler for TestHandler {
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         self.exec_inputs.remove(&channel);
+        if let Some(script) = self.scripts.remove(&channel) {
+            let home_probe = script == b"pwd -P\n";
+            if home_probe {
+                session.data(channel, b"/srv/work\n".to_vec())?;
+            }
+            session.exit_status_request(channel, if home_probe { 0 } else { 1 })?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            self.finish_channel(channel);
+        }
         if self.stream_channels.remove(&channel) {
             session.eof(channel)?;
             session.close(channel)?;
@@ -388,6 +404,7 @@ impl ServerHandler for TestHandler {
         _session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         self.exec_inputs.remove(&channel);
+        self.scripts.remove(&channel);
         self.stream_channels.remove(&channel);
         self.finish_channel(channel);
         Ok(())
@@ -399,6 +416,10 @@ impl ServerHandler for TestHandler {
         data: &[u8],
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if let Some(script) = self.scripts.get_mut(&channel) {
+            script.extend_from_slice(data);
+            return Ok(());
+        }
         if let Some(input) = self.exec_inputs.get(&channel) {
             let _ = input.send(data.to_vec());
             return Ok(());

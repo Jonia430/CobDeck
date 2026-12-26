@@ -178,6 +178,8 @@ pub struct TerminalPane {
     /// At most one automatic replacement is attempted when a persisted server
     /// session identity returns `NotFound`.
     server_not_found_fallback_used: bool,
+    /// A plain SSH shell opened before the optional Server became ready.
+    plain_ssh: bool,
     /// The connecting placeholder was focused (or the user clicked retry), so
     /// the terminal view should take keyboard focus once the shell connects,
     /// unless focus has moved to another control in the meantime.
@@ -213,9 +215,8 @@ impl TerminalPane {
         )
     }
 
-    /// A remote pane whose workspace backend has not resolved yet. It stays
-    /// on the connecting placeholder until the window resolves the backend
-    /// and calls [`Self::attach_server_backend`].
+    /// Open an ordinary SSH shell while the optional workspace Server resolves.
+    /// Saved Server sessions wait for their backend so they remain resumable.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_remote_pending(
         cx: &mut Context<Self>,
@@ -241,7 +242,8 @@ impl TerminalPane {
             control,
             home,
         };
-        Self {
+        let plain_ssh = server_session.is_none();
+        let mut pane = Self {
             pane_id,
             session: None,
             transport,
@@ -266,11 +268,16 @@ impl TerminalPane {
             server_session,
             server_scope: scope,
             server_not_found_fallback_used: false,
+            plain_ssh,
             focus_on_ready: false,
             pending_context_menu: None,
             context_menu: None,
             _task: cx.spawn(async move |_, _| {}),
+        };
+        if plain_ssh {
+            pane.begin_plain_ssh(cx);
         }
+        pane
     }
 
     /// A remote pane backed by a server-authoritative projection session.
@@ -327,6 +334,7 @@ impl TerminalPane {
             server_session,
             server_scope: scope,
             server_not_found_fallback_used: false,
+            plain_ssh: false,
             focus_on_ready: false,
             pending_context_menu: None,
             context_menu: None,
@@ -372,6 +380,7 @@ impl TerminalPane {
             server_session: None,
             server_scope: None,
             server_not_found_fallback_used: false,
+            plain_ssh: false,
             focus_on_ready: false,
             pending_context_menu: None,
             context_menu: None,
@@ -552,6 +561,10 @@ impl TerminalPane {
         self.is_server()
     }
 
+    pub(crate) fn is_plain_ssh(&self) -> bool {
+        self.plain_ssh
+    }
+
     fn lookup_server_record(&self) -> Option<ServerSessionRecord> {
         self.server_scope.as_ref().and_then(ServerSessionScope::get)
     }
@@ -603,6 +616,11 @@ impl TerminalPane {
     /// Resolve a pending pane's backend to the shared server client and start
     /// (or resume) its authoritative session.
     pub(crate) fn attach_server_backend(&mut self, client: Arc<Client>, cx: &mut Context<Self>) {
+        // Never replace an interactive shell (including one still opening)
+        // when background deployment finishes: it may already contain input.
+        if self.plain_ssh {
+            return;
+        }
         let Transport::PendingRemote {
             config,
             start_dir,
@@ -630,18 +648,81 @@ impl TerminalPane {
         cx.notify();
     }
 
-    /// Show a backend-resolution error on a pending pane so the user can
-    /// retry instead of staying on the connecting placeholder forever.
+    /// Keep SSH usable even when a saved Server session cannot be resumed.
+    /// Its registry identity remains available for a later host reconnect.
     pub(crate) fn backend_failed(&mut self, error: SharedString, cx: &mut Context<Self>) {
-        if !matches!(self.transport, Transport::PendingRemote { .. }) || self.session.is_some() {
+        if self.plain_ssh
+            || !matches!(self.transport, Transport::PendingRemote { .. })
+            || self.session.is_some()
+        {
             return;
         }
         self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
-        self.connecting = false;
-        self.focus_on_ready = false;
-        self.connect_error = Some(error);
+        log::warn!(
+            "SSH pane {}: Server unavailable, opening a plain shell: {error}",
+            self.pane_id
+        );
+        self.plain_ssh = true;
+        self.connecting = true;
+        self.connect_error = None;
+        self.begin_plain_ssh(cx);
         cx.notify();
         cx.emit(PaneEvent::Changed);
+    }
+
+    fn begin_plain_ssh(&mut self, cx: &mut Context<Self>) {
+        let Transport::PendingRemote {
+            config,
+            control,
+            start_dir,
+            ..
+        } = self.transport.clone()
+        else {
+            return;
+        };
+        let generation = self.remote_connect_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let result = control
+                .open_shell(&config)
+                .await
+                .map(|shell| {
+                    if let Some(dir) = start_dir
+                        .filter(|dir| dir.starts_with('/') && !dir.chars().any(char::is_control))
+                    {
+                        shell.terminal.write(
+                            format!("cd -- {}\r", cob_server_bootstrap::shell_quote(&dir))
+                                .into_bytes(),
+                        );
+                    }
+                    Arc::new(shell.terminal)
+                })
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result).await;
+        });
+        self._task = cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if generation != this.remote_connect_generation {
+                    if let Ok(session) = result {
+                        session.kill();
+                    }
+                    return;
+                }
+                this.connecting = false;
+                match result {
+                    Ok(session) => {
+                        this.session = Some(session);
+                        this.connect_error = None;
+                        this.install_view(cx);
+                        cx.emit(PaneEvent::Connected);
+                    }
+                    Err(error) => this.connect_error = Some(error.into()),
+                }
+                cx.notify();
+                cx.emit(PaneEvent::Changed);
+            });
+        });
     }
 
     fn begin_server_start(&mut self, client: Option<Arc<Client>>, cx: &mut Context<Self>) {
@@ -1441,7 +1522,11 @@ impl TerminalPane {
                 self.connect_error = None;
                 self._task = cx.spawn(async move |_, _| {});
                 if control.is_connected_now() {
-                    cx.emit(PaneEvent::BackendRetryRequested);
+                    if self.plain_ssh {
+                        self.begin_plain_ssh(cx);
+                    } else {
+                        cx.emit(PaneEvent::BackendRetryRequested);
+                    }
                 } else {
                     cx.emit(PaneEvent::ReconnectRequested);
                 }
@@ -2634,7 +2719,16 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn failed_backend_keeps_pending_pane_without_opening_shell(cx: &mut TestAppContext) {
+    fn failed_backend_keeps_the_plain_ssh_shell_usable(cx: &mut TestAppContext) {
+        backend_failure_fallback(cx, false);
+    }
+
+    #[gpui_kit::test]
+    fn failed_backend_preserves_saved_session_while_opening_ssh(cx: &mut TestAppContext) {
+        backend_failure_fallback(cx, true);
+    }
+
+    fn backend_failure_fallback(cx: &mut TestAppContext, saved_session: bool) {
         init_gpui(cx);
         let (mut ssh_server, config, control) = remote_config_and_control();
         let before = ssh_server.shell_requests.load(Ordering::SeqCst);
@@ -2646,6 +2740,10 @@ mod tests {
                 pane_id: "p-pending".into(),
             },
         };
+        if saved_session {
+            scope.seed(&ServerSessionIdentity::new(SESSION_ID, "saved"));
+        }
+        let saved_scope = scope.clone();
         let config_for_pane = config.clone();
         let control_for_pane = control.clone();
         let (pane, cx) = add_pane(cx, move |cx| {
@@ -2664,22 +2762,48 @@ mod tests {
         });
         cx.update(|_window, cx| {
             let pane = pane.read(cx);
-            assert!(pane.connecting);
-            assert!(pane.session.is_none());
             assert!(pane.is_remote());
             assert!(matches!(pane.transport, Transport::PendingRemote { .. }));
         });
-        assert_eq!(
-            ssh_server.shell_requests.load(Ordering::SeqCst),
-            before,
-            "a pane must not open a shell before its backend resolves"
-        );
-
         cx.update(|_window, cx| {
             pane.update(cx, |pane, cx| pane.backend_failed("unavailable".into(), cx));
-            assert_eq!(pane.read(cx).connect_error_message(), Some("unavailable"));
+            assert_eq!(pane.read(cx).connect_error_message(), None);
         });
-        assert_eq!(ssh_server.shell_requests.load(Ordering::SeqCst), before);
+        wait_for_pane(cx, &pane, "plain SSH shell", |pane| {
+            pane.session.is_some() && !pane.connecting
+        });
+        assert_eq!(ssh_server.shell_requests.load(Ordering::SeqCst), before + 1);
+        cx.update(|_window, cx| {
+            pane.update(cx, |pane, cx| pane.set_visible(true, cx));
+            let session = pane.read(cx).session.clone().unwrap();
+            session.write(b"still-usable\r".to_vec());
+        });
+        // TerminalView consumes the session's one-slot frame mailbox. Check
+        // the displayed frame, rather than peeking at the drained mailbox.
+        wait_for_frame_tokens(
+            cx,
+            &pane,
+            &['E', 'C', 'H', 'O', 's', 't', 'i', 'l', 'u', 'a', 'b'],
+        );
+        let attach = snapshot_attach_result(SESSION_ID, session_frame(&[], 1), 1, 1);
+        let (client, mut server) =
+            crate::runtime::runtime().block_on(start_server(attach, HashMap::new()));
+        cx.update(|_window, cx| {
+            let original = pane.read(cx).session.clone().unwrap();
+            pane.update(cx, |pane, cx| {
+                pane.attach_server_backend(Arc::new(client), cx)
+            });
+            let pane = pane.read(cx);
+            assert!(Arc::ptr_eq(pane.session.as_ref().unwrap(), &original));
+            assert!(pane.plain_ssh);
+            assert!(!pane.is_server_session());
+        });
+        assert!(
+            server.try_next_request().is_err(),
+            "deployment must not create or attach a replacement session"
+        );
+        assert_eq!(saved_scope.get().is_some(), saved_session);
+        server.disconnect();
         cx.update(|_window, cx| {
             pane.update(cx, |pane, cx| pane.kill(cx));
         });

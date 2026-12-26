@@ -7031,6 +7031,7 @@ impl DeckApp {
             port: start.config.port,
             home: start.home.clone(),
             client: start.client.clone(),
+            server_connect: Default::default(),
             config: start.config.clone(),
             control: start.session.control.clone(),
         };
@@ -8565,7 +8566,11 @@ impl DeckApp {
         if self.is_remote()
             && let Some(root) = self
                 .current_space()
-                .filter(|space| space.backend.is_none())
+                .filter(|space| {
+                    space.backend.as_ref().is_none_or(|backend| {
+                        backend.server().is_some_and(|fs| fs.client().is_closed())
+                    })
+                })
                 .and_then(|space| space.remote_root.clone())
         {
             let ws_id = self.active_ws.clone();
@@ -8778,12 +8783,18 @@ impl DeckApp {
         if !remote.control.is_connected_now() {
             return;
         }
-        let client = remote.client.clone();
+        let client = remote.client.clone().filter(|client| !client.is_closed());
         let Some(space) = self.spaces.get_mut(&ws_id) else {
             return;
         };
-        if space.backend.is_some() || space.backend_connecting {
+        if space.backend_connecting {
             return;
+        }
+        if let Some(backend) = &space.backend {
+            if !backend.server().is_some_and(|fs| fs.client().is_closed()) {
+                return;
+            }
+            space.backend = None;
         }
         space.backend_connecting = true;
         let host_generation = self.host_generation;
@@ -8791,12 +8802,34 @@ impl DeckApp {
         let connect_root = root.clone();
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
+            let client = match client {
+                Some(client) => Ok(client),
+                None => {
+                    let mut shared = remote.server_connect.lock().await;
+                    if let Some(client) = shared.as_ref().filter(|client| !client.is_closed()) {
+                        Ok(client.clone())
+                    } else {
+                        match crate::remote_server::connect_server_client(
+                            &remote.control,
+                            &remote.home,
+                        )
+                        .await
+                        {
+                            Ok(client) => {
+                                *shared = Some(client.clone());
+                                Ok(client)
+                            }
+                            Err(error) => Err(format!("{error:#}")),
+                        }
+                    }
+                }
+            };
             let connected = match client {
-                Some(client) => crate::server_backend::ServerFs::open(client, &connect_root)
+                Ok(client) => crate::server_backend::ServerFs::open(client, &connect_root)
                     .await
                     .map(Backend::Server)
                     .map_err(|error| error.to_string()),
-                None => Err(tr("????? SSH ??").to_string()),
+                Err(error) => Err(error),
             };
             let _ = tx.send(connected).await;
         });
@@ -8808,6 +8841,9 @@ impl DeckApp {
                 Ok(backend) => backend,
                 Err(error) => {
                     let message = format!("{error}");
+                    log::warn!(
+                        "remote workspace {root}: optional Server backend unavailable: {message}"
+                    );
                     let _ = this.update_in(cx, |this, window, cx| {
                         if this.host_generation != host_generation {
                             return;
@@ -8828,8 +8864,8 @@ impl DeckApp {
                             });
                         }
                         window.push_notification(
-                            Notification::error(tr_args(
-                                "无法打开远程工作区 {root}：{error}",
+                            Notification::warning(tr_args(
+                                "远程工作区 {root} 的文件服务暂不可用，SSH 终端仍可使用：{error}",
                                 &[("root", root.to_string()), ("error", message)],
                             )),
                             cx,
@@ -8857,6 +8893,9 @@ impl DeckApp {
                     (pending_remote_terminals(space), server_client)
                 };
                 if let Some(client) = server_client {
+                    if let Some(remote) = this.remote.as_mut() {
+                        remote.client = Some(client.clone());
+                    }
                     for pane in pending {
                         pane.update(cx, |pane, cx| {
                             pane.attach_server_backend(client.clone(), cx)
@@ -17146,6 +17185,7 @@ impl DeckApp {
             port: start.config.port,
             home: start.home.clone(),
             client: start.client.clone(),
+            server_connect: Default::default(),
             config: start.config.clone(),
             control: start.session.control.clone(),
         };
@@ -18113,6 +18153,7 @@ mod deferred_restore_tests {
             home: "/srv/work".to_string(),
             config: server.config.clone(),
             client: None,
+            server_connect: Default::default(),
             control: session.control.clone(),
         }
     }
@@ -18297,7 +18338,7 @@ mod deferred_restore_tests {
     }
 
     #[gpui_kit::test]
-    fn remote_restore_activates_panes_without_plain_shells(cx: &mut TestAppContext) {
+    fn remote_restore_opens_plain_ssh_only_for_activated_panes(cx: &mut TestAppContext) {
         init_gpui(cx);
         let (mut server, initial) = start_server_and_session();
         let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 100);
@@ -18323,17 +18364,17 @@ mod deferred_restore_tests {
                 assert!(space.deferred_remote_terminals.contains_key("p43"));
             });
         });
-        assert_eq!(
-            server.shell_requests.load(Ordering::SeqCst),
-            0,
-            "activation must wait for Server"
+        assert!(
+            wait_for_app(cx, &app, |_| server.shell_requests.load(Ordering::SeqCst)
+                == 1),
+            "activation must open SSH without waiting for Server"
         );
 
         click_deferred_pane(&app, cx, "t43", "p43");
-        assert_eq!(
-            server.shell_requests.load(Ordering::SeqCst),
-            0,
-            "another pane must also wait for Server"
+        assert!(
+            wait_for_app(cx, &app, |_| server.shell_requests.load(Ordering::SeqCst)
+                == 2),
+            "only the two activated panes should open SSH shells"
         );
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
@@ -18435,6 +18476,10 @@ mod deferred_restore_tests {
             }),
             "the SSH form did not reconnect the host"
         );
+        assert!(wait_for_app(cx, &app, |_| server
+            .shell_requests
+            .load(Ordering::SeqCst)
+            == 1));
         cx.run_until_parked();
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
@@ -18453,8 +18498,8 @@ mod deferred_restore_tests {
         });
         assert_eq!(
             server.shell_requests.load(Ordering::SeqCst),
-            0,
-            "reconnecting must not open a shell"
+            1,
+            "reconnecting opens only the requested pane's SSH shell"
         );
         server.disconnect_all();
     }
@@ -18548,6 +18593,10 @@ mod deferred_restore_tests {
             }),
             "the saved reconnect path did not finish"
         );
+        assert!(wait_for_app(cx, &app, |_| server
+            .shell_requests
+            .load(Ordering::SeqCst)
+            == 1));
         cx.run_until_parked();
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
@@ -18563,7 +18612,7 @@ mod deferred_restore_tests {
                 app.kill_all_sessions(cx);
             });
         });
-        assert_eq!(server.shell_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(server.shell_requests.load(Ordering::SeqCst), 1);
         server.disconnect_all();
     }
 }
@@ -18575,7 +18624,9 @@ fn remote_pane_context_from(
     workspace_id: &str,
 ) -> RemotePaneContext {
     let backend = match &space.backend {
-        Some(Backend::Server(fs)) => RemotePaneBackend::Server(fs.client()),
+        Some(Backend::Server(fs)) if !fs.client().is_closed() => {
+            RemotePaneBackend::Server(fs.client())
+        }
         _ => RemotePaneBackend::Pending,
     };
     RemotePaneContext {

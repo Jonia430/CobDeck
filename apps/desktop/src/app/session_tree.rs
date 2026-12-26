@@ -141,7 +141,26 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(client) = self.remote.as_ref().and_then(|r| r.client.clone()) else {
+        // A Server becoming available must not replay its layout over shells
+        // the user already opened during deployment. Adopt its tree once the
+        // temporary SSH panes have been closed.
+        if self.tree.is_none()
+            && self.spaces.values().any(|space| {
+                space
+                    .panes
+                    .values()
+                    .filter_map(PaneItem::terminal)
+                    .any(|pane| pane.read(cx).is_plain_ssh())
+            })
+        {
+            return false;
+        }
+        let Some(client) = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.client.clone())
+            .filter(|client| !client.is_closed())
+        else {
             return false;
         };
         if let Some(tree) = self
