@@ -105,6 +105,8 @@ pub const METHOD_GIT_UNSTAGE: &str = "git.unstage";
 pub const METHOD_GIT_DISCARD: &str = "git.discard";
 pub const METHOD_GIT_COMMIT: &str = "git.commit";
 pub const METHOD_GIT_PUSH: &str = "git.push";
+/// Poll a keyed push across connections to the same daemon.
+pub const METHOD_GIT_PUSH_STATUS: &str = "git.push.status";
 pub const METHOD_GIT_BRANCH_CREATE: &str = "git.branch.create";
 pub const METHOD_GIT_BRANCH_SWITCH: &str = "git.branch.switch";
 pub const METHOD_GIT_BRANCH_DELETE: &str = "git.branch.delete";
@@ -615,6 +617,9 @@ pub struct UploadStatusResult {
     pub path: String,
     /// Bytes already accepted and staged for this upload.
     pub received: u64,
+    /// Lowercase digest for detecting changed local prefixes during resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_sha1: Option<String>,
     pub chunk_size: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
@@ -1222,6 +1227,13 @@ pub struct GitCommitParams {
 pub struct GitCommitResult {
     pub workspace_id: String,
     pub hash: String,
+}
+
+/// Sanitized snapshot. Only the server's fixed phase names cross the wire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPushStatus {
+    pub phase: String,
+    pub error: Option<ProtocolError>,
 }
 
 /// Parameters of `git.push`.
@@ -1855,6 +1867,7 @@ mod tests {
         .unwrap();
         assert_eq!(uploaded_chunk.idempotency_key, None);
         let status = UploadStatusResult {
+            prefix_sha1: None,
             upload_id: "upload-1".into(),
             workspace_id: "ws-1".into(),
             path: "blob.bin".into(),

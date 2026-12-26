@@ -19,6 +19,7 @@ mod search;
 mod sessions;
 mod transfer;
 pub use workspace::SessionManager;
+mod push;
 mod workspace;
 
 pub use agents::{AGENT_PUSH_QUEUE_LIMIT, AgentHost, AgentHostError, AgentPushDrain, AgentStream};

@@ -235,6 +235,8 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
+按开发会话接手任务、查看依赖和验收条件，请看[Server 开发会话安排](SERVER-WORK-SESSIONS.md)。本节保留范围定义，实际落地记录从 §56 继续追加。
+
 截至 2026-12-25，M0、M1 已收口。M2、M3 的代码已落地。M4 默认 Session 和本地进程内 host 已接入，实施范围见 §53–§55。接口和界面索引见 [Server API](SERVER-API.md) 与 [UI 交互](UI-INTERACTION.md)。
 
 1. **部署验收**。在 Linux musl 和 macOS 的 x86_64、aarch64 runner 执行 Server assets 工作流，验证四份产物、打包、真实 SSH 安装、权限、升级和失败重试。仅首次部署或替换不兼容版本时需要本地资产。
@@ -242,10 +244,10 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 3. **M3 实机验收**。验证 Claude Code、Codex、OpenCode 的探测、OSC 7501 上报与应答、已读状态、重连。按 §48 保留 CLI 交互，评估 P2 采样降频。
 4. **文件验收与增强**。实机验证不支持回收站时保留原文件，以及可用时删除和撤销。下载续传 UI 仍为可选项。
 5. **传输与事件收尾**
-   - 传输会话仍仅保存在内存中，服务重启即丢失；`download.finish` 是否应强制读完范围待定。
-   - 上传/下载进度节流间隔、进度日志配额与生命周期日志配额均已通过 `Core` 构造器与 server CLI 开关可调（§32、§33）；评估其他高频 topic（如 `files.changed`）的日志配额/合并策略（watcher 已有静默窗口合批）。
+   - 同状态目录重启可恢复传输，`download.finish` 保留范围读取并复核版本，见 §59。
+   - 上传/下载进度节流间隔、进度日志配额与生命周期日志配额均已通过 `Core` 构造器与 server CLI 开关可调（§32、§33）。文件事件回放软配额见 §56。
 6. **长操作与 Files 语义**
-   - `files.search`/`files.find` 与服务端只读 Git 查询（`git.status`/`diff`/`log`/`show`/`branches`）已在后台线程执行并支持取消响应（§35、§36），并已有 stdio 端到端覆盖（§37）；Git 查询在 Core 中没有取消钩子：`Cancel` 会立即回 `cancelled` 并丢弃迟到结果，但 worker 仍执行到查询结束；Git 写操作与其他 RPC 仍在主循环同步执行。`Cancel` 帧先于对应 `Request` 帧的预取消不属于协议语义，会被当作未知 id no-op（`discard_early`）。
+   - `files.search`/`files.find` 与服务端只读 Git 查询（`git.status`/`diff`/`log`/`show`/`branches`）已在后台线程执行并支持取消响应（§35、§36），并已有 stdio 端到端覆盖（§37）；Git 查询支持协作取消，详见 §58。`Cancel` 帧先于对应 `Request` 帧的预取消不属于协议语义，会被当作未知 id no-op（`discard_early`）。
    - 更细分的文件/权限/冲突错误码按需补齐。
 7. **Git 深化**
    - `diff`/`log`/`branches` 已切到 gix 主路径并保留系统 Git fallback（§31），filters/LFS pointer/submodule/异常仓库/等时间戳排序等兼容测试与差异修复已完成（§33）；后续扩展到 hooks、真实 LFS 进程与更复杂仓库布局。
@@ -1611,3 +1613,38 @@ cobdeck-server（每 Linux 用户一个 daemon，~/.cobdeck，单实例锁）
 - [Server API](SERVER-API.md) 按协议列出调用入口、方法、推送和类型。[UI 交互](UI-INTERACTION.md) 记录工作区、面板、文件和布局交互。
 - 增加本地 Git 写入、超过 2 MB 的提交详情、后台搜索及嵌入式终端事件消费测试。外部环境验收项见 §10。
 - Windows GNU 验证通过。cargo test --workspace --no-fail-fast 共 71 组结果，1552 项通过，0 项失败，8 项按配置跳过（真实 SSH、Agent TUI 和本地压力测试）。cargo fmt、分层脚本、git diff --check、三份文档的相对链接检查均通过。未执行四平台 CI 和发布打包。
+
+## 56. 文件事件回放配额（2026-12-26）
+
+- 工作区日志满时，新增 `files.changed` 超过 224 条后优先淘汰最旧文件事件，纯文件流仍可占满 256 条。保留 watcher 合批和实时推送语义。
+- 记录最近淘汰的文件序号，包含文件的回放请求跨越缺口时返回 reset。回放游标与记录在同一日志锁内读取。
+- Windows GNU 下 `cargo test -p cob-server-core` 通过 115 项，含文件突发、Git 回放与缺口边界回归测试。
+
+## 57. 远端 Git 写入后台执行（2026-12-26）
+
+- 八个 Git 写 RPC 进入同一 Core 的有界 FIFO。一个工作线程串行执行，最多 32 条等待，满载返回 `conflict`。这保证多连接写入按入队顺序执行，慢推送也会延迟其他仓库的写入。保留原有仓库锁、本地调用路径和成功后的缓存失效与事件发布。
+- 取消或断连移除尚未执行的请求并释放队列容量。工作线程接手后保留真实结果。文件和 Git 分别串行处理带幂等键的请求，共享结果缓存锁仅用于查找和更新。
+- 回归覆盖跨连接队列满载、取消、断连、失败后继续、执行中取消和单次回复。stdio 测试用临时仓库 pre-commit 钩子阻塞提交，待同连接 ping 与 health 均返回后才放行。
+- Windows GNU 运行 `cargo test -p cobdeck-server -p cob-server-core --no-fail-fast`。基于 `391f354` 隔离验证 §56–57 通过 196 项，共享工作区通过 203 项。首次隔离测试发现会话关闭测试误取首个事件，改为等待 Exited 并保留原有会话和退出码断言后全套通过。未验证 Linux、macOS 和真实 SSH。
+
+## 58. 只读 Git 查询协作取消（2026-12-26）
+
+- B 轮未提交文件包括 `apps/server/src/{lib,transport}.rs`、`crates/cob-server-core/src/{workspace,git}.rs` 和 docs 下的本计划、SERVER-API.md、SERVER-WORK-SESSIONS.md。与其他轮次共享部分文件。
+- 五个查询复用请求信号。取消或断连可中断 gix 状态扫描，在历史、引用、提交计数遍历和 diff 分步处理时停止，并跳过后续回退。已进入的系统 Git（含 show）、仓库发现、单次 I/O、差异计算、补丁生成和序列化仍需等当前调用返回。连接立即回复取消并丢弃迟到结果，旧任务退出不会清除复用同一 ID 的新请求。
+- 临时仓库测试在历史遍历中同步触发取消，验证线程退出和标志释放。另覆盖预取消、回调清理、单次回复、ID 复用和 stdio 取消后的后续请求。
+- Windows GNU 加载 `scripts/env.ps1` 后运行 `cargo test -p cobdeck-server -p cob-server-core`，200 项通过。`cargo fmt --all -- --check` 和 `git diff --check` 通过。Linux、macOS 和真实 SSH 未验证。下一项为 C 轮文件传输恢复。
+
+## 59. 文件传输恢复（2026-12-26）
+
+- 启用 Session 存储的服务在 sessions/transfers 保存传输记录和上传暂存文件。上传数据同步后原子更新记录，重启按工作区 ID 和规范根目录匹配，校验已确认前缀、截断未确认尾部并重建摘要。空闲期限计入停机时间，启动清理失效记录和孤立暂存。无存储的 Core 继续使用内存。
+- 下载恢复重新打开文件核对 etag，版本不符时旧 ID 失效。finish 复核版本，允许部分范围，客户端负责全量校验。旧请求格式不变。上传状态新增可选 prefix_sha1，新客户端可检测已上传前缀变化，未上传部分需要调用方保证一致。跨进程恢复使用原 ID，幂等响应缓存不持久化。
+- C 轮未提交文件为 `crates/cob-fs/src/transfer.rs`、`crates/cob-server-core/src/{workspace.rs,transfer.rs,transfer/store.rs}`、`crates/cob-server-{protocol,client}/src/lib.rs`、客户端 Cargo.toml、Cargo.lock、`apps/server/tests/stdio.rs` 和三份 Server 文档。与其他轮次共享部分文件。
+- Windows GNU 使用 `scripts/env.ps1`。默认并发下 Agent PTY 快照断言失败一次，改用 `cargo test -j 2 -p cob-server-core -p cob-fs -p cob-server-client -p cob-server-protocol -p cobdeck-server --no-fail-fast -- --test-threads=4` 重跑，336 项通过。`cargo fmt --all -- --check` 和 `git diff --check` 通过。重启通过重建 Core 和模拟未确认尾部验证，兼容性覆盖旧请求与缺少摘要的响应。未实测旧版二进制、断电、Linux、macOS 或真实 SSH。续传 UI 另排，V4 可复测中断恢复。D 已有 §60 记录，下一项 E。
+
+## 60. Git push 凭据、进度与结果确认（2026-12-26）
+
+- 复用 §57 写队列。服务端调用一次 `git -c push.autoSetupRemote=true push --progress`，由主机 Git 选择目标并处理首次跟踪。保留无键调用。为带键调用增加 `git.push.status` 轮询，断线重连同一 daemon 可确认执行结果。状态只保留最近 256 条，写成功幂等缓存独立淘汰。
+- 使用服务端 credential helper、AskPass 或 SSH agent，关闭终端提示。只输出固定阶段与分类错误。鉴权失败允许修复后重试，连接建立失败标记可重试，拒绝推送返回冲突。120 秒超时仅终止本次 Git 子进程，外部助手可能继续运行。结果未知时先核对远端引用。协议细节见 [Server API](SERVER-API.md)。
+- Windows GNU 临时仓库验证了模拟 AskPass、含测试口令的错误脱敏、阶段解析、超时、失败重试、成功幂等回放、阻塞期间断开和新连接查询，并比较裸仓库分支与本地 HEAD。未实测外部 HTTPS/SSH 托管、系统凭据管理器、Linux/macOS。未增加桌面凭据窗口或进度 UI。
+- 验证使用 `scripts/env.ps1`，将 TEMP、TMP、TMPDIR 指向工作区根下的独立测试目录。`cargo test -p cobdeck-server -p cob-server-core -p cob-server-protocol --no-fail-fast -- --test-threads=3` 共 236 项通过，日志见 `target/d-verify.log`。早期运行各出现一次文件搜索和单实例锁断言失败，最终复测均通过。`cargo fmt --all -- --check` 与 `git diff --check` 通过。
+- 未提交文件涉及 `crates/cob-server-core/src/{lib,push,workspace}.rs`、`crates/cob-server-protocol/src/lib.rs`、`apps/server/{src/lib,tests/stdio}.rs` 及三份 Server 文档。下一项为 E 轮复杂 Git 写操作。

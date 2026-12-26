@@ -23,8 +23,11 @@
 
 - welcome 返回 `protocol_version, server_version, platform, capabilities, heartbeat_interval_ms`。当前能力为 `health, echo, workspace, files, git, events, search, session, terminal, agent, host, tree`。用 `Client::welcome` 核对。首帧版本不匹配应更换兼容资产。
 - response 携带 `id` 和 `result` 或 `error`。连接级 error 携带 `error`。event 携带 `topic, seq, payload`。双向 ping / pong 回显 id，goodbye 结束连接。客户端用 `ping`、`close`、`is_closed` 管理。订阅推送先取 `event_receiver()`，再发起订阅或读取快照。
-- 通用入口为 `request`、`request_typed<P,R>`、`request_with_timeout`。cancel 携带原请求 id，仅针对已登记任务。搜索支持协作取消，Git 查询、Agent 探测等后台任务收到取消后可能继续执行并丢弃迟到结果。超时或断线后先查询状态，尤其避免重放终端输入、提交、推送和删除。具体分发见 [Connection](../apps/server/src/lib.rs)。
+- 通用入口为 `request`、`request_typed<P,R>`、`request_with_timeout`。cancel 携带原请求 id，仅针对已登记任务。搜索和只读 Git 查询支持协作取消。Agent 探测可能继续执行并丢弃迟到结果。超时或断线后先查询状态，尤其避免重放终端输入、提交、推送和删除。具体分发见 [Connection](../apps/server/src/lib.rs)。
+- 对仍在等待的 `git.status`、`git.diff`、`git.log`、`git.show`、`git.branches`，连接收到取消后立即回复一次 `cancelled`，丢弃迟到结果。断连也通知后台任务停止。gix 状态扫描使用中断标志，历史、引用和领先落后计数在遍历中检查取消，diff 在读取两侧和构建补丁之间检查，取消后跳过后续回退。已进入的系统 Git 调用（包括 show 和回退路径）、仓库发现、单次文件或对象读取、差异计算、补丁生成及序列化不能强制打断。收到回复时后台可能仍在完成当前步骤。
 - 失败按 ProtocolError.code 分支。格式、握手和能力错误检查客户端版本与字段。权限或路径错误提示用户。冲突先读最新 etag 或 revision。心跳失败后重新握手，重建订阅，重新附着会话。完整错误码见字段表。
+
+远端 Git 写入（暂存、取消暂存、丢弃、提交、推送、创建/切换/删除分支）按进入同一 Core 队列的顺序串行执行，跨连接、跨仓库共享一个工作线程，最多另有 32 条等待。队列已满时新请求立即返回 `conflict`，本次请求未执行。排队中收到 cancel 会移除请求并返回 `cancelled`。连接销毁时清理其排队请求。工作线程接手后，取消不会中止写入，连接仍在时返回实际结果。超时或断线后应先核实仓库和远端状态。
 
 对 DTO 含 idempotency_key 的文件写入、创建、改名、复制、删除、上传 begin/chunk/finish 和 Git 写操作，重试应使用原方法、相同参数和同一个键。键长 1–200 字节，不含控制字符。Core 缓存 256 个成功结果，超出缓存或重启后无法保证去重。
 
@@ -90,7 +93,13 @@ tree.update 提交完整工作区布局和该工作区 expected_revision，返�
 | files.download.finish | DownloadFinishParams | OperationResult |
 | files.download.cancel | DownloadCancelParams | OperationResult |
 
-Client 使用 upload_begin 等同名后缀方法，也有 upload_bytes、resume_upload、download_bytes、resume_download、resume_download_with_progress。分块最多 4 MiB，上传最多 4 GiB。传输按字节偏移，二进制数据使用 Base64。上传 begin 可用相同 idempotency_key 与参数重试，先查 status，再从确认位置继续。finish 核对声明长度并原子替换，cancel 清理临时状态。下载方自行校验长度，finish 释放会话。传输仅保存在内存，过期或 daemon 重启后需重新 begin。下载续传属于客户端扩展能力。
+Client 使用 upload_begin 等同名后缀方法，也有 upload_bytes、resume_upload、download_bytes、resume_download、resume_download_with_progress。分块最多 4 MiB，上传最多 4 GiB。传输按字节偏移，二进制数据使用 Base64。上传 begin 可在同一进程内用相同 idempotency_key 与参数重试。finish 核对声明长度并原子替换，cancel 清理临时状态。
+
+使用同一状态目录重启服务后，客户端保留原传输 ID 并先查 status。上传从 received 继续。files.upload.status 的可选 prefix_sha1 是已接收前缀的 SHA-1 小写十六进制摘要。Client.resume_upload 收到该字段时校验前缀和声明长度，变化时返回 Conflict。旧服务端缺少该字段时沿用原有偏移检查。客户端需自行确认尚未上传的内容仍属于原文件。
+
+下载保留 begin 返回的版本和本地连续前缀，从前缀长度继续。transferred 累计所有返回字节，可能包含重复范围，不能当作续传偏移。默认空闲 10 分钟（含停机时间）后过期。工作区关闭、过期、上传暂存损坏或重启时下载版本变化会使旧 ID 失效，收到 NotFound 后应重新 begin，丢弃旧下载前缀。
+
+files.download.finish 保留范围下载语义，允许空范围、跳读和重复读取。服务端重新校验源文件版本，变化时返回 Conflict，可用 cancel 释放会话。成功只确认版本一致并结束会话，完整下载仍由客户端校验偏移和总长度。RPC 参数不变。
 
 ### Git
 
@@ -106,11 +115,19 @@ Client 使用 upload_begin 等同名后缀方法，也有 upload_bytes、resume_
 | git.discard | GitDiscardParams | OperationResult |
 | git.commit | GitCommitParams | GitCommitResult |
 | git.push | GitPushParams | OperationResult |
+| git.push.status | GitPushParams（键必填） | GitPushStatus |
 | git.branch.create | GitBranchParams | OperationResult |
 | git.branch.switch | GitBranchParams | OperationResult |
 | git.branch.delete | GitBranchDeleteParams | OperationResult |
 
-只读查询复用 gix 等仓库实现，必要时调用系统 Git。patch 上限 2 MiB，留意截断字段。重命名保留原路径。写操作后重读状态。push 依赖主机上的凭据环境，协议没有交互凭据流。复杂合并和变基尚无 RPC。
+只读查询复用 gix 等仓库实现，必要时调用系统 Git。patch 上限 2 MiB，留意截断字段。重命名保留原路径。写操作后重读状态。复杂合并和变基尚无 RPC。
+
+**Git 推送与重连**
+
+- `git.push` 仍接受无键请求。需要进度和重连确认时，调用前保存唯一的 `idempotency_key`，用同一 `workspace_id` 和键轮询 `git.push.status`。旧服务端可能返回 `unknown_method`。
+- `GitPushStatus` 包含 `phase: String` 和 `error: ProtocolError | null`。阶段可能跳过，依次可见 `connecting`、`enumerating`、`counting`、`compressing`、`writing`、`remote`。终态为 `succeeded`、`failed` 或 `unknown`。同一 daemon 保留最近 256 条带键执行记录。尚未执行、排队取消、淘汰或重启后可能返回 `not_found`，不能据此推断远端未更新。
+- 使用服务端 Git 的 credential helper、AskPass 或 SSH agent。关闭终端输入，不通过 RPC 传密码、令牌或凭据提示。Git 子进程输出不写入服务端日志。鉴权失败返回 `permission_denied`，修复主机凭据后可用原键重试。分支拒绝返回 `conflict`。连接建立失败可按 `retryable` 退避重试。成功沿用写操作幂等缓存。
+- 开始执行后断连不会撤销推送。单次 Git 进程限时 120 秒，超时或结果不明时返回 `internal`，状态为 `unknown`，不自动重试。成功表示 Git 已确认当次操作。若结果缺失或不明，先在主机上用 `git ls-remote <推送目标> refs/heads/<分支>` 核对预期提交，再决定是否重试。
 
 ### 终端与 Agent
 
@@ -143,6 +160,8 @@ Client 使用 upload_begin 等同名后缀方法，也有 upload_bytes、resume_
 | events.subscribe | SubscribeEventsParams | SubscribeEventsResult |
 | events.unsubscribe | UnsubscribeEventsParams | UnsubscribeEventsResult |
 | events.since | EventsSinceParams | EventsSinceResult |
+
+每个工作区最多保留 256 条回放记录。日志满且新增 files.changed 后该主题超过 224 条时，优先淘汰最旧的文件事件。只订阅 Git 的客户端仍可回放保留的 Git 事件。若请求包含文件事件且 after_seq 早于已淘汰的最新文件事件，服务端返回 reset=true 和空事件列表。实时推送不受此配额影响。
 
 Client 使用 subscribe_events、unsubscribe_events 或带 _topics 后缀的方法。空 topics 订阅全部或取消该工作区全部订阅。按工作区分别保存最后应用的 seq。lagged 后用 events.since(after_seq) 回补，reset 时重列目录并重查 Git。不同工作区、树、终端和 Agent 的序号分别维护。
 

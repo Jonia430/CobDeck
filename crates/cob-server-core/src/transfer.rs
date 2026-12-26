@@ -4,7 +4,9 @@
 //! atomically on finish; download sessions pin a file revision so every chunk
 //! is checked against the same size, mtime and etag.
 
+mod store;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use cob_fs::{FileDownload, FileUpload, LocalFs};
@@ -23,8 +25,10 @@ pub(crate) const MAX_OPEN_TRANSFERS: usize = 32;
 pub(crate) const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) struct UploadSession {
+    root: PathBuf,
     pub workspace_id: String,
     pub upload: FileUpload,
+    params: UploadBeginParams,
     pub last_used: Instant,
     /// When the last `progress` event was published for this upload. `None`
     /// until the first advancing chunk emits one immediately.
@@ -32,6 +36,7 @@ pub(crate) struct UploadSession {
 }
 
 pub(crate) struct DownloadSession {
+    root: PathBuf,
     pub workspace_id: String,
     download: FileDownload,
     pub last_used: Instant,
@@ -43,6 +48,10 @@ pub(crate) struct DownloadSession {
 }
 
 impl DownloadSession {
+    pub(crate) fn verify(&self) -> Result<(), CoreError> {
+        self.download.verify_revision().map_err(CoreError::from_fs)
+    }
+
     pub(crate) fn transferred(&self) -> u64 {
         self.transferred
     }
@@ -61,6 +70,7 @@ pub(crate) struct Transfers {
     uploads: HashMap<String, UploadSession>,
     downloads: HashMap<String, DownloadSession>,
     next_id: u64,
+    dir: Option<PathBuf>,
 }
 
 /// Upload and download sessions removed because they exceeded the idle timeout.
@@ -105,10 +115,26 @@ impl Transfers {
                 self.downloads.insert(id, session);
             }
         }
+        for (id, _) in &expired.uploads {
+            self.forget(id);
+        }
+        for (id, _) in &expired.downloads {
+            self.forget(id);
+        }
         expired
     }
 
     pub(crate) fn remove_workspace(&mut self, workspace_id: &str) {
+        for (id, session) in &self.uploads {
+            if session.workspace_id == workspace_id {
+                self.forget(id);
+            }
+        }
+        for (id, session) in &self.downloads {
+            if session.workspace_id == workspace_id {
+                self.forget(id);
+            }
+        }
         self.uploads
             .retain(|_, session| session.workspace_id != workspace_id);
         self.downloads
@@ -121,6 +147,12 @@ impl Transfers {
 
     pub(crate) fn next_id(&mut self, prefix: &str) -> String {
         self.next_id += 1;
+        if self.dir.is_some() {
+            let epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            return format!("{prefix}-{}-{}", epoch.as_nanos(), self.next_id);
+        }
         format!("{prefix}-{}", self.next_id)
     }
 
@@ -133,11 +165,15 @@ impl Transfers {
     }
 
     pub(crate) fn take_upload(&mut self, upload_id: &str) -> Option<UploadSession> {
-        self.uploads.remove(upload_id)
+        let session = self.uploads.remove(upload_id)?;
+        self.forget(upload_id);
+        Some(session)
     }
 
     pub(crate) fn cancel_upload(&mut self, upload_id: &str) -> Option<UploadSession> {
-        self.uploads.remove(upload_id)
+        let session = self.uploads.remove(upload_id)?;
+        self.forget(upload_id);
+        Some(session)
     }
 
     pub(crate) fn insert_download(&mut self, download_id: String, session: DownloadSession) {
@@ -149,7 +185,9 @@ impl Transfers {
     }
 
     pub(crate) fn take_download(&mut self, download_id: &str) -> Option<DownloadSession> {
-        self.downloads.remove(download_id)
+        let session = self.downloads.remove(download_id)?;
+        self.forget(download_id);
+        Some(session)
     }
 }
 
@@ -184,8 +222,10 @@ pub(crate) fn begin_upload(
         size: params.size,
     };
     let session = UploadSession {
+        root: fs.root().into(),
         workspace_id: workspace_id.to_string(),
         upload,
+        params,
         last_used: Instant::now(),
         last_progress_event: None,
     };
@@ -259,6 +299,7 @@ pub(crate) fn upload_status(session: &mut UploadSession, upload_id: &str) -> Upl
         workspace_id: session.workspace_id.clone(),
         path: session.upload.path().to_string(),
         received: session.upload.received(),
+        prefix_sha1: Some(session.upload.staged_digest()),
         chunk_size: MAX_FILE_CHUNK_BYTES as u32,
         size: session.upload.declared_size(),
     }
@@ -303,6 +344,7 @@ pub(crate) fn begin_download(
         chunk_size: MAX_FILE_CHUNK_BYTES as u32,
     };
     let session = DownloadSession {
+        root: fs.root().into(),
         workspace_id: workspace_id.to_string(),
         download,
         last_used: Instant::now(),

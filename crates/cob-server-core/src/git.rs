@@ -21,21 +21,82 @@ use gix::bstr::{BStr, ByteSlice};
 
 use crate::error::{CoreError, is_not_repository_message};
 
+use crate::search::CancelSignal;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Default)]
+pub(crate) struct Query<'a> {
+    signal: Option<&'a CancelSignal>,
+    interrupted: Arc<AtomicBool>,
+    #[cfg(test)]
+    checkpoint: Option<Box<dyn Fn() + Send>>,
+}
+
+impl<'a> Query<'a> {
+    pub(crate) fn new(signal: Option<&'a CancelSignal>) -> Result<Self, CoreError> {
+        let query = Self {
+            signal,
+            interrupted: Arc::default(),
+            #[cfg(test)]
+            checkpoint: None,
+        };
+        if let Some(signal) = signal {
+            let mut slot = signal.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.0 {
+                return Err(CoreError::new(ErrorCode::Cancelled, "Git query cancelled"));
+            }
+            let flag = query.interrupted.clone();
+            slot.1 = Some(Box::new(move || flag.store(true, Ordering::Relaxed)));
+        }
+        Ok(query)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), CoreError> {
+        if self.interrupted.load(Ordering::Relaxed) {
+            return Err(CoreError::new(ErrorCode::Cancelled, "Git query cancelled"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Query<'_> {
+    fn drop(&mut self) {
+        if let Some(signal) = self.signal {
+            signal.lock().unwrap_or_else(|e| e.into_inner()).1 = None;
+        }
+    }
+}
+
 pub fn status(
     workspace_id: &str,
     root: &Path,
     generation: u64,
 ) -> Result<GitStatusResult, CoreError> {
-    let error = match gix_status(workspace_id, root, generation) {
-        Ok(Some(result)) => return Ok(result),
-        Ok(None) => return Ok(not_a_repository(workspace_id, root, generation)),
-        Err(error) => error,
-    };
-    log::debug!(
-        "gix status failed for {}: {error}; falling back to system git",
-        root.display()
-    );
-    status_with_git(workspace_id, root, generation)
+    Query::default().status(workspace_id, root, generation)
+}
+impl Query<'_> {
+    pub(crate) fn status(
+        &self,
+        workspace_id: &str,
+        root: &Path,
+        generation: u64,
+    ) -> Result<GitStatusResult, CoreError> {
+        self.check()?;
+        let error = match gix_status(self, workspace_id, root, generation) {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => return Ok(not_a_repository(workspace_id, root, generation)),
+            Err(error) => error,
+        };
+        self.check()?;
+        log::debug!(
+            "gix status failed for {}: {error}; falling back to system git",
+            root.display()
+        );
+        status_with_git(self, workspace_id, root, generation)
+    }
 }
 
 pub fn diff(
@@ -44,32 +105,49 @@ pub fn diff(
     generation: u64,
     params: GitDiffParams,
 ) -> Result<GitDiffResult, CoreError> {
-    if params.path.is_empty() {
-        return Err(CoreError::invalid_params("diff path is empty"));
+    Query::default().diff(workspace_id, root, generation, params)
+}
+impl Query<'_> {
+    pub(crate) fn diff(
+        &self,
+        workspace_id: &str,
+        root: &Path,
+        generation: u64,
+        params: GitDiffParams,
+    ) -> Result<GitDiffResult, CoreError> {
+        self.check()?;
+        if params.path.is_empty() {
+            return Err(CoreError::invalid_params("diff path is empty"));
+        }
+        let error = match gix_diff(self, workspace_id, root, generation, &params) {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => return Err(not_a_repository_error(root)),
+            Err(error) if error.code == ErrorCode::InvalidParams => return Err(error),
+            Err(error) => error,
+        };
+        self.check()?;
+        log::debug!(
+            "gix diff failed for {}: {error}; falling back to system git",
+            root.display()
+        );
+        diff_with_git(self, workspace_id, root, generation, params)
     }
-    let error = match gix_diff(workspace_id, root, generation, &params) {
-        Ok(Some(result)) => return Ok(result),
-        Ok(None) => return Err(not_a_repository_error(root)),
-        Err(error) if error.code == ErrorCode::InvalidParams => return Err(error),
-        Err(error) => error,
-    };
-    log::debug!(
-        "gix diff failed for {}: {error}; falling back to system git",
-        root.display()
-    );
-    diff_with_git(workspace_id, root, generation, params)
 }
 
 fn diff_with_git(
+    query: &Query<'_>,
     workspace_id: &str,
     root: &Path,
     generation: u64,
     params: GitDiffParams,
 ) -> Result<GitDiffResult, CoreError> {
+    query.check()?;
     let repo = open_repo(root)?;
+    query.check()?;
     let file_diff = repo
         .file_diff(&params.path, params.orig_path.as_deref(), params.staged)
         .map_err(CoreError::from_git)?;
+    query.check()?;
     let text = cob_git::unified_patch(&file_diff).unwrap_or_default();
     Ok(GitDiffResult {
         workspace_id: workspace_id.to_string(),
@@ -88,29 +166,45 @@ pub fn log(
     generation: u64,
     params: GitLogParams,
 ) -> Result<GitLogResult, CoreError> {
-    if params.limit == 0 {
-        return Err(CoreError::invalid_params("log limit must be at least 1"));
+    Query::default().log(workspace_id, root, generation, params)
+}
+impl Query<'_> {
+    pub(crate) fn log(
+        &self,
+        workspace_id: &str,
+        root: &Path,
+        generation: u64,
+        params: GitLogParams,
+    ) -> Result<GitLogResult, CoreError> {
+        self.check()?;
+        if params.limit == 0 {
+            return Err(CoreError::invalid_params("log limit must be at least 1"));
+        }
+        let error = match gix_log(self, workspace_id, root, generation, &params) {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => return Err(not_a_repository_error(root)),
+            Err(error) if error.code == ErrorCode::InvalidParams => return Err(error),
+            Err(error) => error,
+        };
+        self.check()?;
+        log::debug!(
+            "gix log failed for {}: {error}; falling back to system git",
+            root.display()
+        );
+        log_with_git(self, workspace_id, root, generation, params)
     }
-    let error = match gix_log(workspace_id, root, generation, &params) {
-        Ok(Some(result)) => return Ok(result),
-        Ok(None) => return Err(not_a_repository_error(root)),
-        Err(error) if error.code == ErrorCode::InvalidParams => return Err(error),
-        Err(error) => error,
-    };
-    log::debug!(
-        "gix log failed for {}: {error}; falling back to system git",
-        root.display()
-    );
-    log_with_git(workspace_id, root, generation, params)
 }
 
 fn log_with_git(
+    query: &Query<'_>,
     workspace_id: &str,
     root: &Path,
     generation: u64,
     params: GitLogParams,
 ) -> Result<GitLogResult, CoreError> {
+    query.check()?;
     let repo = open_repo(root)?;
+    query.check()?;
     let commits = repo
         .log(params.limit as usize)
         .map_err(CoreError::from_git)?
@@ -129,15 +223,20 @@ fn log_with_git(
     })
 }
 
-pub(crate) fn show(
-    workspace_id: &str,
-    root: &Path,
-    generation: u64,
-    params: GitShowParams,
-) -> Result<GitShowResult, CoreError> {
-    let mut result = show_native(workspace_id, root, generation, params)?;
-    (result.patch, result.truncated) = truncate_patch(result.patch);
-    Ok(result)
+impl Query<'_> {
+    pub(crate) fn show(
+        &self,
+        workspace_id: &str,
+        root: &Path,
+        generation: u64,
+        params: GitShowParams,
+    ) -> Result<GitShowResult, CoreError> {
+        self.check()?;
+        let mut result = self.show_native(workspace_id, root, generation, params)?;
+        self.check()?;
+        (result.patch, result.truncated) = truncate_patch(result.patch);
+        Ok(result)
+    }
 }
 
 /// Local views share commit lookup and metadata without imposing the wire size cap.
@@ -147,22 +246,35 @@ pub fn show_native(
     generation: u64,
     params: GitShowParams,
 ) -> Result<GitShowResult, CoreError> {
-    let revision = params.revision.trim();
-    if revision.is_empty() {
-        return Err(CoreError::invalid_params("revision is empty"));
+    Query::default().show_native(workspace_id, root, generation, params)
+}
+impl Query<'_> {
+    pub(crate) fn show_native(
+        &self,
+        workspace_id: &str,
+        root: &Path,
+        generation: u64,
+        params: GitShowParams,
+    ) -> Result<GitShowResult, CoreError> {
+        self.check()?;
+        let revision = params.revision.trim();
+        if revision.is_empty() {
+            return Err(CoreError::invalid_params("revision is empty"));
+        }
+        let repo = open_repo(root)?;
+        self.check()?;
+        let detail = repo.commit_detail(revision).map_err(CoreError::from_git)?;
+        Ok(GitShowResult {
+            workspace_id: workspace_id.to_string(),
+            generation,
+            hash: detail.hash,
+            author: detail.author,
+            date: detail.date,
+            message: detail.message,
+            patch: detail.patch,
+            truncated: false,
+        })
     }
-    let repo = open_repo(root)?;
-    let detail = repo.commit_detail(revision).map_err(CoreError::from_git)?;
-    Ok(GitShowResult {
-        workspace_id: workspace_id.to_string(),
-        generation,
-        hash: detail.hash,
-        author: detail.author,
-        date: detail.date,
-        message: detail.message,
-        patch: detail.patch,
-        truncated: false,
-    })
 }
 
 fn truncate_patch(patch: String) -> (String, bool) {
@@ -178,29 +290,37 @@ fn truncate_patch(patch: String) -> (String, bool) {
     (truncated, true)
 }
 
-pub(crate) fn branches(
-    workspace_id: &str,
-    root: &Path,
-    generation: u64,
-) -> Result<GitBranchesResult, CoreError> {
-    let error = match gix_branches(workspace_id, root, generation) {
-        Ok(Some(result)) => return Ok(result),
-        Ok(None) => return Err(not_a_repository_error(root)),
-        Err(error) => error,
-    };
-    log::debug!(
-        "gix branches failed for {}: {error}; falling back to system git",
-        root.display()
-    );
-    branches_with_git(workspace_id, root, generation)
+impl Query<'_> {
+    pub(crate) fn branches(
+        &self,
+        workspace_id: &str,
+        root: &Path,
+        generation: u64,
+    ) -> Result<GitBranchesResult, CoreError> {
+        self.check()?;
+        let error = match gix_branches(self, workspace_id, root, generation) {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => return Err(not_a_repository_error(root)),
+            Err(error) => error,
+        };
+        self.check()?;
+        log::debug!(
+            "gix branches failed for {}: {error}; falling back to system git",
+            root.display()
+        );
+        branches_with_git(self, workspace_id, root, generation)
+    }
 }
 
 fn branches_with_git(
+    query: &Query<'_>,
     workspace_id: &str,
     root: &Path,
     generation: u64,
 ) -> Result<GitBranchesResult, CoreError> {
+    query.check()?;
     let repo = open_repo(root)?;
+    query.check()?;
     let branches = repo
         .branches_detailed()
         .map_err(CoreError::from_git)?
@@ -344,10 +464,12 @@ fn open_repo(root: &Path) -> Result<GitRepo, CoreError> {
 }
 
 fn status_with_git(
+    query: &Query<'_>,
     workspace_id: &str,
     root: &Path,
     generation: u64,
 ) -> Result<GitStatusResult, CoreError> {
+    query.check()?;
     let repo = match GitRepo::new(root) {
         Ok(repo) => repo,
         Err(error) if is_not_repository_message(error.message()) => {
@@ -355,6 +477,7 @@ fn status_with_git(
         }
         Err(error) => return Err(CoreError::from_git(error)),
     };
+    query.check()?;
     let status = repo.status().map_err(CoreError::from_git)?;
     Ok(status_from_git(workspace_id, generation, status))
 }
@@ -411,10 +534,12 @@ fn not_a_repository(workspace_id: &str, root: &Path, generation: u64) -> GitStat
 /// `Ok(None)` means the workspace is not inside a Git work tree. `Err` means
 /// `gix` failed on a repository and the caller should fall back to system Git.
 fn gix_status(
+    query: &Query<'_>,
     workspace_id: &str,
     root: &Path,
     generation: u64,
 ) -> Result<Option<GitStatusResult>, CoreError> {
+    query.check()?;
     let Some(repo) = discover_gix_repo(root)? else {
         return Ok(None);
     };
@@ -443,13 +568,19 @@ fn gix_status(
         if let Ok(local_id) = repo.head_id()
             && let Ok(tracking_id) = repo.rev_parse_single(tracking.as_ref())
         {
-            ahead = count_commits(&repo, local_id.detach(), tracking_id.detach()).unwrap_or(0);
-            behind = count_commits(&repo, tracking_id.detach(), local_id.detach()).unwrap_or(0);
+            ahead =
+                count_commits(query, &repo, local_id.detach(), tracking_id.detach()).unwrap_or(0);
+            query.check()?;
+            behind =
+                count_commits(query, &repo, tracking_id.detach(), local_id.detach()).unwrap_or(0);
         }
     }
 
+    query.check()?;
     let mut platform = repo.status(gix::progress::Discard).map_err(gix_error)?;
-    platform = platform.untracked_files(gix::status::UntrackedFiles::Files);
+    platform = platform
+        .should_interrupt_owned(query.interrupted.clone())
+        .untracked_files(gix::status::UntrackedFiles::Files);
     platform.dirwalk_options_mut(|options| {
         options.set_emit_ignored(Some(gix::dir::walk::EmissionMode::CollapseDirectory));
     });
@@ -460,6 +591,7 @@ fn gix_status(
     let mut entries: BTreeMap<String, StatusEntry> = BTreeMap::new();
     let mut ignored = Vec::new();
     for item in iter {
+        query.check()?;
         let item = item.map_err(gix_error)?;
         match item {
             gix::status::Item::TreeIndex(change) => match change {
@@ -552,6 +684,7 @@ fn gix_status(
     let mut files = Vec::new();
     let mut untracked_files = Vec::new();
     for (path, entry) in entries {
+        query.check()?;
         if entry.untracked {
             if let Some(file) = entry.into_file(path) {
                 untracked_files.push(file);
@@ -664,11 +797,13 @@ fn not_a_repository_error(root: &Path) -> CoreError {
 /// still come from the shared `cob-git` diff model so every driver produces the
 /// same unified text.
 fn gix_diff(
+    query: &Query<'_>,
     workspace_id: &str,
     root: &Path,
     generation: u64,
     params: &GitDiffParams,
 ) -> Result<Option<GitDiffResult>, CoreError> {
+    query.check()?;
     let Some(repo) = discover_gix_repo(root)? else {
         return Ok(None);
     };
@@ -688,17 +823,19 @@ fn gix_diff(
     let full_path = repo_relative(&raw_path, &prefix);
     let full_old_path = repo_relative(&raw_old_path, &prefix);
 
-    let (old, new) = if params.staged {
-        (
-            gix_blob_at_head(&repo, &full_old_path)?,
-            gix_blob_at_index(&repo, &full_path)?,
-        )
+    query.check()?;
+    let old = if params.staged {
+        gix_blob_at_head(&repo, &full_old_path)?
     } else {
-        (
-            gix_blob_at_index(&repo, &full_old_path)?,
-            gix_worktree_file(&root_canonical, &raw_path)?,
-        )
+        gix_blob_at_index(&repo, &full_old_path)?
     };
+    query.check()?;
+    let new = if params.staged {
+        gix_blob_at_index(&repo, &full_path)?
+    } else {
+        gix_worktree_file(&root_canonical, &raw_path)?
+    };
+    query.check()?;
     let truncated = matches!(old, GixSide::TooLarge) || matches!(new, GixSide::TooLarge);
     let old_bytes = match old {
         GixSide::Data(bytes) => Some(bytes),
@@ -708,6 +845,7 @@ fn gix_diff(
         GixSide::Data(bytes) => Some(bytes),
         GixSide::Missing | GixSide::TooLarge => None,
     };
+    query.check()?;
     let file_diff = FileDiff::build(
         &params.path,
         old_path_text,
@@ -716,6 +854,7 @@ fn gix_diff(
         new_bytes.as_deref(),
         truncated,
     );
+    query.check()?;
     let text = cob_git::unified_patch(&file_diff).unwrap_or_default();
     Ok(Some(GitDiffResult {
         workspace_id: workspace_id.to_string(),
@@ -883,11 +1022,13 @@ fn worktree_read_error(path: &[u8], error: std::io::Error) -> CoreError {
 /// Recent commit metadata through `gix`, newest first, with the same fields
 /// and limit clamp as `git log --format=%h%x09%an%x09%ad%x09%s --date=short`.
 fn gix_log(
+    query: &Query<'_>,
     workspace_id: &str,
     root: &Path,
     generation: u64,
     params: &GitLogParams,
 ) -> Result<Option<GitLogResult>, CoreError> {
+    query.check()?;
     let Some(repo) = discover_gix_repo(root)? else {
         return Ok(None);
     };
@@ -897,7 +1038,7 @@ fn gix_log(
     }
     let head_id = head.into_peeled_id().map_err(gix_error)?;
     let limit = (params.limit as usize).clamp(1, GIX_LOG_LIMIT);
-    let commits = gix_log_entries(&repo, head_id.detach(), limit)?;
+    let commits = gix_log_entries(query, &repo, head_id.detach(), limit)?;
     Ok(Some(GitLogResult {
         workspace_id: workspace_id.to_string(),
         generation,
@@ -911,10 +1052,12 @@ fn gix_log(
 /// commit-time traversal treats equal timestamps as interchangeable and can
 /// reorder them, so the queue is driven here with an explicit tie-breaker.
 fn gix_log_entries(
+    query: &Query<'_>,
     repo: &gix::Repository,
     head: gix::ObjectId,
     limit: usize,
 ) -> Result<Vec<GitCommitEntry>, CoreError> {
+    query.check()?;
     use gix::prelude::ObjectIdExt;
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashSet};
@@ -926,6 +1069,11 @@ fn gix_log_entries(
     queue.push((gix_commit_timestamp(repo, head)?, Reverse(0), head));
     let mut commits = Vec::new();
     while let Some((_, _, id)) = queue.pop() {
+        #[cfg(test)]
+        if let Some(checkpoint) = &query.checkpoint {
+            checkpoint();
+        }
+        query.check()?;
         if commits.len() >= limit {
             break;
         }
@@ -945,6 +1093,7 @@ fn gix_log_entries(
             subject,
         });
         for parent in commit.parent_ids() {
+            query.check()?;
             let parent_id = parent.detach();
             if seen.insert(parent_id) {
                 let parent_time = gix_commit_timestamp(repo, parent_id)?;
@@ -981,10 +1130,12 @@ fn short_branch_name(full: &BStr) -> String {
 /// Local and remote-tracking branches through `gix`, with the same names,
 /// upstream and divergence fields as `git for-each-ref`.
 fn gix_branches(
+    query: &Query<'_>,
     workspace_id: &str,
     root: &Path,
     generation: u64,
 ) -> Result<Option<GitBranchesResult>, CoreError> {
+    query.check()?;
     let Some(repo) = discover_gix_repo(root)? else {
         return Ok(None);
     };
@@ -996,6 +1147,7 @@ fn gix_branches(
         .all()
         .map_err(gix_error)?
     {
+        query.check()?;
         let reference = reference.map_err(gix_error)?;
         let full_name = reference.name().as_bstr();
         let is_local = full_name.starts_with(b"refs/heads/");
@@ -1018,8 +1170,11 @@ fn gix_branches(
             if let Ok(local_id) = repo.rev_parse_single(reference.name().as_bstr())
                 && let Ok(tracking_id) = repo.rev_parse_single(tracking.as_bstr())
             {
-                ahead = count_commits(&repo, local_id.detach(), tracking_id.detach()).unwrap_or(0);
-                behind = count_commits(&repo, tracking_id.detach(), local_id.detach()).unwrap_or(0);
+                ahead = count_commits(query, &repo, local_id.detach(), tracking_id.detach())
+                    .unwrap_or(0);
+                query.check()?;
+                behind = count_commits(query, &repo, tracking_id.detach(), local_id.detach())
+                    .unwrap_or(0);
             }
         }
         entries.push((
@@ -1179,10 +1334,12 @@ fn gix_status_path(bytes: &[u8]) -> String {
 }
 
 fn count_commits(
+    query: &Query<'_>,
     repo: &gix::Repository,
     tip: gix::ObjectId,
     hidden: gix::ObjectId,
 ) -> Result<u32, CoreError> {
+    query.check()?;
     let mut count = 0u32;
     let walk = repo
         .rev_walk([tip])
@@ -1190,6 +1347,7 @@ fn count_commits(
         .all()
         .map_err(gix_error)?;
     for commit in walk {
+        query.check()?;
         commit.map_err(gix_error)?;
         count = count.saturating_add(1);
     }
@@ -1258,6 +1416,51 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_stops_history_walk_and_releases_callback() {
+        let (_dir, path) = temp_repo();
+        let signal = CancelSignal::new((false, None));
+        let (entered, ready) = std::sync::mpsc::sync_channel(0);
+        let (resume, wait) = std::sync::mpsc::sync_channel(0);
+        std::thread::scope(|scope| {
+            let mut query = Query::new(Some(&signal)).unwrap();
+            let weak = Arc::downgrade(&query.interrupted);
+            query.checkpoint = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+            }));
+            let worker = scope.spawn(move || {
+                query.log(
+                    "ws",
+                    &path,
+                    0,
+                    GitLogParams {
+                        workspace_id: "ws".into(),
+                        limit: 10,
+                    },
+                )
+            });
+            ready
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let callback = {
+                let mut slot = signal.lock().unwrap();
+                slot.0 = true;
+                slot.1.take().unwrap()
+            };
+            callback();
+            resume.send(()).unwrap();
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().code,
+                ErrorCode::Cancelled
+            );
+            assert!(weak.upgrade().is_none());
+        });
+        let live = CancelSignal::new((false, None));
+        drop(Query::new(Some(&live)).unwrap());
+        assert!(live.lock().unwrap().1.is_none());
+    }
+
+    #[test]
     fn gix_status_reports_staged_unstaged_untracked_and_ignored() {
         let (_dir, path) = temp_repo();
         std::fs::write(path.join("tracked.txt"), "one\ntwo\n").unwrap();
@@ -1267,7 +1470,7 @@ mod tests {
         std::fs::write(path.join(".gitignore"), "ignored.txt\n").unwrap();
         std::fs::write(path.join("ignored.txt"), "ignored\n").unwrap();
 
-        let status = gix_status("ws-1", &path, 7)
+        let status = gix_status(&Query::default(), "ws-1", &path, 7)
             .unwrap()
             .expect("repository detected");
         assert!(status.is_repo);
@@ -1362,7 +1565,7 @@ mod tests {
         assert_eq!(log_result.commits.len(), 1);
         assert_eq!(log_result.commits[0].subject, "initial");
 
-        let branches = branches("ws-1", &path, 4).unwrap();
+        let branches = Query::default().branches("ws-1", &path, 4).unwrap();
         assert!(branches.branches.iter().any(|branch| branch.current));
 
         let error = log(
@@ -1595,43 +1798,46 @@ mod tests {
     #[test]
     fn show_commit_detail_and_patch_limit() {
         let (_dir, path) = temp_repo();
-        let shown = show(
-            "ws-1",
-            &path,
-            3,
-            GitShowParams {
-                workspace_id: "ws-1".into(),
-                revision: "HEAD".into(),
-            },
-        )
-        .unwrap();
+        let shown = Query::default()
+            .show(
+                "ws-1",
+                &path,
+                3,
+                GitShowParams {
+                    workspace_id: "ws-1".into(),
+                    revision: "HEAD".into(),
+                },
+            )
+            .unwrap();
         assert_eq!(shown.generation, 3);
         assert!(!shown.hash.is_empty());
         assert!(shown.message.contains("initial"));
         assert!(shown.patch.contains("tracked.txt"));
         assert!(!shown.truncated);
 
-        let empty = show(
-            "ws-1",
-            &path,
-            0,
-            GitShowParams {
-                workspace_id: "ws-1".into(),
-                revision: "   ".into(),
-            },
-        )
-        .unwrap_err();
+        let empty = Query::default()
+            .show(
+                "ws-1",
+                &path,
+                0,
+                GitShowParams {
+                    workspace_id: "ws-1".into(),
+                    revision: "   ".into(),
+                },
+            )
+            .unwrap_err();
         assert_eq!(empty.code, cob_server_protocol::ErrorCode::InvalidParams);
-        let invalid = show(
-            "ws-1",
-            &path,
-            0,
-            GitShowParams {
-                workspace_id: "ws-1".into(),
-                revision: "--evil".into(),
-            },
-        )
-        .unwrap_err();
+        let invalid = Query::default()
+            .show(
+                "ws-1",
+                &path,
+                0,
+                GitShowParams {
+                    workspace_id: "ws-1".into(),
+                    revision: "--evil".into(),
+                },
+            )
+            .unwrap_err();
         assert_eq!(invalid.code, cob_server_protocol::ErrorCode::InvalidParams);
 
         let oversized = "é".repeat(MAX_PATCH_BYTES / 2 + 16);
@@ -1649,7 +1855,9 @@ mod tests {
         std::fs::write(sub.join("inside.txt"), "x\n").unwrap();
         std::fs::write(path.join("outside.txt"), "y\n").unwrap();
         let sub = std::fs::canonicalize(&sub).unwrap();
-        let status = gix_status("ws-1", &sub, 1).unwrap().unwrap();
+        let status = gix_status(&Query::default(), "ws-1", &sub, 1)
+            .unwrap()
+            .unwrap();
         assert!(status.files.iter().any(|file| file.path == "inside.txt"));
         assert!(
             status
@@ -1703,10 +1911,11 @@ mod tests {
             orig_path: None,
             staged: false,
         };
-        let gix_unstaged = gix_diff("ws-1", &path, 5, &unstaged_params)
+        let gix_unstaged = gix_diff(&Query::default(), "ws-1", &path, 5, &unstaged_params)
             .unwrap()
             .expect("gix diff result");
-        let git_unstaged = diff_with_git("ws-1", &path, 5, unstaged_params).unwrap();
+        let git_unstaged =
+            diff_with_git(&Query::default(), "ws-1", &path, 5, unstaged_params).unwrap();
         assert_eq!(gix_unstaged, git_unstaged);
         assert!(gix_unstaged.text.contains("+two"));
         assert!(!gix_unstaged.binary);
@@ -1718,10 +1927,11 @@ mod tests {
             orig_path: None,
             staged: false,
         };
-        let gix_untracked = gix_diff("ws-1", &path, 5, &untracked_params)
+        let gix_untracked = gix_diff(&Query::default(), "ws-1", &path, 5, &untracked_params)
             .unwrap()
             .expect("gix untracked diff");
-        let git_untracked = diff_with_git("ws-1", &path, 5, untracked_params).unwrap();
+        let git_untracked =
+            diff_with_git(&Query::default(), "ws-1", &path, 5, untracked_params).unwrap();
         assert_eq!(gix_untracked, git_untracked);
         assert!(gix_untracked.text.contains("+brand new"));
 
@@ -1734,10 +1944,10 @@ mod tests {
             orig_path: Some("tracked.txt".into()),
             staged: true,
         };
-        let gix_staged = gix_diff("ws-1", &path, 5, &staged_params)
+        let gix_staged = gix_diff(&Query::default(), "ws-1", &path, 5, &staged_params)
             .unwrap()
             .expect("gix staged diff");
-        let git_staged = diff_with_git("ws-1", &path, 5, staged_params).unwrap();
+        let git_staged = diff_with_git(&Query::default(), "ws-1", &path, 5, staged_params).unwrap();
         assert_eq!(gix_staged, git_staged);
         assert!(gix_staged.text.contains("a/tracked.txt"));
         assert!(gix_staged.text.contains("b/renamed.txt"));
@@ -1754,10 +1964,10 @@ mod tests {
             orig_path: None,
             staged: false,
         };
-        let binary = gix_diff("ws-1", &path, 0, &binary_params)
+        let binary = gix_diff(&Query::default(), "ws-1", &path, 0, &binary_params)
             .unwrap()
             .expect("gix binary diff");
-        let git_binary = diff_with_git("ws-1", &path, 0, binary_params).unwrap();
+        let git_binary = diff_with_git(&Query::default(), "ws-1", &path, 0, binary_params).unwrap();
         assert_eq!(binary, git_binary);
         assert!(binary.binary);
         assert!(binary.text.is_empty());
@@ -1770,7 +1980,7 @@ mod tests {
             orig_path: None,
             staged: false,
         };
-        let truncated = gix_diff("ws-1", &path, 0, &truncated_params)
+        let truncated = gix_diff(&Query::default(), "ws-1", &path, 0, &truncated_params)
             .unwrap()
             .expect("gix truncated diff");
         assert!(truncated.truncated);
@@ -1804,10 +2014,10 @@ mod tests {
             workspace_id: "ws-1".into(),
             limit: 10,
         };
-        let gix_result = gix_log("ws-1", &path, 6, &params)
+        let gix_result = gix_log(&Query::default(), "ws-1", &path, 6, &params)
             .unwrap()
             .expect("gix log result");
-        let git_result = log_with_git("ws-1", &path, 6, params.clone()).unwrap();
+        let git_result = log_with_git(&Query::default(), "ws-1", &path, 6, params.clone()).unwrap();
         assert_eq!(gix_result, git_result);
         assert_eq!(gix_result.generation, 6);
         assert_eq!(gix_result.commits.len(), 3);
@@ -1822,6 +2032,7 @@ mod tests {
         assert!(!gix_result.commits[0].hash.is_empty());
 
         let limited = gix_log(
+            &Query::default(),
             "ws-1",
             &path,
             6,
@@ -1894,10 +2105,10 @@ mod tests {
             &["update-ref", "refs/remotes/origin/main", &remote_tip],
         );
 
-        let gix_result = gix_branches("ws-1", &path, 9)
+        let gix_result = gix_branches(&Query::default(), "ws-1", &path, 9)
             .unwrap()
             .expect("gix branches result");
-        let git_result = branches_with_git("ws-1", &path, 9).unwrap();
+        let git_result = branches_with_git(&Query::default(), "ws-1", &path, 9).unwrap();
         assert_eq!(gix_result, git_result);
 
         let current = gix_result
@@ -1946,10 +2157,10 @@ mod tests {
             orig_path: None,
             staged: false,
         };
-        let gix_result = gix_diff("ws-1", &sub, 2, &params)
+        let gix_result = gix_diff(&Query::default(), "ws-1", &sub, 2, &params)
             .unwrap()
             .expect("gix subdirectory diff");
-        let git_result = diff_with_git("ws-1", &sub, 2, params).unwrap();
+        let git_result = diff_with_git(&Query::default(), "ws-1", &sub, 2, params).unwrap();
         assert_eq!(gix_result, git_result);
         assert!(gix_result.text.contains("+changed"));
 
@@ -1974,7 +2185,9 @@ mod tests {
         if gix::discover(dir.path()).is_ok() {
             return;
         }
-        let branches_error = branches("ws-1", dir.path(), 0).unwrap_err();
+        let branches_error = Query::default()
+            .branches("ws-1", dir.path(), 0)
+            .unwrap_err();
         assert_eq!(branches_error.code, ErrorCode::NotARepository);
         let log_error = log(
             "ws-1",
@@ -2105,14 +2318,18 @@ mod tests {
             b"one\r\ntwo\r\n"
         );
 
-        let gix_clean = gix_status("ws-1", &canon, 1).unwrap().unwrap();
-        let git_clean = status_with_git("ws-1", &canon, 1).unwrap();
+        let gix_clean = gix_status(&Query::default(), "ws-1", &canon, 1)
+            .unwrap()
+            .unwrap();
+        let git_clean = status_with_git(&Query::default(), "ws-1", &canon, 1).unwrap();
         assert_eq!(gix_clean, git_clean);
         assert!(gix_clean.files.is_empty(), "{:?}", gix_clean.files);
 
         std::fs::write(path.join("win.crlf"), b"one\r\ntwo\r\nthree\r\n").unwrap();
-        let gix_dirty = gix_status("ws-1", &canon, 2).unwrap().unwrap();
-        let git_dirty = status_with_git("ws-1", &canon, 2).unwrap();
+        let gix_dirty = gix_status(&Query::default(), "ws-1", &canon, 2)
+            .unwrap()
+            .unwrap();
+        let git_dirty = status_with_git(&Query::default(), "ws-1", &canon, 2).unwrap();
         assert_eq!(gix_dirty, git_dirty);
         assert!(
             gix_dirty
@@ -2127,16 +2344,19 @@ mod tests {
             orig_path: None,
             staged: false,
         };
-        let gix_diff_result = gix_diff("ws-1", &canon, 2, &params)
+        let gix_diff_result = gix_diff(&Query::default(), "ws-1", &canon, 2, &params)
             .unwrap()
             .expect("gix unstaged diff");
-        let git_diff_result = diff_with_git("ws-1", &canon, 2, params.clone()).unwrap();
+        let git_diff_result =
+            diff_with_git(&Query::default(), "ws-1", &canon, 2, params.clone()).unwrap();
         assert_eq!(gix_diff_result, git_diff_result);
         assert!(gix_diff_result.text.contains("+three"));
 
         run_git(&path, &["add", "win.crlf"]);
-        let gix_staged_status = gix_status("ws-1", &canon, 3).unwrap().unwrap();
-        let git_staged_status = status_with_git("ws-1", &canon, 3).unwrap();
+        let gix_staged_status = gix_status(&Query::default(), "ws-1", &canon, 3)
+            .unwrap()
+            .unwrap();
+        let git_staged_status = status_with_git(&Query::default(), "ws-1", &canon, 3).unwrap();
         assert_eq!(gix_staged_status, git_staged_status);
         let staged_params = GitDiffParams {
             workspace_id: "ws-1".into(),
@@ -2144,10 +2364,11 @@ mod tests {
             orig_path: None,
             staged: true,
         };
-        let gix_staged_diff = gix_diff("ws-1", &canon, 3, &staged_params)
+        let gix_staged_diff = gix_diff(&Query::default(), "ws-1", &canon, 3, &staged_params)
             .unwrap()
             .expect("gix staged diff");
-        let git_staged_diff = diff_with_git("ws-1", &canon, 3, staged_params).unwrap();
+        let git_staged_diff =
+            diff_with_git(&Query::default(), "ws-1", &canon, 3, staged_params).unwrap();
         assert_eq!(gix_staged_diff, git_staged_diff);
         assert!(gix_staged_diff.text.contains("+three"));
     }
@@ -2183,9 +2404,9 @@ mod tests {
         // Gix cannot execute a driver whose configured command is empty, so
         // status may fall back to system Git; either driver must produce the
         // same public result.
-        let gix_clean = gix_status("ws-1", &canon, 1);
+        let gix_clean = gix_status(&Query::default(), "ws-1", &canon, 1);
         let public_clean = status("ws-1", &canon, 1).unwrap();
-        let git_clean = status_with_git("ws-1", &canon, 1).unwrap();
+        let git_clean = status_with_git(&Query::default(), "ws-1", &canon, 1).unwrap();
         assert_eq!(public_clean, git_clean);
         assert!(public_clean.files.is_empty(), "{:?}", public_clean.files);
         if let Ok(Some(gix_clean)) = gix_clean {
@@ -2193,9 +2414,9 @@ mod tests {
         }
 
         std::fs::write(path.join("asset.bin"), &second).unwrap();
-        let gix_dirty = gix_status("ws-1", &canon, 2);
+        let gix_dirty = gix_status(&Query::default(), "ws-1", &canon, 2);
         let public_dirty = status("ws-1", &canon, 2).unwrap();
-        let git_dirty = status_with_git("ws-1", &canon, 2).unwrap();
+        let git_dirty = status_with_git(&Query::default(), "ws-1", &canon, 2).unwrap();
         assert_eq!(public_dirty, git_dirty);
         assert!(
             public_dirty
@@ -2213,10 +2434,11 @@ mod tests {
             orig_path: None,
             staged: false,
         };
-        let gix_diff_result = gix_diff("ws-1", &canon, 2, &params)
+        let gix_diff_result = gix_diff(&Query::default(), "ws-1", &canon, 2, &params)
             .unwrap()
             .expect("gix lfs diff");
-        let git_diff_result = diff_with_git("ws-1", &canon, 2, params.clone()).unwrap();
+        let git_diff_result =
+            diff_with_git(&Query::default(), "ws-1", &canon, 2, params.clone()).unwrap();
         assert_eq!(gix_diff_result, git_diff_result);
         assert_eq!(diff("ws-1", &canon, 2, params).unwrap(), git_diff_result);
         assert!(
@@ -2232,10 +2454,11 @@ mod tests {
             orig_path: None,
             staged: true,
         };
-        let gix_staged = gix_diff("ws-1", &canon, 3, &staged_params)
+        let gix_staged = gix_diff(&Query::default(), "ws-1", &canon, 3, &staged_params)
             .unwrap()
             .expect("gix lfs staged diff");
-        let git_staged = diff_with_git("ws-1", &canon, 3, staged_params).unwrap();
+        let git_staged =
+            diff_with_git(&Query::default(), "ws-1", &canon, 3, staged_params).unwrap();
         assert_eq!(gix_staged, git_staged);
         assert!(
             gix_staged
@@ -2276,14 +2499,18 @@ mod tests {
         run_git(&super_repo, &["commit", "-qm", "add submodule"]);
         let canon = canonical(&super_repo);
 
-        let gix_clean = gix_status("ws-1", &canon, 1).unwrap().unwrap();
-        let git_clean = status_with_git("ws-1", &canon, 1).unwrap();
+        let gix_clean = gix_status(&Query::default(), "ws-1", &canon, 1)
+            .unwrap()
+            .unwrap();
+        let git_clean = status_with_git(&Query::default(), "ws-1", &canon, 1).unwrap();
         assert_eq!(gix_clean, git_clean);
         assert!(gix_clean.files.is_empty(), "{:?}", gix_clean.files);
 
         std::fs::write(mod_dir.join("s.txt"), "sub\ndirty\n").unwrap();
-        let gix_dirty = gix_status("ws-1", &canon, 2).unwrap().unwrap();
-        let git_dirty = status_with_git("ws-1", &canon, 2).unwrap();
+        let gix_dirty = gix_status(&Query::default(), "ws-1", &canon, 2)
+            .unwrap()
+            .unwrap();
+        let git_dirty = status_with_git(&Query::default(), "ws-1", &canon, 2).unwrap();
         assert_eq!(gix_dirty, git_dirty);
         assert!(
             gix_dirty
@@ -2304,8 +2531,10 @@ mod tests {
                 "sub second",
             ],
         );
-        let gix_moved = gix_status("ws-1", &canon, 3).unwrap().unwrap();
-        let git_moved = status_with_git("ws-1", &canon, 3).unwrap();
+        let gix_moved = gix_status(&Query::default(), "ws-1", &canon, 3)
+            .unwrap()
+            .unwrap();
+        let git_moved = status_with_git(&Query::default(), "ws-1", &canon, 3).unwrap();
         assert_eq!(gix_moved, git_moved);
 
         let unstaged_params = GitDiffParams {
@@ -2315,16 +2544,25 @@ mod tests {
             staged: false,
         };
         assert_gix_diff_matches_git(
-            gix_diff("ws-1", &canon, 3, &unstaged_params),
-            diff_with_git("ws-1", &canon, 3, unstaged_params.clone()),
+            gix_diff(&Query::default(), "ws-1", &canon, 3, &unstaged_params),
+            diff_with_git(
+                &Query::default(),
+                "ws-1",
+                &canon,
+                3,
+                unstaged_params.clone(),
+            ),
         );
         let public_error = diff("ws-1", &canon, 3, unstaged_params.clone()).unwrap_err();
-        let git_error = diff_with_git("ws-1", &canon, 3, unstaged_params).unwrap_err();
+        let git_error =
+            diff_with_git(&Query::default(), "ws-1", &canon, 3, unstaged_params).unwrap_err();
         assert_eq!(public_error.code, git_error.code);
 
         run_git(&super_repo, &["add", "mod"]);
-        let gix_staged = gix_status("ws-1", &canon, 4).unwrap().unwrap();
-        let git_staged = status_with_git("ws-1", &canon, 4).unwrap();
+        let gix_staged = gix_status(&Query::default(), "ws-1", &canon, 4)
+            .unwrap()
+            .unwrap();
+        let git_staged = status_with_git(&Query::default(), "ws-1", &canon, 4).unwrap();
         assert_eq!(gix_staged, git_staged);
 
         let staged_params = GitDiffParams {
@@ -2334,8 +2572,8 @@ mod tests {
             staged: true,
         };
         assert_gix_diff_matches_git(
-            gix_diff("ws-1", &canon, 4, &staged_params),
-            diff_with_git("ws-1", &canon, 4, staged_params),
+            gix_diff(&Query::default(), "ws-1", &canon, 4, &staged_params),
+            diff_with_git(&Query::default(), "ws-1", &canon, 4, staged_params),
         );
     }
 
@@ -2347,8 +2585,10 @@ mod tests {
         init_repo(&unborn, "main");
         std::fs::write(unborn.join("new.txt"), "new\n").unwrap();
 
-        let gix_unborn = gix_status("ws-1", &unborn, 1).unwrap().unwrap();
-        let git_unborn = status_with_git("ws-1", &unborn, 1).unwrap();
+        let gix_unborn = gix_status(&Query::default(), "ws-1", &unborn, 1)
+            .unwrap()
+            .unwrap();
+        let git_unborn = status_with_git(&Query::default(), "ws-1", &unborn, 1).unwrap();
         assert_eq!(gix_unborn, git_unborn);
         assert_eq!(gix_unborn.branch, "main");
         assert!(
@@ -2365,15 +2605,17 @@ mod tests {
             staged: false,
         };
         assert_eq!(
-            gix_diff("ws-1", &unborn, 1, &untracked_params)
+            gix_diff(&Query::default(), "ws-1", &unborn, 1, &untracked_params)
                 .unwrap()
                 .expect("gix unborn untracked diff"),
-            diff_with_git("ws-1", &unborn, 1, untracked_params).unwrap()
+            diff_with_git(&Query::default(), "ws-1", &unborn, 1, untracked_params).unwrap()
         );
 
         run_git(&unborn, &["add", "new.txt"]);
-        let gix_unborn_staged = gix_status("ws-1", &unborn, 2).unwrap().unwrap();
-        let git_unborn_staged = status_with_git("ws-1", &unborn, 2).unwrap();
+        let gix_unborn_staged = gix_status(&Query::default(), "ws-1", &unborn, 2)
+            .unwrap()
+            .unwrap();
+        let git_unborn_staged = status_with_git(&Query::default(), "ws-1", &unborn, 2).unwrap();
         assert_eq!(gix_unborn_staged, git_unborn_staged);
         assert!(
             gix_unborn_staged
@@ -2389,25 +2631,29 @@ mod tests {
             staged: true,
         };
         assert_eq!(
-            gix_diff("ws-1", &unborn, 2, &staged_params)
+            gix_diff(&Query::default(), "ws-1", &unborn, 2, &staged_params)
                 .unwrap()
                 .expect("gix unborn staged diff"),
-            diff_with_git("ws-1", &unborn, 2, staged_params).unwrap()
+            diff_with_git(&Query::default(), "ws-1", &unborn, 2, staged_params).unwrap()
         );
 
         let log_params = GitLogParams {
             workspace_id: "ws-1".into(),
             limit: 5,
         };
-        let gix_log_error = gix_log("ws-1", &unborn, 2, &log_params).unwrap_err();
-        let git_log_error = log_with_git("ws-1", &unborn, 2, log_params.clone()).unwrap_err();
+        let gix_log_error =
+            gix_log(&Query::default(), "ws-1", &unborn, 2, &log_params).unwrap_err();
+        let git_log_error =
+            log_with_git(&Query::default(), "ws-1", &unborn, 2, log_params.clone()).unwrap_err();
         assert_eq!(gix_log_error.code, git_log_error.code);
         let public_log_error = log("ws-1", &unborn, 2, log_params).unwrap_err();
         assert_eq!(public_log_error.code, git_log_error.code);
 
         assert_eq!(
-            gix_branches("ws-1", &unborn, 2).unwrap().unwrap(),
-            branches_with_git("ws-1", &unborn, 2).unwrap()
+            gix_branches(&Query::default(), "ws-1", &unborn, 2)
+                .unwrap()
+                .unwrap(),
+            branches_with_git(&Query::default(), "ws-1", &unborn, 2).unwrap()
         );
 
         // Detached HEAD at an earlier commit.
@@ -2424,8 +2670,10 @@ mod tests {
         let detached = canonical(&detached);
         std::fs::write(detached.join("tracked.txt"), "one\ndetached\n").unwrap();
 
-        let gix_detached = gix_status("ws-1", &detached, 5).unwrap().unwrap();
-        let git_detached = status_with_git("ws-1", &detached, 5).unwrap();
+        let gix_detached = gix_status(&Query::default(), "ws-1", &detached, 5)
+            .unwrap()
+            .unwrap();
+        let git_detached = status_with_git(&Query::default(), "ws-1", &detached, 5).unwrap();
         assert_eq!(gix_detached, git_detached);
         assert_eq!(gix_detached.branch, "(detached)");
 
@@ -2436,27 +2684,36 @@ mod tests {
             staged: false,
         };
         assert_eq!(
-            gix_diff("ws-1", &detached, 5, &detached_params)
+            gix_diff(&Query::default(), "ws-1", &detached, 5, &detached_params)
                 .unwrap()
                 .expect("gix detached diff"),
-            diff_with_git("ws-1", &detached, 5, detached_params).unwrap()
+            diff_with_git(&Query::default(), "ws-1", &detached, 5, detached_params).unwrap()
         );
 
         let detached_log_params = GitLogParams {
             workspace_id: "ws-1".into(),
             limit: 5,
         };
-        let gix_detached_log = gix_log("ws-1", &detached, 5, &detached_log_params)
-            .unwrap()
-            .expect("gix detached log");
-        let git_detached_log = log_with_git("ws-1", &detached, 5, detached_log_params).unwrap();
+        let gix_detached_log = gix_log(
+            &Query::default(),
+            "ws-1",
+            &detached,
+            5,
+            &detached_log_params,
+        )
+        .unwrap()
+        .expect("gix detached log");
+        let git_detached_log =
+            log_with_git(&Query::default(), "ws-1", &detached, 5, detached_log_params).unwrap();
         assert_eq!(gix_detached_log, git_detached_log);
         assert_eq!(gix_detached_log.commits.len(), 1);
         assert_eq!(gix_detached_log.commits[0].subject, "initial");
 
         assert_eq!(
-            gix_branches("ws-1", &detached, 5).unwrap().unwrap(),
-            branches_with_git("ws-1", &detached, 5).unwrap()
+            gix_branches(&Query::default(), "ws-1", &detached, 5)
+                .unwrap()
+                .unwrap(),
+            branches_with_git(&Query::default(), "ws-1", &detached, 5).unwrap()
         );
     }
 
@@ -2486,8 +2743,10 @@ mod tests {
         std::fs::write(linked.join("tracked.txt"), "one\nlinked\n").unwrap();
         std::fs::write(linked.join("new.txt"), "new\n").unwrap();
 
-        let gix_status_result = gix_status("ws-1", &linked, 7).unwrap().unwrap();
-        let git_status_result = status_with_git("ws-1", &linked, 7).unwrap();
+        let gix_status_result = gix_status(&Query::default(), "ws-1", &linked, 7)
+            .unwrap()
+            .unwrap();
+        let git_status_result = status_with_git(&Query::default(), "ws-1", &linked, 7).unwrap();
         assert_eq!(gix_status_result, git_status_result);
         assert!(
             gix_status_result
@@ -2509,10 +2768,10 @@ mod tests {
             staged: false,
         };
         assert_eq!(
-            gix_diff("ws-1", &linked, 7, &params)
+            gix_diff(&Query::default(), "ws-1", &linked, 7, &params)
                 .unwrap()
                 .expect("gix linked worktree diff"),
-            diff_with_git("ws-1", &linked, 7, params).unwrap()
+            diff_with_git(&Query::default(), "ws-1", &linked, 7, params).unwrap()
         );
 
         let log_params = GitLogParams {
@@ -2520,12 +2779,16 @@ mod tests {
             limit: 5,
         };
         assert_eq!(
-            gix_log("ws-1", &linked, 7, &log_params).unwrap().unwrap(),
-            log_with_git("ws-1", &linked, 7, log_params).unwrap()
+            gix_log(&Query::default(), "ws-1", &linked, 7, &log_params)
+                .unwrap()
+                .unwrap(),
+            log_with_git(&Query::default(), "ws-1", &linked, 7, log_params).unwrap()
         );
 
-        let gix_branches_result = gix_branches("ws-1", &linked, 7).unwrap().unwrap();
-        let git_branches_result = branches_with_git("ws-1", &linked, 7).unwrap();
+        let gix_branches_result = gix_branches(&Query::default(), "ws-1", &linked, 7)
+            .unwrap()
+            .unwrap();
+        let git_branches_result = branches_with_git(&Query::default(), "ws-1", &linked, 7).unwrap();
         assert_eq!(gix_branches_result, git_branches_result);
         let current = gix_branches_result
             .branches
@@ -2572,8 +2835,10 @@ mod tests {
         }
         std::fs::write(unicode_dir.join("新 文件.txt"), "untracked\n").unwrap();
 
-        let gix_status_result = gix_status("ws-1", &canon, 1).unwrap().unwrap();
-        let git_status_result = status_with_git("ws-1", &canon, 1).unwrap();
+        let gix_status_result = gix_status(&Query::default(), "ws-1", &canon, 1)
+            .unwrap()
+            .unwrap();
+        let git_status_result = status_with_git(&Query::default(), "ws-1", &canon, 1).unwrap();
         assert_eq!(gix_status_result, git_status_result);
 
         for relative in [
@@ -2588,10 +2853,10 @@ mod tests {
                 staged: false,
             };
             assert_eq!(
-                gix_diff("ws-1", &canon, 1, &params)
+                gix_diff(&Query::default(), "ws-1", &canon, 1, &params)
                     .unwrap()
                     .expect("gix special path diff"),
-                diff_with_git("ws-1", &canon, 1, params).unwrap()
+                diff_with_git(&Query::default(), "ws-1", &canon, 1, params).unwrap()
             );
         }
 
@@ -2608,7 +2873,7 @@ mod tests {
             ErrorCode::InvalidParams
         );
         assert_eq!(
-            diff_with_git("ws-1", &canon, 1, dash_params)
+            diff_with_git(&Query::default(), "ws-1", &canon, 1, dash_params)
                 .unwrap_err()
                 .code,
             ErrorCode::InvalidParams
@@ -2624,8 +2889,10 @@ mod tests {
                 "目录/renamed 文件.txt",
             ],
         );
-        let gix_rename_status = gix_status("ws-1", &canon, 2).unwrap().unwrap();
-        let git_rename_status = status_with_git("ws-1", &canon, 2).unwrap();
+        let gix_rename_status = gix_status(&Query::default(), "ws-1", &canon, 2)
+            .unwrap()
+            .unwrap();
+        let git_rename_status = status_with_git(&Query::default(), "ws-1", &canon, 2).unwrap();
         assert_eq!(gix_rename_status, git_rename_status);
         assert!(gix_rename_status.files.iter().any(|file| {
             file.path == "目录/renamed 文件.txt"
@@ -2639,18 +2906,20 @@ mod tests {
             staged: true,
         };
         assert_eq!(
-            gix_diff("ws-1", &canon, 2, &rename_params)
+            gix_diff(&Query::default(), "ws-1", &canon, 2, &rename_params)
                 .unwrap()
                 .expect("gix special rename diff"),
-            diff_with_git("ws-1", &canon, 2, rename_params).unwrap()
+            diff_with_git(&Query::default(), "ws-1", &canon, 2, rename_params).unwrap()
         );
 
         // Workspace below the repository root with a space and non-ASCII name.
         let sub = canonical(&sub_workspace);
         std::fs::write(sub.join("inside 文件.txt"), "inside\nchanged\n").unwrap();
         std::fs::write(sub.join("new 文件.txt"), "new\n").unwrap();
-        let gix_sub_status = gix_status("ws-sub", &sub, 3).unwrap().unwrap();
-        let git_sub_status = status_with_git("ws-sub", &sub, 3).unwrap();
+        let gix_sub_status = gix_status(&Query::default(), "ws-sub", &sub, 3)
+            .unwrap()
+            .unwrap();
+        let git_sub_status = status_with_git(&Query::default(), "ws-sub", &sub, 3).unwrap();
         assert_eq!(gix_sub_status, git_sub_status);
         assert!(
             gix_sub_status
@@ -2666,10 +2935,10 @@ mod tests {
             staged: false,
         };
         assert_eq!(
-            gix_diff("ws-sub", &sub, 3, &sub_params)
+            gix_diff(&Query::default(), "ws-sub", &sub, 3, &sub_params)
                 .unwrap()
                 .expect("gix special subdirectory diff"),
-            diff_with_git("ws-sub", &sub, 3, sub_params).unwrap()
+            diff_with_git(&Query::default(), "ws-sub", &sub, 3, sub_params).unwrap()
         );
     }
 
@@ -2695,10 +2964,10 @@ mod tests {
             workspace_id: "ws-1".into(),
             limit: 10,
         };
-        let gix_result = gix_log("ws-1", &path, 1, &params)
+        let gix_result = gix_log(&Query::default(), "ws-1", &path, 1, &params)
             .unwrap()
             .expect("gix equal timestamp log");
-        let git_result = log_with_git("ws-1", &path, 1, params).unwrap();
+        let git_result = log_with_git(&Query::default(), "ws-1", &path, 1, params).unwrap();
         assert_eq!(gix_result, git_result);
         let subjects: Vec<&str> = gix_result
             .commits
@@ -2727,10 +2996,10 @@ mod tests {
             workspace_id: "ws-1".into(),
             limit: 10,
         };
-        let gix_result = gix_log("ws-1", &path, 2, &params)
+        let gix_result = gix_log(&Query::default(), "ws-1", &path, 2, &params)
             .unwrap()
             .expect("gix mixed timestamp log");
-        let git_result = log_with_git("ws-1", &path, 2, params).unwrap();
+        let git_result = log_with_git(&Query::default(), "ws-1", &path, 2, params).unwrap();
         assert_eq!(gix_result, git_result);
         let subjects: Vec<&str> = gix_result
             .commits
@@ -2759,10 +3028,11 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 limit,
             };
-            let gix_result = gix_log("ws-1", &canon, 9, &params)
+            let gix_result = gix_log(&Query::default(), "ws-1", &canon, 9, &params)
                 .unwrap()
                 .expect("gix limited log");
-            let git_result = log_with_git("ws-1", &canon, 9, params.clone()).unwrap();
+            let git_result =
+                log_with_git(&Query::default(), "ws-1", &canon, 9, params.clone()).unwrap();
             assert_eq!(gix_result, git_result, "limit {limit}");
             assert_eq!(gix_result.commits.len(), expected, "limit {limit}");
             assert_eq!(
@@ -2797,10 +3067,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         run_git(dir.path(), &["init", "--bare", "-q", "bare.git"]);
         let bare = canonical(&dir.path().join("bare.git"));
-        let gix_bare = gix_status("ws-1", &bare, 1).unwrap();
+        let gix_bare = gix_status(&Query::default(), "ws-1", &bare, 1).unwrap();
         assert!(gix_bare.is_none());
         let public_status = status("ws-1", &bare, 1).unwrap();
-        let git_status = status_with_git("ws-1", &bare, 1).unwrap();
+        let git_status = status_with_git(&Query::default(), "ws-1", &bare, 1).unwrap();
         assert_eq!(public_status, git_status);
         assert!(!public_status.is_repo);
 
@@ -2818,20 +3088,30 @@ mod tests {
             diff("ws-1", &bare, 1, diff_params.clone())
                 .unwrap_err()
                 .code,
-            diff_with_git("ws-1", &bare, 1, diff_params)
+            diff_with_git(&Query::default(), "ws-1", &bare, 1, diff_params)
                 .unwrap_err()
                 .code
         );
         assert_eq!(
             log("ws-1", &bare, 1, log_params.clone()).unwrap_err().code,
-            log_with_git("ws-1", &bare, 1, log_params).unwrap_err().code
+            log_with_git(&Query::default(), "ws-1", &bare, 1, log_params)
+                .unwrap_err()
+                .code
         );
         assert_eq!(
-            branches("ws-1", &bare, 1).unwrap_err().code,
-            branches_with_git("ws-1", &bare, 1).unwrap_err().code
+            Query::default()
+                .branches("ws-1", &bare, 1)
+                .unwrap_err()
+                .code,
+            branches_with_git(&Query::default(), "ws-1", &bare, 1)
+                .unwrap_err()
+                .code
         );
         assert_eq!(
-            branches("ws-1", &bare, 1).unwrap_err().code,
+            Query::default()
+                .branches("ws-1", &bare, 1)
+                .unwrap_err()
+                .code,
             ErrorCode::NotARepository
         );
 
@@ -2841,9 +3121,9 @@ mod tests {
         std::fs::create_dir_all(&broken).unwrap();
         std::fs::write(broken.join(".git"), "gitdir: does-not-exist\n").unwrap();
         let broken = canonical(&broken);
-        let gix_broken = gix_status("ws-1", &broken, 1);
+        let gix_broken = gix_status(&Query::default(), "ws-1", &broken, 1);
         let public_status = status("ws-1", &broken, 1);
-        let git_status = status_with_git("ws-1", &broken, 1);
+        let git_status = status_with_git(&Query::default(), "ws-1", &broken, 1);
         match (gix_broken, public_status, git_status) {
             (Ok(None), Ok(public), Ok(git)) => {
                 assert!(!public.is_repo);
@@ -2864,7 +3144,7 @@ mod tests {
             diff("ws-1", &broken, 1, broken_diff.clone())
                 .unwrap_err()
                 .code,
-            diff_with_git("ws-1", &broken, 1, broken_diff)
+            diff_with_git(&Query::default(), "ws-1", &broken, 1, broken_diff)
                 .unwrap_err()
                 .code
         );
@@ -2876,13 +3156,18 @@ mod tests {
             log("ws-1", &broken, 1, broken_log.clone())
                 .unwrap_err()
                 .code,
-            log_with_git("ws-1", &broken, 1, broken_log)
+            log_with_git(&Query::default(), "ws-1", &broken, 1, broken_log)
                 .unwrap_err()
                 .code
         );
         assert_eq!(
-            branches("ws-1", &broken, 1).unwrap_err().code,
-            branches_with_git("ws-1", &broken, 1).unwrap_err().code
+            Query::default()
+                .branches("ws-1", &broken, 1)
+                .unwrap_err()
+                .code,
+            branches_with_git(&Query::default(), "ws-1", &broken, 1)
+                .unwrap_err()
+                .code
         );
     }
 
@@ -2928,8 +3213,10 @@ mod tests {
         std::fs::write(path.join("0-untracked.txt"), "untracked\n").unwrap();
         run_git(&path, &["mv", "old name.txt", "d renamed.txt"]);
 
-        let gix_result = gix_status("ws-1", &canon, 1).unwrap().unwrap();
-        let git_result = status_with_git("ws-1", &canon, 1).unwrap();
+        let gix_result = gix_status(&Query::default(), "ws-1", &canon, 1)
+            .unwrap()
+            .unwrap();
+        let git_result = status_with_git(&Query::default(), "ws-1", &canon, 1).unwrap();
         assert_eq!(gix_result, git_result);
         let paths: Vec<&str> = gix_result
             .files

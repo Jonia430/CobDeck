@@ -296,6 +296,18 @@ impl CancelRegistry {
         token
     }
 
+    // A cancelled query may outlive its id and a subsequent registration.
+    fn finish_worker(&self, id: u64, token: &Cancellation) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .active
+            .get(&id)
+            .is_some_and(|active| Arc::ptr_eq(&active.0, &token.0))
+        {
+            state.active.remove(&id);
+        }
+    }
+
     fn finish(&self, id: u64) {
         let mut state = self
             .inner
@@ -323,10 +335,11 @@ impl CancelRegistry {
 /// Kind of background work tracked by [`PendingJobs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JobKind {
+    GitWrite,
     /// `files.search` or `files.find`: the worker cooperates through the
     /// cancellation token and reports `ErrorCode::Cancelled` when stopped.
     Search,
-    /// Read-only Git query: Core has no cancellation hook, so the connection
+    /// Read-only Git query: Core cooperates with cancellation. The connection
     /// loop answers `Cancel` itself and discards the worker's late result.
     GitQuery,
     /// `agent.discover`: local agent probing runs off the connection loop, so
@@ -408,8 +421,8 @@ impl PendingJobs {
     }
 
     /// Cancel one pending job. A pending read-only query (Git query or agent
-    /// discovery) is answered immediately with `cancelled` because its worker
-    /// cannot be interrupted; the job and its cancellation entry are removed so
+    /// discovery) is answered immediately with `cancelled` even during a blocking call.
+    /// the job and its cancellation entry are removed so
     /// the worker's late result is dropped and never produces a second
     /// response. Pending searches stay with their cooperatively cancelled
     /// worker, and unknown or finished ids are a no-op returning `false`.
@@ -427,6 +440,7 @@ impl PendingJobs {
             return Ok(false);
         };
         let job = self.jobs.remove(position);
+        cancel_registry.cancel(id);
         cancel_registry.finish(id);
         // Drop the receiver explicitly so a late worker send fails rather
         // than queueing a result nobody will write.
@@ -463,6 +477,19 @@ struct AttachedSession {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        // A failed output write can already have dropped pending receivers.
+        // Take the tokens first: queued write callbacks re-enter finish().
+        let active = {
+            let mut state = self
+                .cancel_registry
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut state.active)
+        };
+        for token in active.into_values() {
+            token.cancel();
+        }
         self.core.client_disconnected();
         for attached in self.attached_sessions.values() {
             self.core.sessions().mark_detached(attached.session);
@@ -697,10 +724,18 @@ impl Connection {
                     );
                 }
                 // The reader thread already flipped any active token. A
-                // pending read-only query (Git query or agent discovery) cannot
-                // be interrupted inside Core, so the loop writes `cancelled`
+                // pending read-only query (Git query or agent discovery) may
+                // still be in a blocking call, so the loop writes `cancelled`
                 // now and drops the job; its late worker result is discarded.
-                // Other ids are a no-op here.
+                // A queued write completes via its cancellation callback.
+                if self
+                    .pending
+                    .jobs
+                    .iter()
+                    .any(|job| job.id == id && job.kind == JobKind::GitWrite)
+                {
+                    self.cancel_registry.cancel(id);
+                }
                 self.pending.cancel(id, &self.cancel_registry, out)?;
                 // The request frame for this id (if any) preceded this message
                 // in stream order, so an entry with no active job belongs to
@@ -893,6 +928,26 @@ impl Connection {
                 self.spawn_git_query(id, other, params);
                 None
             }
+            other if Core::is_git_write(other) => {
+                let token = self.cancel_registry.register(id);
+                let registry = self.cancel_registry.clone();
+                let (tx, receiver) = mpsc::channel();
+                if let Err(error) =
+                    self.core
+                        .enqueue_git_write(other, params, token.0, move |result| {
+                            registry.finish(id);
+                            let _ = tx.send(result);
+                        })
+                {
+                    return Some(ServerMessage::response_err(id, error));
+                }
+                self.pending.push(PendingJob {
+                    id,
+                    kind: JobKind::GitWrite,
+                    receiver,
+                });
+                None
+            }
             cob_server_protocol::METHOD_TREE_ATTACH => Some(match self.core.call(method, params) {
                 Ok(value) => {
                     self.tree_revision = value["revision"].as_u64();
@@ -936,22 +991,12 @@ impl Connection {
         });
     }
 
-    /// Run a read-only Git query on its own worker thread. Core has no
-    /// cancellation hook for Git, so a cancel that arrived before the worker
-    /// started skips the query; a cancel while it runs is answered by the
-    /// connection loop and the late result is dropped.
     fn spawn_git_query(&mut self, id: u64, method: &str, params: &serde_json::Value) {
         let core = Arc::clone(&self.core);
         let method = method.to_string();
         let params = params.clone();
         self.spawn_job(id, JobKind::GitQuery, move |token| {
-            if token.is_cancelled() {
-                return Err(ProtocolError::new(
-                    ErrorCode::Cancelled,
-                    "request cancelled",
-                ));
-            }
-            core.call(&method, &params)
+            core.call_cancellable(&method, &params, Some(token.signal()))
         });
     }
 
@@ -968,8 +1013,8 @@ impl Connection {
         let registry = self.cancel_registry.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = run(token);
-            registry.finish(id);
+            let result = run(token.clone());
+            registry.finish_worker(id, &token);
             // The connection may already be gone or have answered Cancelled
             // itself; dropping the receiver is the normal way a job is
             // abandoned on close or cancel.
@@ -2577,6 +2622,20 @@ mod tests {
     }
 
     #[test]
+    fn late_worker_preserves_reused_request_id() {
+        let registry = CancelRegistry::new();
+        let old = registry.register(41);
+        registry.cancel(41);
+        registry.finish(41);
+        let current = registry.register(41);
+        registry.finish_worker(41, &old);
+        registry.cancel(41);
+        assert!(current.is_cancelled());
+        registry.finish_worker(41, &current);
+        assert_registry_empty(&registry);
+    }
+
+    #[test]
     fn pending_git_cancel_writes_once_and_ignores_late_results() {
         // Controlled channels make both late-result orderings deterministic.
         for kind in [JobKind::GitQuery, JobKind::AgentDiscovery] {
@@ -2798,6 +2857,210 @@ mod tests {
             "git {args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn keyed_push_survives_disconnect_and_matches_remote() {
+        use cob_server_protocol::{METHOD_GIT_PUSH, METHOD_GIT_PUSH_STATUS};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-b", "main"]);
+        run_git(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "first",
+            ],
+        );
+        run_git(root, &["init", "--bare", "remote.git"]);
+        run_git(root, &["remote", "add", "origin", "remote.git"]);
+        run_git(root, &["config", "core.hooksPath", ".git/hooks"]);
+        let hook = root.join(".git/hooks/pre-push");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hook,
+            r#"#!/bin/sh
+if test ! -f retry; then
+    test "$GIT_TERMINAL_PROMPT" = 0 || exit 1
+    export GIT_ASKPASS='sh .git/test-askpass'
+    printf 'protocol=https\nhost=example.invalid\nusername=test\n\n' |
+        git -c credential.helper= credential fill | grep -q '^password=fixture-secret$' || exit 1
+    echo 'fatal: Authentication failed for https://test:fixture-secret@example.invalid' >&2
+    exit 1
+fi
+touch entered
+i=0
+while test ! -f release; do
+    i=$((i+1))
+    test $i -lt 150 || exit 1
+    sleep .1
+done
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join(".git/test-askpass"), "echo fixture-secret\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let core = Arc::new(Core::new());
+        let info = core.open_workspace(&root.to_string_lossy()).unwrap();
+        let connect = || {
+            let mut c =
+                Connection::with_core(config_with_heartbeat(Duration::from_secs(60)), core.clone());
+            c.on_message(hello(), &mut Vec::new()).unwrap();
+            c
+        };
+        let params = json!({"workspace_id":info.id,"idempotency_key":"disconnect"});
+        let denied = core.call(METHOD_GIT_PUSH, &params).unwrap_err();
+        assert_eq!(denied.code, ErrorCode::PermissionDenied);
+        let status = core.call(METHOD_GIT_PUSH_STATUS, &params).unwrap();
+        assert_eq!(status["phase"], "failed");
+        assert!(!format!("{denied:?} {status}").contains("fixture-secret"));
+        std::fs::write(root.join("retry"), "").unwrap();
+        let mut first = connect();
+        assert!(first.handle_request(1, METHOD_GIT_PUSH, &params).is_none());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !root.join("entered").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{:?}",
+                core.call(METHOD_GIT_PUSH_STATUS, &params)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(first);
+        let mut second = connect();
+        assert_eq!(
+            request_ok(&mut second, 2, METHOD_GIT_PUSH_STATUS, params.clone())["phase"],
+            "connecting"
+        );
+        std::fs::write(root.join("release"), "").unwrap();
+        loop {
+            let status = request_ok(&mut second, 3, METHOD_GIT_PUSH_STATUS, params.clone());
+            assert!(status["error"].is_null(), "{status}");
+            if status["phase"] == "succeeded" {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let rev = |path: &std::path::Path, reference: &str| {
+            std::process::Command::new("git")
+                .current_dir(path)
+                .args(["rev-parse", reference])
+                .output()
+                .unwrap()
+                .stdout
+        };
+        let head = rev(root, "HEAD");
+        assert!(!head.is_empty());
+        assert_eq!(head, rev(&root.join("remote.git"), "refs/heads/main"));
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        assert_eq!(core.call(METHOD_GIT_PUSH, &params).unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn shared_git_fifo_bounds_cancels_and_drops_disconnected_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init"]);
+        for name in ["cancelled", "disconnected", "kept"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let core = Arc::new(Core::new());
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let connect = || {
+            let mut c =
+                Connection::with_core(config_with_heartbeat(Duration::from_secs(60)), core.clone());
+            c.on_message(hello(), &mut Vec::new()).unwrap();
+            c
+        };
+        let mut first = connect();
+        let mut second = connect();
+        let stage = |id, name: &str| ClientMessage::Request {
+            id,
+            method: cob_server_protocol::METHOD_GIT_STAGE.into(),
+            params: json!({"workspace_id":info.id, "paths":[name], "all":false}),
+        };
+        // Pause the single worker at completion of a failed operation.
+        let (entered, ready) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        core.enqueue_git_write(
+            cob_server_protocol::METHOD_GIT_STAGE,
+            &Value::Null,
+            Arc::default(),
+            move |result| {
+                entered.send(result.is_err()).unwrap();
+                let _ = gate.recv_timeout(Duration::from_secs(15));
+            },
+        )
+        .unwrap();
+        assert!(ready.recv_timeout(Duration::from_secs(5)).unwrap());
+        let mut out = Vec::new();
+        first.on_message(stage(1, "cancelled"), &mut out).unwrap();
+        for id in 2..=32 {
+            second
+                .on_message(stage(id, "disconnected"), &mut out)
+                .unwrap();
+        }
+        assert!(out.is_empty());
+        first.on_message(stage(33, "kept"), &mut out).unwrap();
+        first
+            .on_message(ClientMessage::Cancel { id: 1 }, &mut out)
+            .unwrap();
+        first.on_message(stage(34, "kept"), &mut out).unwrap();
+        assert_eq!(first.pending.len(), 1);
+        drop(second);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !first.pending.is_empty() {
+            assert!(Instant::now() < deadline);
+            first.on_tick(Instant::now(), &mut out).unwrap();
+            std::thread::yield_now();
+        }
+        let replies = messages(&out);
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [
+                    ServerMessage::Response {
+                        id: 33,
+                        error: Some(ProtocolError {
+                            code: ErrorCode::Conflict,
+                            ..
+                        }),
+                        ..
+                    },
+                    ServerMessage::Response {
+                        id: 1,
+                        error: Some(ProtocolError {
+                            code: ErrorCode::Cancelled,
+                            ..
+                        }),
+                        ..
+                    },
+                    ServerMessage::Response {
+                        id: 34,
+                        error: None,
+                        ..
+                    }
+                ]
+            ),
+            "{replies:?}"
+        );
+        let index = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .arg("ls-files")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(index.stdout).unwrap().trim(), "kept");
     }
 
     #[test]
@@ -3552,10 +3815,17 @@ mod tests {
         assert!(ok.ok);
 
         let event = wait_for_event(&mut viewer, Duration::from_secs(10), |message| {
-            matches!(
-                message,
-                ServerMessage::Event { topic, .. } if topic == TOPIC_SESSION_EVENT
-            )
+            // Startup metadata can reach the viewer before the close event.
+            let ServerMessage::Event { topic, payload, .. } = message else {
+                return false;
+            };
+            topic == TOPIC_SESSION_EVENT
+                && matches!(
+                    serde_json::from_value::<SessionEventEnvelope>(payload.clone())
+                        .unwrap()
+                        .event,
+                    SessionEventDto::Exited { .. }
+                )
         });
         match event {
             ServerMessage::Event { payload, .. } => {

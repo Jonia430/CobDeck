@@ -1355,6 +1355,7 @@ dependencies = [
  "cob-term-core",
  "serde",
  "serde_json",
+ "sha1",
  "tokio",
 ]
 

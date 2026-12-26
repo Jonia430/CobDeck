@@ -56,6 +56,8 @@ use cob_server_protocol::{
 
 /// Maximum number of events retained per workspace for `events.since`.
 pub const EVENT_LOG_LIMIT: usize = 256;
+// File-only workloads can borrow the entire log until other topics need space.
+const FILE_CHANGE_SOFT_LIMIT: usize = EVENT_LOG_LIMIT * 7 / 8;
 /// Default maximum number of transfer `progress` snapshots
 /// (`files.upload.progress` and `files.download.progress` together) retained
 /// in one workspace event log for `events.since` replay. Retained snapshots are
@@ -93,7 +95,7 @@ const MAX_WATCH_PATHS: usize = 4096;
 /// Number of completed idempotent mutation results retained for retries.
 const IDEMPOTENCY_CACHE_LIMIT: usize = 256;
 /// RPCs whose successful result can be replayed for a repeated idempotency key.
-const IDEMPOTENT_METHODS: &[&str] = &[
+const IDEMPOTENT_FILE_METHODS: &[&str] = &[
     METHOD_FILES_WRITE,
     METHOD_FILES_CREATE,
     METHOD_FILES_RENAME,
@@ -102,6 +104,8 @@ const IDEMPOTENT_METHODS: &[&str] = &[
     METHOD_FILES_UPLOAD_BEGIN,
     METHOD_FILES_UPLOAD_CHUNK,
     METHOD_FILES_UPLOAD_FINISH,
+];
+const GIT_WRITES: &[&str] = &[
     METHOD_GIT_STAGE,
     METHOD_GIT_UNSTAGE,
     METHOD_GIT_DISCARD,
@@ -139,6 +143,10 @@ struct Session {
 }
 
 pub struct Core {
+    pushes: crate::push::History,
+    git_queue: Mutex<GitQueue>,
+    keyed_git: Mutex<()>,
+    keyed_files: Mutex<()>,
     manager: SessionManager,
     broadcast: Arc<Broadcast>,
     transfers: Mutex<transfer::Transfers>,
@@ -413,7 +421,125 @@ struct Workspace {
     _watcher: Option<WorkspaceWatcher>,
 }
 
+const GIT_QUEUE_LIMIT: usize = 32;
+
+#[derive(Default)]
+struct GitQueue {
+    running: bool,
+    waiting: VecDeque<GitWrite>,
+}
+
+struct GitWrite {
+    method: String,
+    params: Value,
+    signal: Arc<CancelSignal>,
+    complete: Box<dyn FnOnce(Result<Value, ProtocolError>) + Send>,
+}
+
+fn cancelled_write() -> ProtocolError {
+    ProtocolError::new(ErrorCode::Cancelled, "Git write cancelled before execution")
+}
+
 impl Core {
+    pub fn is_git_write(method: &str) -> bool {
+        GIT_WRITES.contains(&method)
+    }
+
+    /// Remote writes share one FIFO across connections. Repository discovery,
+    /// locking, cache lookup and mutation all happen off the transport thread.
+    pub fn enqueue_git_write(
+        self: &Arc<Self>,
+        method: &str,
+        params: &Value,
+        signal: Arc<CancelSignal>,
+        complete: impl FnOnce(Result<Value, ProtocolError>) + Send + 'static,
+    ) -> Result<(), ProtocolError> {
+        if !Self::is_git_write(method) {
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidParams,
+                "expected Git write",
+            ));
+        }
+        let mut slot = signal.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.0 {
+            return Err(cancelled_write());
+        }
+        let mut queue = self.git_queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.waiting.len() >= GIT_QUEUE_LIMIT {
+            return Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                "Git write queue full",
+            ));
+        }
+        if !queue.running {
+            let core = self.clone();
+            std::thread::Builder::new()
+                .name("git-writes".into())
+                .spawn(move || core.drain_git_writes())
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, e.to_string()))?;
+            queue.running = true;
+        }
+        let weak = Arc::downgrade(self);
+        let key = Arc::downgrade(&signal);
+        slot.1 = Some(Box::new(move || {
+            let (Some(core), Some(key)) = (weak.upgrade(), key.upgrade()) else {
+                return;
+            };
+            let removed = {
+                let mut queue = core.git_queue.lock().unwrap_or_else(|e| e.into_inner());
+                queue
+                    .waiting
+                    .iter()
+                    .position(|job| Arc::ptr_eq(&job.signal, &key))
+                    .and_then(|index| queue.waiting.remove(index))
+            };
+            if let Some(job) = removed {
+                (job.complete)(Err(cancelled_write()));
+            }
+        }));
+        queue.waiting.push_back(GitWrite {
+            method: method.into(),
+            params: params.clone(),
+            signal: signal.clone(),
+            complete: Box::new(complete),
+        });
+        Ok(())
+    }
+
+    fn drain_git_writes(&self) {
+        loop {
+            let job = {
+                let mut queue = self.git_queue.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(job) = queue.waiting.pop_front() else {
+                    queue.running = false;
+                    return;
+                };
+                job
+            };
+            // Claim execution under the same lock as Cancel. Once claimed,
+            // always report the actual result, even if the client times out.
+            let cancelled = {
+                let mut slot = job.signal.lock().unwrap_or_else(|e| e.into_inner());
+                slot.1.take();
+                slot.0
+            };
+            let result = if cancelled {
+                Err(cancelled_write())
+            } else {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.call(&job.method, &job.params)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(ProtocolError::new(
+                        ErrorCode::Internal,
+                        "Git write panicked",
+                    ))
+                })
+            };
+            (job.complete)(result);
+        }
+    }
+
     fn manager(&self) -> std::sync::MutexGuard<'_, SessionState> {
         self.manager
             .default
@@ -444,6 +570,14 @@ impl Core {
                 log::warn!("restore workspace {root}: {e}");
             }
         }
+        let roots = self
+            .lock_inner()
+            .workspaces
+            .iter()
+            .map(|w| (w.id.clone(), w.fs.0.clone()))
+            .collect();
+        self.lock_transfers()
+            .restore(dir.join("transfers"), self.transfer_idle_timeout, &roots)?;
         Ok(self)
     }
 
@@ -500,6 +634,10 @@ impl Core {
 
     pub fn new() -> Self {
         Self {
+            pushes: Default::default(),
+            git_queue: Mutex::default(),
+            keyed_git: Mutex::default(),
+            keyed_files: Mutex::default(),
             manager: SessionManager {
                 default: Session {
                     state: Mutex::default(),
@@ -742,15 +880,8 @@ impl Core {
         self.call_with_cancel(method, params, None)
     }
 
-    /// [`Core::call`] with cooperative cancellation for the walkers behind
-    /// `files.search` and `files.find`.
-    ///
-    /// `cancel` is a shared slot `(cancelled, callback)`: when `cancelled` is
-    /// already true the search fails with `ErrorCode::Cancelled` before
-    /// walking, and while the walk runs the slot holds a callback that flips
-    /// the walker's token when invoked from another thread. Every other
-    /// method ignores `cancel` and behaves exactly like [`Core::call`]. Git
-    /// queries stay synchronous and uncancellable.
+    /// File walkers and read-only Git queries install a cancellation callback
+    /// for the duration of their work. Other methods ignore the signal.
     pub fn call_cancellable(
         &self,
         method: &str,
@@ -780,9 +911,15 @@ impl Core {
         cancel: Option<&CancelSignal>,
     ) -> Result<Value, ProtocolError> {
         let fingerprint = request_fingerprint(params);
-        // Hold the cache lock across the operation so two connections retrying
-        // the same key cannot both perform the side effect.
-        let mut cache = self
+        // Serialize retries in each domain without blocking keyed file RPCs
+        // behind a remote push. Cache entries are scoped by method and key.
+        let domain = if Self::is_git_write(method) {
+            &self.keyed_git
+        } else {
+            &self.keyed_files
+        };
+        let _guard = domain.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = self
             .idempotency
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -799,7 +936,9 @@ impl Core {
             }
             return Ok(entry.result.clone());
         }
+        drop(cache);
         let result = self.dispatch(method, params, cancel)?;
+        let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
         cache.entries.push_back(IdempotencyEntry {
             method: method.to_string(),
             key: key.to_string(),
@@ -1028,55 +1167,66 @@ impl Core {
             METHOD_FILES_DOWNLOAD_FINISH => self.download_finish(params),
             METHOD_FILES_DOWNLOAD_CANCEL => self.download_cancel(params),
             METHOD_GIT_STATUS => {
+                let query = git::Query::new(cancel)?;
                 let params: GitStatusParams = parse_params(params)?;
-                let result =
-                    self.with_workspace(&params.workspace_id, WorkspaceHandle::cached_git_status)?;
+                let result = self.with_workspace(&params.workspace_id, |workspace| {
+                    workspace.cached_git_status(&query)
+                })?;
+                query.check()?;
                 to_value(&result)
             }
             METHOD_GIT_DIFF => {
+                let query = git::Query::new(cancel)?;
                 let params: GitDiffParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
-                    git::diff(
+                    query.diff(
                         &workspace.id,
                         &workspace.root,
                         workspace.state.generation(),
                         params,
                     )
                 })?;
+                query.check()?;
                 to_value(&result)
             }
             METHOD_GIT_LOG => {
+                let query = git::Query::new(cancel)?;
                 let params: GitLogParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
-                    git::log(
+                    query.log(
                         &workspace.id,
                         &workspace.root,
                         workspace.state.generation(),
                         params,
                     )
                 })?;
+                query.check()?;
                 to_value(&result)
             }
             METHOD_GIT_SHOW => {
+                let query = git::Query::new(cancel)?;
                 let params: GitShowParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
-                    git::show(
+                    query.show(
                         &workspace.id,
                         &workspace.root,
                         workspace.state.generation(),
                         params,
                     )
                 })?;
+                query.check()?;
                 to_value(&result)
             }
             METHOD_GIT_BRANCHES => {
+                let query = git::Query::new(cancel)?;
                 let params: GitBranchesParams = parse_params(params)?;
                 let result = self.with_workspace(&params.workspace_id, |workspace| {
-                    git::branches(&workspace.id, &workspace.root, workspace.state.generation())
+                    query.branches(&workspace.id, &workspace.root, workspace.state.generation())
                 })?;
+                query.check()?;
                 to_value(&result)
             }
             METHOD_GIT_STAGE => {
@@ -1111,11 +1261,21 @@ impl Core {
                 })?;
                 to_value(&result)
             }
+            cob_server_protocol::METHOD_GIT_PUSH_STATUS => {
+                let request: GitPushParams = parse_params(params)?;
+                let key = idempotency_key(METHOD_GIT_PUSH, params)?.ok_or_else(|| {
+                    ProtocolError::new(
+                        ErrorCode::InvalidParams,
+                        "push status requires idempotency_key",
+                    )
+                })?;
+                to_value(&self.pushes.status(&request.workspace_id, &key)?)
+            }
             METHOD_GIT_PUSH => {
                 let params: GitPushParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_git_write(&workspace_id, |workspace| {
-                    git::push(&workspace.root, params)
+                    self.pushes.run(&workspace.root, params)
                 })?;
                 to_value(&result)
             }
@@ -1166,9 +1326,10 @@ impl Core {
             return Err(CoreError::new(ErrorCode::TooLarge, "too many open file transfers").into());
         }
         let upload_id = transfers.next_id("upload");
-        let (session, result) =
+        let (mut session, result) =
             transfer::begin_upload(upload_id.clone(), &workspace.id, &workspace.fs, params)
                 .map_err(ProtocolError::from)?;
+        transfers.stage(&upload_id, &mut session)?;
         let event = UploadProgressEvent {
             workspace_id: workspace.id.clone(),
             upload_id: result.upload_id.clone(),
@@ -1177,7 +1338,11 @@ impl Core {
             received: 0,
             size: result.size,
         };
-        transfers.insert_upload(upload_id, session);
+        transfers.insert_upload(upload_id.clone(), session);
+        if let Err(error) = transfers.save(&upload_id) {
+            transfers.take_upload(&upload_id);
+            return Err(error.into());
+        }
         drop(transfers);
         self.publish_upload_event(&event);
         to_value(&result)
@@ -1210,6 +1375,7 @@ impl Core {
             } else {
                 None
             };
+            transfers.save(&params.upload_id)?;
             (event, result)
         };
         if let Some(event) = event {
@@ -1226,6 +1392,7 @@ impl Core {
             return Err(not_found_transfer("upload", &params.upload_id).into());
         };
         let result = transfer::upload_status(session, &params.upload_id);
+        transfers.save(&params.upload_id)?;
         to_value(&result)
     }
 
@@ -1335,7 +1502,11 @@ impl Core {
             transferred: 0,
             size: result.size,
         };
-        transfers.insert_download(download_id, session);
+        transfers.insert_download(download_id.clone(), session);
+        if let Err(error) = transfers.save(&download_id) {
+            transfers.take_download(&download_id);
+            return Err(error.into());
+        }
         drop(transfers);
         self.publish_download_event(&event);
         to_value(&result)
@@ -1368,6 +1539,7 @@ impl Core {
             } else {
                 None
             };
+            transfers.save(&params.download_id)?;
             (event, result)
         };
         if let Some(event) = event {
@@ -1384,6 +1556,7 @@ impl Core {
             return Err(not_found_transfer("download", &params.download_id).into());
         };
         let result = transfer::download_status(session, &params.download_id);
+        transfers.save(&params.download_id)?;
         to_value(&result)
     }
 
@@ -1392,6 +1565,9 @@ impl Core {
         self.cleanup_expired_transfers();
         let session = {
             let mut transfers = self.lock_transfers();
+            if let Some(session) = transfers.download_mut(&params.download_id) {
+                session.verify()?;
+            }
             transfers.take_download(&params.download_id)
         }
         .ok_or_else(|| not_found_transfer("download", &params.download_id))?;
@@ -1575,10 +1751,13 @@ impl Workspace {
 impl WorkspaceHandle {
     /// Return `git status` for the current workspace generation, reusing the
     /// cached result until a watcher batch or mutation invalidates it.
-    fn cached_git_status(&self) -> Result<GitStatusResult, CoreError> {
+    fn cached_git_status(&self, query: &git::Query<'_>) -> Result<GitStatusResult, CoreError> {
         let generation = self.state.generation();
-        self.state
-            .cached_git_status(generation, || git::status(&self.id, &self.root, generation))
+        self.state.cached_git_status(generation, || {
+            let result = query.status(&self.id, &self.root, generation)?;
+            query.check()?;
+            Ok(result)
+        })
     }
 }
 
@@ -1587,6 +1766,8 @@ struct WorkspaceState {
     generation: AtomicU64,
     seq: AtomicU64,
     log: Mutex<VecDeque<RecordPayload>>,
+    // Updated and read under the log lock, including for interior evictions.
+    last_evicted_file_seq: AtomicU64,
     /// Shared upload/download progress snapshot quota for this workspace.
     transfer_progress_log_limit: usize,
     /// Shared upload/download lifecycle event quota for this workspace.
@@ -1625,6 +1806,7 @@ impl WorkspaceState {
             generation: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             log: Mutex::new(VecDeque::new()),
+            last_evicted_file_seq: AtomicU64::new(0),
             transfer_progress_log_limit: if progress_limit == 0 {
                 TRANSFER_PROGRESS_LOG_LIMIT
             } else {
@@ -1735,8 +1917,23 @@ impl WorkspaceState {
                 } else if is_lifecycle {
                     trim_lifecycle_log(&mut log, self.transfer_lifecycle_log_limit);
                 }
-                while log.len() > EVENT_LOG_LIMIT {
-                    log.pop_front();
+                if log.len() > EVENT_LOG_LIMIT {
+                    let is_file = |r: &RecordPayload| r.topic == TOPIC_FILES_CHANGED;
+                    let index = if is_file(&record)
+                        && !is_file(&log[0])
+                        && log.iter().filter(|r| is_file(r)).count() > FILE_CHANGE_SOFT_LIMIT
+                    {
+                        log.iter()
+                            .position(is_file)
+                            .expect("just appended file event")
+                    } else {
+                        0
+                    };
+                    let removed = log.remove(index).expect("overflowing log");
+                    if is_file(&removed) {
+                        self.last_evicted_file_seq
+                            .store(removed.seq, Ordering::Relaxed);
+                    }
                 }
             }
             events.push(CoreEvent {
@@ -1816,13 +2013,15 @@ impl WorkspaceState {
     }
 
     fn events_since(&self, after_seq: u64, topics: &[String]) -> EventsSinceResult {
-        let generation = self.generation();
-        let current_seq = self.seq();
         let log = self
             .log
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut reset = after_seq > current_seq;
+        let generation = self.generation();
+        let current_seq = self.seq();
+        let wants_files = topics.is_empty() || topics.iter().any(|t| t == TOPIC_FILES_CHANGED);
+        let mut reset = after_seq > current_seq
+            || (wants_files && after_seq < self.last_evicted_file_seq.load(Ordering::Relaxed));
         if !reset
             && after_seq < current_seq
             && let Some(front) = log.front()
@@ -1860,7 +2059,7 @@ impl WorkspaceState {
 
 /// Extract a validated idempotency key from mutating file RPC parameters.
 fn idempotency_key(method: &str, params: &Value) -> Result<Option<String>, ProtocolError> {
-    if !IDEMPOTENT_METHODS.contains(&method) {
+    if !IDEMPOTENT_FILE_METHODS.contains(&method) && !Core::is_git_write(method) {
         return Ok(None);
     }
     let Some(value) = params.get("idempotency_key") else {
@@ -2751,6 +2950,27 @@ mod tests {
     }
 
     #[test]
+    fn file_burst_preserves_git_and_signals_interior_replay_gap() {
+        let state = WorkspaceState::new("ws-1".into());
+        let git = [TOPIC_GIT_CHANGED.to_string()];
+        state.append_events(vec![(git[0].clone(), Value::Null)]);
+        let live = state.append_events(vec![
+            (TOPIC_FILES_CHANGED.into(), Value::Null);
+            EVENT_LOG_LIMIT
+        ]);
+        assert_eq!(live.len(), EVENT_LOG_LIMIT);
+        let replay = state.events_since(0, &git);
+        assert!(!replay.reset);
+        assert_eq!(replay.events.len(), 1);
+        assert!(state.events_since(1, &[]).reset);
+        assert!(state.events_since(1, &[TOPIC_FILES_CHANGED.into()]).reset);
+        let tail = state.events_since(2, &[]);
+        assert!(!tail.reset);
+        assert_eq!(tail.events.len(), EVENT_LOG_LIMIT - 1);
+        assert_eq!(tail.events.last().unwrap().seq, tail.seq);
+    }
+
+    #[test]
     fn events_since_filters_topics() {
         let state = WorkspaceState::new("ws-1".into());
         let batch = WatchBatch {
@@ -2807,6 +3027,40 @@ mod tests {
         state.invalidate_git_status();
         let _ = state.cached_git_status(4, || compute(4)).unwrap();
         assert_eq!(calls.get(), 3, "a mutation must clear the cache");
+    }
+
+    #[test]
+    fn claimed_git_write_reports_real_result_after_cancel() {
+        let core = Arc::new(Core::new());
+        // Pause after the worker has claimed the request but before dispatch.
+        let guard = core.keyed_git.lock().unwrap();
+        let signal = Arc::new(CancelSignal::default());
+        let (send, recv) = std::sync::mpsc::channel();
+        core.enqueue_git_write(
+            METHOD_GIT_STAGE,
+            &serde_json::json!({"idempotency_key": "claimed"}),
+            signal.clone(),
+            move |result| send.send(result).unwrap(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut slot = signal.lock().unwrap();
+            if slot.1.is_none() {
+                slot.0 = true;
+                break;
+            }
+            drop(slot);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(core.idempotency.try_lock().is_ok());
+        drop(guard);
+        let error = recv
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidParams);
     }
 
     #[test]
@@ -2914,6 +3168,103 @@ mod tests {
                 .iter()
                 .any(|file| file.path == "tracked.txt" && file.staged && file.index == 'M')
         );
+    }
+
+    #[test]
+    fn transfers_resume_across_server_restart_and_keep_range_finish() {
+        use cob_server_protocol::encode_file_bytes;
+        use serde_json::json;
+        let state = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"abcdef").unwrap();
+        let open = || Core::new().with_session_store(state.path().into()).unwrap();
+        let core = open();
+        let ws = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let upload = core
+            .call(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &json!({"workspace_id":ws.id,"path":"target","size":4}),
+            )
+            .unwrap();
+        let uid = &upload["upload_id"];
+        let chunk = |offset: u64, data: &[u8]| json!({"upload_id":uid,"offset":offset,"data":encode_file_bytes(data)});
+        core.call(METHOD_FILES_UPLOAD_CHUNK, &chunk(0, b"ab"))
+            .unwrap();
+        let begin = json!({"workspace_id":ws.id,"path":"source"});
+        let download = core.call(METHOD_FILES_DOWNLOAD_BEGIN, &begin).unwrap();
+        let did = &download["download_id"];
+        let range = |offset: u64| json!({"download_id":did,"offset":offset,"length":2});
+        core.call(METHOD_FILES_DOWNLOAD_CHUNK, &range(0)).unwrap();
+        drop(core);
+
+        let store = state.path().join("transfers");
+        let part = store.join(format!("{}.part", uid.as_str().unwrap()));
+        // Simulate a crash after appending but before committing the new cursor.
+        std::fs::write(&part, b"abX").unwrap();
+        let core = open();
+        assert_eq!(
+            core.call(METHOD_FILES_UPLOAD_STATUS, &upload).unwrap()["received"],
+            2
+        );
+        core.call(METHOD_FILES_UPLOAD_CHUNK, &chunk(2, b"cd"))
+            .unwrap();
+        core.call(METHOD_FILES_UPLOAD_FINISH, &upload).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("target")).unwrap(), b"abcd");
+        assert!(!part.exists());
+        assert_eq!(
+            core.call(METHOD_FILES_DOWNLOAD_STATUS, &download).unwrap()["transferred"],
+            2
+        );
+        assert_eq!(
+            core.call(METHOD_FILES_DOWNLOAD_CHUNK, &range(4)).unwrap()["data"],
+            encode_file_bytes(b"ef")
+        );
+        core.call(METHOD_FILES_DOWNLOAD_FINISH, &json!({"download_id":did}))
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+
+        let stale = core.call(METHOD_FILES_DOWNLOAD_BEGIN, &begin).unwrap();
+        std::fs::write(&source, b"ABCDEF").unwrap();
+        assert_eq!(
+            core.call(METHOD_FILES_DOWNLOAD_FINISH, &stale)
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        drop(core);
+        let core = open();
+        assert_eq!(
+            core.call(METHOD_FILES_DOWNLOAD_STATUS, &stale)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(std::fs::read_dir(store).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn expired_and_orphaned_staging_files_are_removed_on_restart() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new().with_session_store(state.path().into()).unwrap();
+        let ws = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let upload = core
+            .call(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &serde_json::json!({"workspace_id":ws.id,"path":"target"}),
+            )
+            .unwrap();
+        drop(core);
+        let store = state.path().join("transfers");
+        std::fs::write(store.join("upload-orphan.part"), b"x").unwrap();
+        let core = Core::new()
+            .with_transfer_idle_timeout(Duration::ZERO)
+            .with_session_store(state.path().into())
+            .unwrap();
+        assert!(core.call(METHOD_FILES_UPLOAD_STATUS, &upload).is_err());
+        assert_eq!(std::fs::read_dir(store).unwrap().count(), 0);
+        assert!(!dir.path().join("target").exists());
     }
 
     #[test]
@@ -5269,7 +5620,7 @@ mod tests {
     }
 
     #[test]
-    fn call_cancellable_cancels_search_and_find_only() {
+    fn call_cancellable_cancels_walkers_and_git_queries() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("hit.txt"), "needle\n").unwrap();
         let core = Core::new();
@@ -5314,6 +5665,15 @@ mod tests {
         .unwrap();
         assert!(found.hits.iter().any(|hit| hit.path == "hit.txt"));
 
+        for method in [
+            METHOD_GIT_STATUS,
+            METHOD_GIT_DIFF,
+            METHOD_GIT_LOG,
+            METHOD_GIT_SHOW,
+            METHOD_GIT_BRANCHES,
+        ] {
+            assert_eq!(core.call_cancellable(method, &serde_json::json!({"workspace_id":info.id,"path":"hit.txt","revision":"HEAD","limit":10}), Some(&cancelled)).unwrap_err().code, ErrorCode::Cancelled);
+        }
         // Other methods ignore a cancelled signal.
         let listed = core
             .call_cancellable(

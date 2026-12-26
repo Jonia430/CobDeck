@@ -34,6 +34,18 @@ pub struct FileDownload {
 }
 
 impl FileDownload {
+    pub fn verify_revision(&self) -> Result<(), FsError> {
+        let fresh = self.fs.open_download(&self.path)?;
+        if fresh.abs != self.abs || fresh.modified != self.modified || fresh.etag != self.etag {
+            return Err(FsError::Conflict {
+                current_etag: fresh.etag,
+                mtime: fresh.mtime,
+                size: fresh.size,
+            });
+        }
+        Ok(())
+    }
+
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -102,6 +114,62 @@ pub struct FileUpload {
 }
 
 impl FileUpload {
+    /// Switch a fresh upload to a server-owned staging file. Rebuild the
+    /// streaming digest from the last acknowledged prefix after a restart.
+    pub fn use_staging_file(
+        &mut self,
+        path: &Path,
+        resume: Option<(u64, &str)>,
+    ) -> Result<(), FsError> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(resume.is_none())
+            .open(path)?;
+        if let Some((len, digest)) = resume {
+            if file.metadata()?.len() < len || self.declared_size.is_some_and(|size| len > size) {
+                return Err(FsError::Io("invalid staged length".into()));
+            }
+            let mut reader = (&mut file).take(len);
+            let mut buf = [0; 65536];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                self.hasher.update(&buf[..n]);
+                self.newlines += buf[..n].iter().filter(|b| **b == b'\n').count() as u64;
+                self.received += n as u64;
+            }
+            if self.received != len || self.staged_digest() != digest {
+                return Err(FsError::Io("invalid staged content".into()));
+            }
+            file.set_len(len)?;
+        }
+        self.file = Some(file);
+        if let Some(old) = self.temp.replace(path.to_owned()) {
+            let _ = fs::remove_file(old);
+        }
+        Ok(())
+    }
+
+    pub fn staged_digest(&self) -> String {
+        self.hasher
+            .clone()
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    pub fn sync_staged(&self) -> std::io::Result<()> {
+        self.file.as_ref().unwrap().sync_data()
+    }
+
+    pub fn preserve_staging_file(&mut self) {
+        self.temp.take();
+    }
+
     pub fn path(&self) -> &str {
         &self.path
     }

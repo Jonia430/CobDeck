@@ -610,6 +610,13 @@ async fn resumable_and_idempotent_upload_over_stdio() {
     assert_eq!(status.path, "resume.txt");
     assert_eq!(status.size, Some(payload.len() as u64));
 
+    let mut changed = payload.to_vec();
+    changed[0] ^= 1;
+    assert!(matches!(
+        client.resume_upload(&begin.upload_id, &changed).await,
+        Err(ClientError::Protocol(error)) if error.code == ErrorCode::Conflict
+    ));
+
     let too_small = client.resume_upload(&begin.upload_id, &payload[..3]).await;
     match too_small {
         Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::InvalidParams),
@@ -1652,6 +1659,28 @@ async fn workspace_files_git_and_events_over_stdio() {
     assert!(shown.patch.contains("readme.txt"));
     assert!(!shown.truncated);
 
+    let push = GitPushParams {
+        workspace_id: info.id.clone(),
+        idempotency_key: Some("retry-push".into()),
+    };
+    let status = cob_server_protocol::METHOD_GIT_PUSH_STATUS;
+    run_git(&workspace, &["config", "push.default", "simple"]);
+    let failed = client
+        .request_typed::<_, cob_server_protocol::OperationResult>(METHOD_GIT_PUSH, &push)
+        .await;
+    assert!(matches!(failed, Err(ClientError::Protocol(_))));
+    let snapshot: cob_server_protocol::GitPushStatus =
+        client.request_typed(status, &push).await.unwrap();
+    assert_eq!(snapshot.phase, "failed");
+    run_git(dir.path(), &["init", "--bare", "origin.git"]);
+    run_git(&workspace, &["remote", "add", "origin", "../origin.git"]);
+    let pushed: cob_server_protocol::OperationResult =
+        client.request_typed(METHOD_GIT_PUSH, &push).await.unwrap();
+    assert!(pushed.ok);
+    let snapshot: cob_server_protocol::GitPushStatus =
+        client.request_typed(status, &push).await.unwrap();
+    assert_eq!(snapshot.phase, "succeeded");
+
     let push_missing = client
         .request_typed::<_, cob_server_protocol::OperationResult>(
             METHOD_GIT_PUSH,
@@ -2240,10 +2269,47 @@ async fn files_search_and_git_mutations_over_stdio() {
         allow_empty: false,
         idempotency_key: Some("commit-1".into()),
     };
-    let commit: GitCommitResult = client
-        .request_typed(METHOD_GIT_COMMIT, &commit_params)
-        .await
-        .unwrap();
+    // Hold a real commit inside Git until this same stdio connection has
+    // answered both a heartbeat and an RPC. Bound the hook even on test failure.
+    let hooks = workspace.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    run_git(&workspace, &["config", "core.hooksPath", ".git/hooks"]);
+    let hook = hooks.join("pre-commit");
+    std::fs::write(
+        &hook,
+        r#"#!/bin/sh
+touch .git/entered
+i=0
+while [ ! -f .git/release ]; do
+    i=$((i+1))
+    [ "$i" -lt 150 ] || exit 1
+    sleep 0.1
+done
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let probe = async {
+        while !workspace.join(".git/entered").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        client.ping(Duration::from_secs(3)).await.unwrap();
+        assert_eq!(client.health().await.unwrap().status, "ok");
+    };
+    let (commit, checked) = tokio::join!(
+        client.request_typed(METHOD_GIT_COMMIT, &commit_params),
+        async {
+            let checked = timeout(Duration::from_secs(10), probe).await;
+            std::fs::write(workspace.join(".git/release"), "").unwrap();
+            checked
+        }
+    );
+    checked.expect("ping and health must finish before pre-commit is released");
+    let commit: GitCommitResult = commit.unwrap();
     assert_eq!(commit.workspace_id, info.id);
     assert!(!commit.hash.is_empty());
     let replay: GitCommitResult = client

@@ -536,6 +536,19 @@ impl Client {
                 ),
             )));
         }
+        if let Some(expected) = &status.prefix_sha1 {
+            use sha1::{Digest, Sha1};
+            let actual: String = Sha1::digest(&bytes[..offset])
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            if &actual != expected || status.size.is_some_and(|size| size != bytes.len() as u64) {
+                return Err(ClientError::Protocol(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    "upload source differs from the staged prefix or declared size",
+                )));
+            }
+        }
         let chunk_size = usize::try_from(status.chunk_size)
             .unwrap_or(usize::MAX)
             .max(1);

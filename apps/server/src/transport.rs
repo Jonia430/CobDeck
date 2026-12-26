@@ -176,11 +176,10 @@ enum Input {
 /// responses on its own thread.
 ///
 /// Limits of this transport:
-/// - Git queries have no cancellation hook in `Core`: `Cancel` answers the
-///   client immediately with `cancelled` and drops the late result, but the
-///   worker keeps running until the query finishes. Git writes and other RPCs
-///   still run synchronously on the main loop.
-/// - Concurrent pending worker threads are not capped; each request starts one
+/// - Git queries cooperate with cancellation. The connection replies immediately
+///   and discards late results from blocking steps. Git writes use a bounded
+///   Core FIFO and can only be cancelled before execution.
+/// - Read-only worker threads are not capped; each request starts one
 ///   OS thread that exits once its work finishes or is cancelled.
 pub fn drive_connection<R, W>(
     reader: R,
