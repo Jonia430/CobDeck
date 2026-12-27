@@ -1969,3 +1969,309 @@ _version: 2
 "工作区「{name}」超过 {days} 天未打开，已回收 {count} 个远端会话并恢复布局":
   en: "Workspace \"{name}\" was not opened for more than {days} days; reclaimed {count} remote session(s) and restored the layout"
   zh-CN: "工作区「{name}」超过 {days} 天未打开，已回收 {count} 个远端会话并恢复布局"
+"在新对话中切换 Agent":
+  en: "Switch agents in a new conversation"
+  zh-CN: "在新对话中切换 Agent"
+"选择 Agent":
+  en: "Choose an agent"
+  zh-CN: "选择 Agent"
+"已安装 · 对话和终端":
+  en: "Installed · Chat and terminal"
+  zh-CN: "已安装 · 对话和终端"
+"已安装 · 终端":
+  en: "Installed · Terminal"
+  zh-CN: "已安装 · 终端"
+"对话和终端":
+  en: "Chat and terminal"
+  zh-CN: "对话和终端"
+"仅终端":
+  en: "Terminal only"
+  zh-CN: "仅终端"
+"在右侧新建对话":
+  en: "New chat on the right"
+  zh-CN: "在右侧新建对话"
+"在终端中打开对话副本":
+  en: "Open a copy of this conversation in a terminal"
+  zh-CN: "在终端中打开对话副本"
+"在右侧启动新的 Agent 终端":
+  en: "Start a new agent terminal on the right"
+  zh-CN: "在右侧启动新的 Agent 终端"
+"默认模型":
+  en: "Default model"
+  zh-CN: "默认模型"
+"查看工具调用":
+  en: "Show tool calls"
+  zh-CN: "查看工具调用"
+"复制回复":
+  en: "Copy response"
+  zh-CN: "复制回复"
+"将问题放回输入框":
+  en: "Reuse prompt"
+  zh-CN: "将问题放回输入框"
+"已中断":
+  en: "Interrupted"
+  zh-CN: "已中断"
+"拒绝":
+  en: "Deny"
+  zh-CN: "拒绝"
+"允许一次":
+  en: "Allow once"
+  zh-CN: "允许一次"
+"断开此对话":
+  en: "Disconnect this chat"
+  zh-CN: "断开此对话"
+"停止生成":
+  en: "Stop generating"
+  zh-CN: "停止生成"
+"发送（Enter），换行（Shift+Enter）":
+  en: "Send with Enter, insert a line break with Shift+Enter"
+  zh-CN: "发送（Enter），换行（Shift+Enter）"
+"工作区改动":
+  en: "Workspace changes"
+  zh-CN: "工作区改动"
+"打开源代码管理":
+  en: "Open source control"
+  zh-CN: "打开源代码管理"
+"在当前工作区开始对话":
+  en: "Start a conversation in this workspace"
+  zh-CN: "在当前工作区开始对话"
+"此 Agent 使用终端交互":
+  en: "This agent runs in the terminal"
+  zh-CN: "此 Agent 使用终端交互"
+"启动终端":
+  en: "Start terminal"
+  zh-CN: "启动终端"
+"正在停止…":
+  en: "Stopping…"
+  zh-CN: "正在停止…"
+"等待授权":
+  en: "Waiting for approval"
+  zh-CN: "等待授权"
+"正在处理…":
+  en: "Working…"
+  zh-CN: "正在处理…"
+"文件有未保存的编辑，请先保存":
+  en: "Save your edits to this file first"
+  zh-CN: "文件有未保存的编辑，请先保存"
+"二进制文件或截断的文件无法编辑":
+  en: "Binary or truncated files cannot be edited"
+  zh-CN: "二进制文件或截断的文件无法编辑"
+"输入任务，或从文件树拖入路径…":
+  en: "Enter a task or drag paths from the file tree…"
+  zh-CN: "输入任务，或从文件树拖入路径…"
+"Agent 连接已中断":
+  en: "Agent disconnected"
+  zh-CN: "Agent 连接已中断"
+"消息长度超过 256 KiB":
+  en: "The message exceeds 256 KiB"
+  zh-CN: "消息长度超过 256 KiB"
+"新建并切换分支":
+  en: "Create and switch to branch"
+  zh-CN: "新建并切换分支"
+"切换分支":
+  en: "Switch branch"
+  zh-CN: "切换分支"
+"删除已合并的分支":
+  en: "Delete merged branch"
+  zh-CN: "删除已合并的分支"
+"新建工作树":
+  en: "New worktree"
+  zh-CN: "新建工作树"
+"合并":
+  en: "Merge"
+  zh-CN: "合并"
+"变基":
+  en: "Rebase"
+  zh-CN: "变基"
+"拣选":
+  en: "Cherry-pick"
+  zh-CN: "拣选"
+"撤销提交":
+  en: "Revert commit"
+  zh-CN: "撤销提交"
+"继续":
+  en: "Continue"
+  zh-CN: "继续"
+"中止":
+  en: "Abort"
+  zh-CN: "中止"
+"抓取":
+  en: "Fetch"
+  zh-CN: "抓取"
+"快进拉取":
+  en: "Pull fast-forward only"
+  zh-CN: "快进拉取"
+"储藏更改和未跟踪文件":
+  en: "Stash changes and untracked files"
+  zh-CN: "储藏更改和未跟踪文件"
+"储藏已跟踪文件":
+  en: "Stash tracked files"
+  zh-CN: "储藏已跟踪文件"
+"弹出储藏":
+  en: "Pop stash"
+  zh-CN: "弹出储藏"
+"应用储藏":
+  en: "Apply stash"
+  zh-CN: "应用储藏"
+"删除储藏":
+  en: "Drop stash"
+  zh-CN: "删除储藏"
+"设置上游":
+  en: "Set upstream"
+  zh-CN: "设置上游"
+"跟踪远端分支":
+  en: "Track remote branch"
+  zh-CN: "跟踪远端分支"
+"采用 ours 并暂存":
+  en: "Use ours and stage"
+  zh-CN: "采用 ours 并暂存"
+"采用 theirs 并暂存":
+  en: "Use theirs and stage"
+  zh-CN: "采用 theirs 并暂存"
+"标记为已解决":
+  en: "Mark resolved"
+  zh-CN: "标记为已解决"
+"更新差异块":
+  en: "Update hunk"
+  zh-CN: "更新差异块"
+"只删除已合并的本地分支。":
+  en: "Only merged local branches will be deleted."
+  zh-CN: "只删除已合并的本地分支。"
+"从 HEAD 创建分支和目录":
+  en: "Create a branch and directory from HEAD"
+  zh-CN: "从 HEAD 创建分支和目录"
+"此储藏将被删除。请确认不再需要其中的更改。":
+  en: "This stash will be deleted. Check that you no longer need its changes."
+  zh-CN: "此储藏将被删除。请确认不再需要其中的更改。"
+"将用所选版本覆盖工作区文件并暂存。变基时 ours 是目标分支，theirs 是正在重放的提交。":
+  en: "Overwrite the file with this version and stage it. During a rebase, ours is the target branch and theirs is the commit being replayed."
+  zh-CN: "将用所选版本覆盖工作区文件并暂存。变基时 ours 是目标分支，theirs 是正在重放的提交。"
+"中止操作会放弃本次冲突解决中的更改。":
+  en: "Aborting discards work on resolving this conflict."
+  zh-CN: "中止操作会放弃本次冲突解决中的更改。"
+"推送到":
+  en: "Push to"
+  zh-CN: "推送到"
+"仅允许快进，不创建合并提交。":
+  en: "Fast-forward only. No merge commit will be created."
+  zh-CN: "仅允许快进，不创建合并提交。"
+"确认对当前仓库执行此操作？":
+  en: "Run this operation in the current repository?"
+  zh-CN: "确认对当前仓库执行此操作？"
+"另一项 Git 操作正在进行中":
+  en: "Another Git operation is in progress"
+  zh-CN: "另一项 Git 操作正在进行中"
+"有未保存的编辑，请先保存再更改工作区":
+  en: "Save your edits before changing the working tree"
+  zh-CN: "有未保存的编辑，请先保存再更改工作区"
+"完成":
+  en: "Done"
+  zh-CN: "完成"
+"请先保存或撤销编辑，再退出编辑模式":
+  en: "Save or undo your changes before leaving edit mode"
+  zh-CN: "请先保存或撤销编辑，再退出编辑模式"
+"写下审查意见，按 Enter 添加":
+  en: "Write a review comment and press Enter to add it"
+  zh-CN: "写下审查意见，按 Enter 添加"
+"未暂存":
+  en: "Unstaged"
+  zh-CN: "未暂存"
+"请审查 {scope} 的改动，指出具体位置、风险和建议。":
+  en: "Review the changes in {scope}. Identify specific locations, risks and recommendations."
+  zh-CN: "请审查 {scope} 的改动，指出具体位置、风险和建议。"
+"审查":
+  en: "Review"
+  zh-CN: "审查"
+"在此处编辑工作区文件":
+  en: "Edit the working copy here"
+  zh-CN: "在此处编辑工作区文件"
+"将审查意见放入 Agent 草稿":
+  en: "Add review comments to the agent draft"
+  zh-CN: "将审查意见放入 Agent 草稿"
+"添加意见":
+  en: "Add comment"
+  zh-CN: "添加意见"
+"移除意见":
+  en: "Remove comment"
+  zh-CN: "移除意见"
+"取消暂存此块":
+  en: "Unstage hunk"
+  zh-CN: "取消暂存此块"
+"暂存此块":
+  en: "Stage hunk"
+  zh-CN: "暂存此块"
+"确认还原此块":
+  en: "Confirm discard"
+  zh-CN: "确认还原此块"
+"还原此块":
+  en: "Discard hunk"
+  zh-CN: "还原此块"
+"编辑此处":
+  en: "Edit here"
+  zh-CN: "编辑此处"
+"储藏差异":
+  en: "Stash diff"
+  zh-CN: "储藏差异"
+"请先连接工作区":
+  en: "Connect to a workspace first"
+  zh-CN: "请先连接工作区"
+"Agent 对话":
+  en: "Agent chat"
+  zh-CN: "Agent 对话"
+"筛选或输入新分支名":
+  en: "Filter or enter a new branch name"
+  zh-CN: "筛选或输入新分支名"
+"储藏说明（可选）":
+  en: "Stash message (optional)"
+  zh-CN: "储藏说明（可选）"
+"管理 Git 仓库":
+  en: "Manage Git repository"
+  zh-CN: "管理 Git 仓库"
+"包含未跟踪文件":
+  en: "Include untracked files"
+  zh-CN: "包含未跟踪文件"
+"储藏":
+  en: "Stash"
+  zh-CN: "储藏"
+"切换":
+  en: "Switch"
+  zh-CN: "切换"
+"跟踪":
+  en: "Track"
+  zh-CN: "跟踪"
+"查看差异":
+  en: "View diff"
+  zh-CN: "查看差异"
+"应用":
+  en: "Apply"
+  zh-CN: "应用"
+"弹出":
+  en: "Pop"
+  zh-CN: "弹出"
+"本地分支":
+  en: "Local branches"
+  zh-CN: "本地分支"
+"远端分支":
+  en: "Remote branches"
+  zh-CN: "远端分支"
+"工作树":
+  en: "Worktrees"
+  zh-CN: "工作树"
+"没有匹配的项目":
+  en: "No matches"
+  zh-CN: "没有匹配的项目"
+"正在读取仓库…":
+  en: "Reading repository…"
+  zh-CN: "正在读取仓库…"
+"拉取":
+  en: "Pull"
+  zh-CN: "拉取"
+"已解决":
+  en: "Resolved"
+  zh-CN: "已解决"
+"新建 Agent 对话":
+  en: "New agent chat"
+  zh-CN: "新建 Agent 对话"
+"远程 Server 不支持 Agent 对话，请更新 Server":
+  en: "The remote Server does not support agent chat; update the Server"
+  zh-CN: "远程 Server 不支持 Agent 对话，请更新 Server"

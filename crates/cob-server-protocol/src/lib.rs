@@ -23,11 +23,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod agent;
+mod chat;
 mod host;
+mod review;
 mod session;
 mod tree;
 pub use agent::*;
+pub use chat::*;
 pub use host::*;
+pub use review::*;
 pub use session::*;
 pub use tree::*;
 
@@ -106,6 +110,7 @@ pub const METHOD_GIT_DISCARD: &str = "git.discard";
 pub const METHOD_GIT_MERGE: &str = "git.merge";
 pub const METHOD_GIT_REBASE: &str = "git.rebase";
 pub const METHOD_GIT_CHERRY_PICK: &str = "git.cherry_pick";
+pub const METHOD_GIT_REVERT: &str = "git.revert";
 pub const METHOD_GIT_COMMIT: &str = "git.commit";
 pub const METHOD_GIT_PUSH: &str = "git.push";
 /// Poll a keyed push across connections to the same daemon.
@@ -1106,6 +1111,9 @@ pub struct GitDiffResult {
     pub generation: u64,
     pub path: String,
     pub staged: bool,
+    /// Opaque version of both sides, absent on hosts without hunk support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<String>,
     pub text: String,
     pub binary: bool,
     pub truncated: bool,

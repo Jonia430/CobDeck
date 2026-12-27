@@ -169,7 +169,10 @@ impl SessionState {
             ));
         }
         for pane in layout.panes.values() {
-            if pane.kind != PaneKind::Terminal && pane.path.is_none() && pane.commit.is_none() {
+            if (pane.kind == PaneKind::Chat) != pane.chat.is_some() {
+                return Err(CoreError::invalid_params("missing or unexpected chat reference"));
+            }
+            if matches!(pane.kind, PaneKind::Editor | PaneKind::Diff) && pane.path.is_none() && pane.commit.is_none() {
                 return Err(CoreError::invalid_params("missing file or revision"));
             }
             if let Some(identity) = &pane.server_session {

@@ -20,7 +20,7 @@ use cob_server_core::{
 };
 use cob_server_protocol::{
     AgentChangedEnvelope, AgentRespondParams, AgentRespondResult, AgentSnapshot,
-    AgentSnapshotParams, CAPABILITY_AGENT, CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES,
+    AgentSnapshotParams, CAPABILITY_AGENT, CAPABILITY_CHAT, CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES,
     CAPABILITY_GIT, CAPABILITY_HEALTH, CAPABILITY_HOST, CAPABILITY_SEARCH, CAPABILITY_SESSION,
     CAPABILITY_TERMINAL, CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS,
     ErrorCode, EventsLaggedPayload, HealthResult, METHOD_AGENT_DISCOVER, METHOD_AGENT_LIST,
@@ -79,6 +79,7 @@ impl ServerConfig {
                 CAPABILITY_SESSION.to_string(),
                 CAPABILITY_TERMINAL.to_string(),
                 CAPABILITY_AGENT.to_string(),
+                CAPABILITY_CHAT.to_string(),
                 CAPABILITY_HOST.to_string(),
                 cob_server_protocol::CAPABILITY_TREE.to_string(),
             ],
@@ -465,6 +466,8 @@ fn is_git_query(method: &str) -> bool {
             | METHOD_GIT_LOG
             | METHOD_GIT_SHOW
             | METHOD_GIT_BRANCHES
+            | cob_server_protocol::METHOD_GIT_REPOSITORY
+            | cob_server_protocol::METHOD_GIT_STASH_SHOW
     )
 }
 

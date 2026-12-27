@@ -8,6 +8,7 @@
 
 mod app;
 mod backend;
+mod chat_pane;
 mod command_history;
 mod connections;
 mod control;

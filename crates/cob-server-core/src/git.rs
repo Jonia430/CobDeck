@@ -22,6 +22,8 @@ use gix::bstr::{BStr, ByteSlice};
 use crate::error::{CoreError, is_not_repository_message};
 
 use crate::search::CancelSignal;
+mod review;
+pub use review::{action, repository, stash_show};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -150,6 +152,7 @@ fn diff_with_git(
     query.check()?;
     let text = cob_git::unified_patch(&file_diff).unwrap_or_default();
     Ok(GitDiffResult {
+        review_id: file_diff.review_id,
         workspace_id: workspace_id.to_string(),
         generation,
         path: params.path,
@@ -407,13 +410,16 @@ pub fn commit(
     })
 }
 
-pub(crate) fn integrate(
+pub fn integrate(
     root: &Path,
     op: &str,
     params: &cob_server_protocol::GitIntegrationParams,
 ) -> Result<OperationResult, CoreError> {
     use cob_server_protocol::{ErrorCode, GitIntegrationAction as Action};
     use std::process::{Command, Stdio};
+    if !matches!(op, "merge" | "rebase" | "cherry-pick" | "revert") {
+        return Err(CoreError::invalid_params("unknown git operation"));
+    }
     let repo = open_repo(root)?;
     let active = repo.operation().label();
     let command = || {
@@ -501,7 +507,7 @@ pub fn push(root: &Path, _params: GitPushParams) -> Result<OperationResult, Core
     Ok(OperationResult::ok())
 }
 
-pub(crate) fn branch_create(
+pub fn branch_create(
     root: &Path,
     params: GitBranchParams,
 ) -> Result<OperationResult, CoreError> {
@@ -511,7 +517,7 @@ pub(crate) fn branch_create(
     Ok(OperationResult::ok())
 }
 
-pub(crate) fn branch_switch(
+pub fn branch_switch(
     root: &Path,
     params: GitBranchParams,
 ) -> Result<OperationResult, CoreError> {
@@ -521,7 +527,7 @@ pub(crate) fn branch_switch(
     Ok(OperationResult::ok())
 }
 
-pub(crate) fn branch_delete(
+pub fn branch_delete(
     root: &Path,
     params: GitBranchDeleteParams,
 ) -> Result<OperationResult, CoreError> {
@@ -945,6 +951,7 @@ fn gix_diff(
     query.check()?;
     let text = cob_git::unified_patch(&file_diff).unwrap_or_default();
     Ok(Some(GitDiffResult {
+        review_id: file_diff.review_id,
         workspace_id: workspace_id.to_string(),
         generation,
         path: params.path.clone(),
@@ -1501,6 +1508,67 @@ mod tests {
         run_git(&path, &["add", "tracked.txt"]);
         run_git(&path, &["commit", "-m", "initial"]);
         (dir, path)
+    }
+
+    #[test]
+    fn review_hunks_serialize_versions_and_apply_only_the_selected_change() {
+        use cob_server_protocol::{GitAction, HunkAction};
+        let (_dir, root) = temp_repo();
+        let sub = root.join("sub folder");
+        std::fs::create_dir(&sub).unwrap();
+        let name = "示例 file.txt";
+        let file = sub.join(name);
+        let base = format!("\u{feff}first\n{}last", (1..=20).map(|i| format!("line{i}\n")).collect::<String>());
+        std::fs::write(&file, &base).unwrap();
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "-m", "source"]);
+        let edit = base.replace("first", "first change").replace("last", "last change").replace('\n', "\r\n");
+        std::fs::write(&file, &edit).unwrap();
+        let read = |staged| diff("ws", &sub, 1, GitDiffParams {
+            workspace_id: "ws".into(), path: name.into(), orig_path: None, staged
+        }).unwrap();
+        let mutate = |view: &GitDiffResult, index, op| action(&sub, GitAction::Hunk {
+            path: view.path.clone(), revision: view.review_id.clone().unwrap(), index, action: op
+        });
+        let original = read(false);
+        assert_eq!(original.text.matches("@@ -").count(), 2);
+        assert!(mutate(&original, 2, HunkAction::Stage).is_err());
+        assert!(mutate(&original, 0, HunkAction::Unstage).is_err());
+        mutate(&original, 0, HunkAction::Stage).unwrap();
+        let staged = read(true);
+        assert!(staged.text.contains("+first change"));
+        assert!(!staged.text.contains("last change"));
+        assert!(read(false).text.contains("+last change"));
+        assert_eq!(mutate(&original, 0, HunkAction::Revert).unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edit);
+        mutate(&staged, 0, HunkAction::Unstage).unwrap();
+        assert!(read(true).text.is_empty());
+        let latest = read(false);
+        mutate(&latest, 1, HunkAction::Revert).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edit.replace("last change", "last"));
+        let stale = read(false);
+        std::fs::write(&file, "edited elsewhere\n").unwrap();
+        assert_eq!(mutate(&stale, 0, HunkAction::Stage).unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited elsewhere\n");
+    }
+
+    #[test]
+    fn review_repository_stashes_use_commit_ids_and_conflict_resolution_checks_the_index() {
+        use cob_server_protocol::{GitAction, ConflictResolution};
+        let (_dir, root) = temp_repo();
+        let file = root.join("tracked.txt");
+        std::fs::write(&file, "two\n").unwrap();
+        action(&root, GitAction::Stash { message: "first".into(), include_untracked: false }).unwrap();
+        let info = repository(&root).unwrap();
+        assert!(info.branches.iter().any(|b| b.current));
+        assert!(info.worktrees.iter().any(|t| t.current));
+        let commit = info.stashes[0].commit.clone();
+        let patch = stash_show("ws", &root, 0, &commit).unwrap();
+        assert!(patch.patch.contains("+two"));
+        assert!(action(&root, GitAction::Resolve { path: "tracked.txt".into(), resolution: ConflictResolution::Theirs }).is_err());
+        action(&root, GitAction::ApplyStash { commit: commit.clone(), pop: true }).unwrap();
+        assert!(action(&root, GitAction::DropStash { commit }).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
     }
 
     #[test]

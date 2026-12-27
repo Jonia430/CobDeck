@@ -1,16 +1,7 @@
-//! A read-only Git diff tab rendered by gpui-kit's `Diff`.
-//!
-//! 1.0 uses the kit component directly and keeps no diff actions of its own:
-//! Local and two-file diffs use `cob-git::FileDiff`; remote Git diffs use one
-//! server-side `git diff`. Either path produces a unified patch,
-//! `DiffFile::parse` turns it into the kit's document model, and the component
-//! owns the whole presentation — native file header, syntax highlighting, line
-//! selection and copy, unchanged-context expansion, file collapse and keyboard
-//! scrolling.
-//!
-//! Hunk stage / unstage / discard and the discard undo from 0.x are
-//! deliberately not reproduced here (see `docs/1.0-REFACTOR.md`, P5). If the
-//! native component is not enough, those actions can be added back later.
+//! Git review using KIT for patch rendering and selection, host-verified
+//! hunk commands, and the regular file editor for the writable working copy.
+
+mod review;
 
 use std::{cell::Cell, ops::Range, rc::Rc};
 
@@ -82,10 +73,14 @@ fn preference_diff_mode(mode: DiffMode) -> DiffViewMode {
 
 gpui_kit::actions!(diff_find, [OpenFind]);
 
-/// Requests the shell open the diffed file in an editor tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiffPaneEvent {
     OpenFile(String),
+    Edit(usize),
+    Pin,
+    Hunk(cob_server_protocol::GitAction),
+    Draft(String),
+    CommitAction { operation: String, hash: String },
 }
 
 impl EventEmitter<DiffPaneEvent> for DiffPane {}
@@ -111,6 +106,7 @@ struct CommitHeader {
 enum DiffDocument {
     Empty,
     Patch(String),
+    Review { patch: String, revision: String },
     Binary,
     Truncated,
     Commit { header: CommitHeader, patch: String },
@@ -119,7 +115,7 @@ enum DiffDocument {
 impl DiffDocument {
     fn patch_text(&self) -> Option<&str> {
         match self {
-            Self::Patch(patch) | Self::Commit { patch, .. } => Some(patch),
+            Self::Patch(patch) | Self::Review { patch, .. } | Self::Commit { patch, .. } => Some(patch),
             _ => None,
         }
     }
@@ -181,6 +177,8 @@ fn remote_patch_document(bytes: &[u8], truncated: bool) -> DiffDocument {
 }
 
 pub struct DiffPane {
+    review: review::Review,
+    stash: bool,
     backend: Backend,
     path: String,
     orig_path: Option<String>,
@@ -228,6 +226,8 @@ pub struct DiffPane {
 }
 
 impl DiffPane {
+    #[cfg(test)]
+    pub(crate) fn patch_contains(&self, text: &str) -> bool { self.patch_text.contains(text) }
     pub fn new(
         backend: Backend,
         path: String,
@@ -290,6 +290,7 @@ impl DiffPane {
         cx: &mut Context<Self>,
     ) -> Self {
         let title = match (&commit, comparison_left.as_deref()) {
+            (Some(revision), _) if revision.starts_with("stash:") => tr("储藏差异").into(),
             (Some(revision), _) => tr_args("提交 {hash}", &[("hash", revision.clone())]).into(),
             (None, Some(left)) => comparison_title(left, &path),
             (None, None) => file_display_name(&path).into(),
@@ -305,6 +306,8 @@ impl DiffPane {
             },
         );
         let mut this = Self {
+            review: review::Review::default(),
+            stash: commit.as_deref().is_some_and(|hash| hash.starts_with("stash:")),
             backend,
             path,
             orig_path,
@@ -398,7 +401,7 @@ impl DiffPane {
             return;
         }
         self.mode = mode;
-        if let Some(state) = &self.state {
+        if let Some(state) = &self.state && self.editor().is_none() {
             state.update(cx, |state, cx| state.set_mode(mode, cx));
         }
         cx.notify();
@@ -491,6 +494,11 @@ impl DiffPane {
     /// while there is no viewer (loading or an error) so the shell can keep
     /// the window's root focus instead.
     pub(crate) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(editor) = self.editor() {
+            editor.update(cx, |editor,cx|editor.focus(window, cx));
+            self.focus_on_load = false;
+            return true;
+        }
         let Some(state) = &self.state else {
             // The patch is still loading; take focus when the viewer appears.
             self.focus_on_load = true;
@@ -514,11 +522,16 @@ impl DiffPane {
         let staged = self.staged;
         let comparison_left = self.comparison_left.clone();
         let commit = self.commit.clone();
+        let stash = self.stash;
         let (tx, rx) = async_channel::bounded(1);
         let backend = self.backend.clone();
         runtime::runtime().spawn(async move {
             let result = if let Some(revision) = commit {
-                load_git_commit(&backend, &revision).await
+                if stash {
+                    backend.git_stash_show(revision.trim_start_matches("stash:").into()).resolve().await
+                        .map(|result| if result.truncated { DiffDocument::Truncated } else { commit_document(commit_detail_from_protocol(result)) })
+                        .map_err(|error| error.to_string())
+                } else { load_git_commit(&backend, &revision).await }
             } else if let Some(left) = comparison_left {
                 match backend {
                     Backend::Local(fs) => tokio::task::spawn_blocking(move || {
@@ -550,6 +563,7 @@ impl DiffPane {
     }
 
     fn finish_load(&mut self, result: Result<DiffDocument, String>, cx: &mut Context<Self>) {
+        self.review.update_revision(result.as_ref().ok(), cx);
         if self.state.is_some()
             && let Ok(document) = &result
             && let Some(patch) = document.patch_text()
@@ -702,7 +716,7 @@ impl DiffPane {
                 cx.notify();
                 return;
             }
-            DiffDocument::Patch(patch) | DiffDocument::Commit { patch, .. } => patch,
+            DiffDocument::Review { patch, .. } | DiffDocument::Patch(patch) | DiffDocument::Commit { patch, .. } => patch,
         };
         let language = if self.is_commit() {
             String::new()
@@ -729,14 +743,16 @@ impl DiffPane {
                 .map(|file| file.with_language(language.clone()))
                 .collect()
         };
+        self.review.index_patch(&patch, &files);
         self.patch_text = patch;
-        self.state = Some(cx.new(|cx| DiffState::new(files, cx).with_mode(self.mode)));
+        let mode = self.effective_mode();
+        self.state = Some(cx.new(|cx| DiffState::new(files, cx).with_mode(mode)));
         self.refresh_find(cx);
         cx.notify();
     }
 
     fn mode_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mode = self.mode;
+        let mode = self.effective_mode();
         let find_open = self.find_open;
         let drag_area = crate::pane_dock::attach_pane_drag(
             div()
@@ -764,7 +780,7 @@ impl DiffPane {
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(
+            .when(self.editor().is_none(), |bar| bar.child(
                 ButtonGroup::new("v1-diff-mode")
                     .outline()
                     .compact()
@@ -793,7 +809,8 @@ impl DiffPane {
                             prefs.diff_mode = preference_diff_mode(mode);
                         });
                     })),
-            )
+            ))
+            .child(self.review_tools(cx))
             .child(drag_area)
             .child(
                 Button::new("v1-diff-previous-change")
@@ -1054,11 +1071,15 @@ async fn load_git_diff(
     }
     // Local patches already passed the native per-side byte and line limits.
     // Applying the wire cap again would hide valid large replacements.
-    if fs.is_remote() {
-        Ok(remote_patch_document(diff.text.as_bytes(), false))
+    let document = if fs.is_remote() {
+        remote_patch_document(diff.text.as_bytes(), false)
     } else {
-        Ok(DiffDocument::Patch(diff.text))
-    }
+        DiffDocument::Patch(diff.text)
+    };
+    Ok(match (document, diff.review_id) {
+        (DiffDocument::Patch(patch), Some(revision)) => DiffDocument::Review { patch, revision },
+        (other, _) => other,
+    })
 }
 
 async fn load_git_commit(fs: &Backend, revision: &str) -> Result<DiffDocument, String> {
@@ -1271,6 +1292,7 @@ impl Render for DiffPane {
             body = body.child(banner);
         }
         body = body.child(self.mode_toolbar(cx));
+        body = body.children(self.review_bars(cx));
         if self.find_open {
             body = body.child(self.find_bar(cx));
         }
@@ -1291,8 +1313,7 @@ impl Render for DiffPane {
             // The kit component renders its own file header (name, status,
             // +/− statistics, collapse) and owns selection, copy and
             // scrolling. The application toolbar owns mode and navigation.
-            Diff::new(state)
-                .soft_wrap(false)
+            self.review_diff(state, cx)
                 .span_highlights(highlights)
                 .size_full()
                 .into_any_element()
@@ -1384,14 +1405,19 @@ impl Render for DiffPane {
                 .size_full(),
             );
 
-        body.child(
-            div()
+        let viewer = div()
                 .relative()
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
                 .child(content)
-                .child(selection_scroll_overlay),
-        )
+                .child(selection_scroll_overlay);
+        if let Some(editor) = self.editor() {
+            body.child(h_flex().flex_1().min_h_0().w_full().items_stretch().child(viewer)
+                .child(div().flex_1().min_w_0().h_full().border_l_1().border_color(cx.theme().border).child(editor.clone())))
+        } else {
+            body.child(viewer)
+        }
     }
 }
 
@@ -1915,6 +1941,7 @@ mod tests {
             let params: GitDiffParams = serde_json::from_value(params).unwrap();
             let result = match params.path.as_str() {
                 "empty.txt" => GitDiffResult {
+                    review_id: None,
                     workspace_id: params.workspace_id,
                     generation: 4,
                     path: params.path,
@@ -1924,6 +1951,7 @@ mod tests {
                     truncated: false,
                 },
                 "text.txt" | "renamed.txt" => GitDiffResult {
+                    review_id: None,
                     workspace_id: params.workspace_id,
                     generation: 4,
                     path: params.path,
@@ -1933,6 +1961,7 @@ mod tests {
                     truncated: false,
                 },
                 "binary.bin" => GitDiffResult {
+                    review_id: None,
                     workspace_id: params.workspace_id,
                     generation: 4,
                     path: params.path,
@@ -1942,6 +1971,7 @@ mod tests {
                     truncated: false,
                 },
                 "truncated.txt" => GitDiffResult {
+                    review_id: None,
                     workspace_id: params.workspace_id,
                     generation: 4,
                     path: params.path,

@@ -36,6 +36,9 @@ use crate::app::{
 use crate::file_ops::{FileClipboard, FileDrag, FileDragGhost, clipboard_path, parent_of};
 use crate::i18n::{tr, tr_args};
 use crate::prefs::Prefs;
+use crate::app::repository::{Intent, Section};
+use crate::backend::RepoCommand;
+use cob_server_protocol::{ConflictResolution, GitAction, GitIntegrationAction};
 use crate::search_model::{ContentFileRow, SearchMode, SearchQueryOptions, SearchToggle};
 
 const GIT_GRAPH_HEIGHT: f32 = 180.0;
@@ -418,6 +421,9 @@ pub(crate) struct GitToolCommit {
 
 #[derive(Clone)]
 pub(crate) struct GitToolData {
+    pub operation: String,
+    pub running: Option<SharedString>,
+    pub upstream: Option<String>,
     pub ws_id: String,
     pub repo: bool,
     pub branch: SharedString,
@@ -1683,6 +1689,59 @@ impl ToolPanel {
             .into_any_element()
     }
 
+    fn repo_button(&self, data: &GitToolData, id: impl Into<gpui_kit::ElementId>, label: impl Into<SharedString>, intent: Intent) -> Button {
+        let owner = self.owner.clone();
+        let ws = data.ws_id.clone();
+        Button::new(id).ghost().xsmall().label(label).disabled(data.running.is_some() || data.committing || !data.repo)
+            .on_click(move |_, window, cx| {
+                let (owner, ws, intent) = (owner.clone(),ws.clone(),intent.clone());
+                window.defer(cx, move |window,cx| {
+                    let _ = owner.update(cx, |app,cx|app.git_intent(&ws,intent,window,cx));
+                });
+            })
+    }
+
+    fn repo_toolbar(&self, data:&GitToolData, cx:&mut Context<Self>) -> AnyElement {
+        let row = h_flex().w_full().min_w_0().gap_1()
+            .child(self.repo_button(data,"git-fetch",tr("抓取"),Intent::Run(RepoCommand::Action(GitAction::Fetch))))
+            .child(self.repo_button(data,"git-pull",tr("拉取"),Intent::Run(RepoCommand::Action(GitAction::Pull))).tooltip(tr("快进拉取")))
+            .child(self.repo_button(data,"git-push",tr("推送"),Intent::Run(RepoCommand::Push)))
+            .child(div().flex_1())
+            .child(self.repo_button(data,"git-stashes",tr("储藏"),Intent::Manage(Section::Stashes)))
+            .child(self.repo_button(data,"git-worktrees",tr("工作树"),Intent::Manage(Section::Worktrees)));
+        let mut bar = v_flex().px_2().pb_2().gap_1().child(row);
+        if let Some(label) = &data.running {
+            bar = bar.child(Label::new(format!("{label}…")).text_xs().text_color(cx.theme().muted_foreground));
+        }
+        if !data.operation.is_empty() {
+            let action = |action|Intent::Run(RepoCommand::Integrate {
+                operation:data.operation.clone(),action,target:None,
+            });
+            bar = bar.child(h_flex().gap_2()
+                .child(Label::new(data.operation.clone()).text_xs().text_color(cx.theme().warning))
+                .child(div().flex_1())
+                .child(self.repo_button(data,"git-resume",tr("继续"),action(GitIntegrationAction::Continue)))
+                .child(self.repo_button(data,"git-abort",tr("中止"),action(GitIntegrationAction::Abort))));
+        }
+        bar.into_any_element()
+    }
+
+    fn conflict_rows(&self, data:&GitToolData, cx:&mut Context<Self>) -> Vec<AnyElement> {
+        let mut seen = HashSet::new();
+        data.files.iter().filter(|file|file.code == '!' && seen.insert(&file.path))
+            .enumerate().map(|(ix,file)| {
+                let resolve = |resolution|Intent::Run(RepoCommand::Action(GitAction::Resolve {path:file.path.clone(),resolution}));
+                v_flex().gap_1().px_2().py_1()
+                    .child(div().text_xs().text_color(cx.theme().warning).truncate().child(format!("!  {}",file.path)))
+                    .child(h_flex().gap_1()
+                        .child(self.repo_button(data,("resolve-edit",ix),tr("编辑"),Intent::OpenFile(file.path.clone())))
+                        .child(self.repo_button(data,("resolve-ours",ix),"Ours",resolve(ConflictResolution::Ours)).tooltip(tr("采用 ours 并暂存")))
+                        .child(self.repo_button(data,("resolve-theirs",ix),"Theirs",resolve(ConflictResolution::Theirs)).tooltip(tr("采用 theirs 并暂存")))
+                        .child(self.repo_button(data,("resolve-now",ix),tr("已解决"),resolve(ConflictResolution::MarkResolved))))
+                    .into_any_element()
+            }).collect()
+    }
+
     fn git_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(data) = &self.git else {
             return div().size_full().into_any_element();
@@ -1705,8 +1764,8 @@ impl ToolPanel {
         let selected_file = self.git_selected_file.clone();
         let panel = cx.entity().downgrade();
 
-        let staged: Vec<&GitToolFile> = data.files.iter().filter(|file| file.staged).collect();
-        let changes: Vec<&GitToolFile> = data.files.iter().filter(|file| !file.staged).collect();
+        let staged: Vec<&GitToolFile> = data.files.iter().filter(|file| file.staged && file.code != '!').collect();
+        let changes: Vec<&GitToolFile> = data.files.iter().filter(|file| !file.staged && file.code != '!').collect();
         let collapsed_dirs = &self.git_collapsed_dirs;
         let view_mode = self.git_view_mode;
 
@@ -2124,12 +2183,10 @@ impl ToolPanel {
                     .py_2()
                     .gap_2()
                     .items_center()
-                    .child(
-                        Icon::new(gpui_kit::assets::IconName::GitBranch)
-                            .xsmall()
-                            .text_color(muted),
-                    )
-                    .child(Label::new(branch).text_xs().font_semibold())
+                    .child(div().min_w_0().flex_shrink(1.).overflow_hidden()
+                        .child(self.repo_button(data,"git-branches",branch,Intent::Manage(Section::Branches))
+                            .icon(gpui_kit::assets::IconName::GitBranch)
+                            .tooltip(data.upstream.clone().unwrap_or_else(||tr("管理 Git 仓库")))))
                     .children((ahead > 0).then(|| {
                         Label::new(format!("↑{ahead}"))
                             .text_xs()
@@ -2173,6 +2230,7 @@ impl ToolPanel {
                             }))
                     }),
             )
+            .children(data.repo.then(||self.repo_toolbar(data,cx)))
             .children(data.error.as_ref().map(|error| {
                 div()
                     .px_3()
@@ -2215,7 +2273,7 @@ impl ToolPanel {
                                             .flex_1()
                                             .min_w_0()
                                             .label(tr("提交"))
-                                            .disabled(committing)
+                                            .disabled(committing || data.running.is_some() || !data.repo)
                                             .on_click(move |_, window, cx| {
                                                 let weak = button_weak.clone();
                                                 window.defer(cx, move |window, cx| {
@@ -2226,7 +2284,7 @@ impl ToolPanel {
                                             }),
                                     )
                                     .primary()
-                                    .disabled(committing)
+                                    .disabled(committing || data.running.is_some() || !data.repo)
                                     .menu_accessibility_label(tr("更多提交选项"))
                                     .dropdown_menu(move |menu, _, _| {
                                         let commit_weak = menu_weak.clone();
@@ -2270,6 +2328,7 @@ impl ToolPanel {
                     .min_h_0()
                     .gap_1()
                     .overflow_y_scroll()
+                    .children(self.conflict_rows(data,cx))
                     .children((!staged.is_empty()).then(|| {
                         section(
                             tr("已暂存").into(),

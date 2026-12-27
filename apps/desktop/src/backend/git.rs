@@ -5,6 +5,7 @@ use crate::server_backend::map_protocol_error;
 use cob_git::CommitOptions;
 use cob_server_core::{CoreError, NativeWorkspace, git};
 use cob_server_protocol::{
+    GitAction, GitBranchParams, GitBranchDeleteParams, GitIntegrationAction, GitIntegrationParams, GitRepository,
     GitCommitParams, GitCommitResult, GitDiffParams, GitDiffResult, GitDiscardParams, GitLogParams,
     GitLogResult, GitPathsParams, GitPushParams, GitShowParams, GitShowResult, GitStatusResult,
 };
@@ -14,6 +15,17 @@ use std::sync::Mutex;
 // Native calls are already scoped to a workspace handle. These result
 // envelopes never enter a connection's workspace registry or event log.
 const LOCAL: &str = "local";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RepoCommand {
+    Action(GitAction),
+    CreateBranch(String),
+    SwitchBranch(String),
+    DeleteBranch(String),
+    NewWorktree(String),
+    Integrate { operation: String, action: GitIntegrationAction, target: Option<String> },
+    Push,
+}
 
 fn native<T: Send + 'static>(
     workspace: &NativeWorkspace,
@@ -29,6 +41,72 @@ fn native<T: Send + 'static>(
 }
 
 impl Backend {
+    pub(crate) fn git_repository(&self) -> FsReply<GitRepository> {
+        match self {
+            Self::Local(w) => native(w, false, git::repository),
+            Self::Server(s) => s.git_repository(),
+        }
+    }
+
+    pub(crate) fn git_stash_show(&self, revision: String) -> FsReply<GitShowResult> {
+        match self {
+            Self::Local(w) => native(w, false, move |root| git::stash_show(LOCAL, root, 0, &revision)),
+            Self::Server(s) => s.git_stash_show(revision),
+        }
+    }
+
+    pub(crate) fn git_run(&self, command: RepoCommand) -> FsReply<()> {
+        use RepoCommand::*;
+        let create = matches!(&command, CreateBranch(_));
+        match command {
+            Push => self.git_push(),
+            Action(action) => match self {
+                Self::Server(s) => s.git_action(action),
+                Self::Local(w) => native(w, true, move |root| git::action(root, action).map(drop)),
+            },
+            CreateBranch(name) | SwitchBranch(name) => {
+                match self {
+                    Self::Server(s) if create => s.git_branch_create(&name),
+                    Self::Server(s) => s.git_branch_switch(&name),
+                    Self::Local(w) => native(w, true, move |root| {
+                        let params = GitBranchParams { workspace_id: LOCAL.into(), name, idempotency_key: None };
+                        if create { git::branch_create(root, params) } else { git::branch_switch(root, params) }.map(drop)
+                    }),
+                }
+            }
+            DeleteBranch(name) => match self {
+                Self::Server(s) => s.git_branch_delete(&name, false),
+                Self::Local(w) => native(w, true, move |root| {
+                    git::branch_delete(root, GitBranchDeleteParams {
+                        workspace_id: LOCAL.into(), name, force: false, idempotency_key: None,
+                    }).map(drop)
+                }),
+            },
+            NewWorktree(name) => match self {
+                Self::Server(_) => FsReply::Ready(Err(cob_fs::FsError::Unsupported("remote worktree creation".into()))),
+                Self::Local(w) => native(w, true, move |root| {
+                    cob_git::GitRepo::new(root).and_then(|repo| repo.create_worktree(&name)).map(drop).map_err(CoreError::from_git)
+                }),
+            },
+            Integrate { operation, action, target } => {
+                let params = GitIntegrationParams { workspace_id: LOCAL.into(), action, target, idempotency_key: None };
+                match self {
+                    Self::Server(s) => {
+                        let method = match operation.as_str() {
+                            "merge" => cob_server_protocol::METHOD_GIT_MERGE,
+                            "rebase" => cob_server_protocol::METHOD_GIT_REBASE,
+                            "cherry-pick" => cob_server_protocol::METHOD_GIT_CHERRY_PICK,
+                            "revert" => cob_server_protocol::METHOD_GIT_REVERT,
+                            _ => return FsReply::Ready(Err(cob_fs::FsError::Unsupported(operation))),
+                        };
+                        s.git_integrate(method, params)
+                    }
+                    Self::Local(w) => native(w, true, move |root| git::integrate(root, &operation, &params).map(drop)),
+                }
+            }
+        }
+    }
+
     pub(crate) fn git_status(&self) -> FsReply<GitStatusResult> {
         match self {
             Self::Server(s) => s.git_status(),

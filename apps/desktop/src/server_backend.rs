@@ -567,6 +567,42 @@ impl ServerFs {
         })
     }
 
+    pub(crate) fn git_repository(&self) -> FsReply<cob_server_protocol::GitRepository> {
+        let backend = self.clone();
+        pending(async move {
+            let params = GitBranchesParams { workspace_id: backend.workspace.id.clone() };
+            backend.request(cob_server_protocol::METHOD_GIT_REPOSITORY, &params, backend.root()).await
+        })
+    }
+
+    pub(crate) fn git_stash_show(&self, revision: String) -> FsReply<GitShowResult> {
+        let backend = self.clone();
+        pending(async move {
+            let params = GitShowParams { workspace_id: backend.workspace.id.clone(), revision };
+            backend.request(cob_server_protocol::METHOD_GIT_STASH_SHOW, &params, backend.root()).await
+        })
+    }
+
+    pub(crate) fn git_action(&self, action: cob_server_protocol::GitAction) -> FsReply<()> {
+        let backend = self.clone();
+        pending(async move {
+            let params = cob_server_protocol::GitActionParams {
+                workspace_id: backend.workspace.id.clone(), action, idempotency_key: None,
+            };
+            let result = backend.request(cob_server_protocol::METHOD_GIT_ACTION, &params, backend.root()).await?;
+            ensure_operation(result, "git action")
+        })
+    }
+
+    pub(crate) fn git_integrate(&self, method: &'static str, mut params: cob_server_protocol::GitIntegrationParams) -> FsReply<()> {
+        let backend = self.clone();
+        params.workspace_id.clone_from(&backend.workspace.id);
+        pending(async move {
+            let result = backend.request(method, &params, backend.root()).await?;
+            ensure_operation(result, method)
+        })
+    }
+
     /// `git.stage` for `paths`, or every change when `all` is set.
     ///
     /// Sends no idempotency key (`idempotency_key: None`, omitted on the wire).
@@ -2361,6 +2397,7 @@ mod tests {
                 let params: GitDiffParams = serde_json::from_value(params).unwrap();
                 assert_eq!(params.workspace_id, WORKSPACE_ID);
                 to_value(GitDiffResult {
+                    review_id: None,
                     workspace_id: params.workspace_id,
                     generation: 9,
                     path: params.path,

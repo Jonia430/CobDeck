@@ -638,7 +638,7 @@ fn catalog_entry(
 /// disable entries or override display/args/env, or add a custom definition;
 /// the bundled demo binary is deliberately not listed.
 pub fn builtin_catalog() -> Vec<AgentDefinition> {
-    vec![
+    let mut catalog = vec![
         catalog_entry(
             "claude",
             "Claude Code",
@@ -748,7 +748,7 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
             "Qoder CLI",
             "Qoder CLI",
             "qodercli",
-            &["qodercli", "qoder", "qoderclicn", "qodercn"],
+            &["qodercli", "qoder"],
             "Qoder command-line agent",
             "Qoder 命令行 Agent",
             "#38bdf8",
@@ -853,7 +853,47 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
             "Muse 命令行 Agent",
             "#e879f9",
         ),
-    ]
+    ];
+    // Keep these ordinary definitions in the same registry as the original
+    // entries. PATH discovery, process attribution and the launcher must agree.
+    for (id, name, bin, aliases) in [
+        ("opencode2", "OpenCode 2", "opencode2", &[][..]),
+        ("omp", "OMP", "omp", &[]),
+        ("prime-agent", "Prime Agent", "prime-agent", &[]),
+        ("ante", "Ante", "ante", &[]),
+        ("aider", "Aider", "aider", &[]),
+        ("goose", "Goose", "goose", &[]),
+        ("crush", "Charm Crush", "crush", &[]),
+        ("auggie", "Auggie", "auggie", &[]),
+        ("autohand", "Autohand", "autohand", &[]),
+        ("codebuddy", "CodeBuddy", "codebuddy", &["cbc"]),
+        ("codebuff", "Codebuff", "codebuff", &[]),
+        ("freebuff", "Freebuff", "freebuff", &[]),
+        ("dsh", "DeepSeek Harness", "dsh", &["dsh-tui"]),
+        ("reasonix", "Reasonix", "reasonix", &[]),
+        ("zcode", "ZCode", "zcode", &["zcode-cli"]),
+        ("continue", "Continue", "cn", &[]),
+        ("droid", "Factory Droid", "droid", &[]),
+        ("mistral-vibe", "Mistral Vibe", "vibe", &[]),
+        ("minimax", "MiniMax Code", "mcode", &["minimax-code"]),
+        ("mimo", "MiMo Code", "mimo", &[]),
+        ("qoder-cn", "Qoder CLI CN", "qoderclicn", &["qodercn"]),
+        ("rovo", "Rovo Dev", "acli", &[]),
+        ("openclaw", "OpenClaw", "openclaw", &[]),
+        ("trae", "Trae", "traecli", &[]),
+        ("openclaude", "OpenClaude", "openclaude", &[]),
+        ("jcode", "JCode", "jcode", &[]),
+    ] {
+        let mut names = vec![bin];
+        names.extend_from_slice(aliases);
+        catalog.push(catalog_entry(
+            id, name, name, bin, &names,
+            &format!("{name} command-line agent"),
+            &format!("{name} 命令行 Agent"),
+            DEFAULT_AGENT_COLOR,
+        ));
+    }
+    catalog
 }
 
 /// Merge the built-in catalog with user definitions. A user definition with a
@@ -1173,7 +1213,9 @@ mod tests {
 
     #[test]
     fn catalog_has_expected_agents() {
-        assert_eq!(builtin_catalog().len(), 21);
+        let catalog = builtin_catalog();
+        let ids: HashSet<_> = catalog.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(catalog.len(), ids.len(), "duplicate built-in agent ids");
         let argv = resolve_argv(
             &AgentDefinition::new("claude", "Claude", "claude")
                 .with_aliases(&["claude"])

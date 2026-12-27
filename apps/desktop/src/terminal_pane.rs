@@ -185,6 +185,8 @@ pub struct TerminalPane {
     /// unless focus has moved to another control in the meantime.
     focus_on_ready: bool,
     pending_context_menu: Option<Point<Pixels>>,
+    /// A single explicitly requested launch for a new, connecting shell.
+    pending_launch: Option<String>,
     context_menu: Option<TerminalContextMenu>,
     _task: gpui_kit::Task<()>,
 }
@@ -270,6 +272,7 @@ impl TerminalPane {
             plain_ssh: false,
             focus_on_ready: false,
             pending_context_menu: None,
+            pending_launch: None,
             context_menu: None,
             _task: cx.spawn(async move |_, _| {}),
         }
@@ -332,6 +335,7 @@ impl TerminalPane {
             plain_ssh: false,
             focus_on_ready: false,
             pending_context_menu: None,
+            pending_launch: None,
             context_menu: None,
             _task: cx.spawn(async move |_, _| {}),
         };
@@ -378,6 +382,7 @@ impl TerminalPane {
             plain_ssh: false,
             focus_on_ready: false,
             pending_context_menu: None,
+            pending_launch: None,
             context_menu: None,
             _task: cx.spawn(async move |_, _| {}),
         };
@@ -413,6 +418,9 @@ impl TerminalPane {
         let Some(session) = self.session.clone() else {
             return;
         };
+        if let Some(command)=self.pending_launch.take() {
+            self.write_text(&command);
+        }
         session.set_visible(self.visible);
         let config = TerminalConfig {
             history: self.history.clone(),
@@ -1405,6 +1413,12 @@ impl TerminalPane {
         cx.emit(PaneEvent::Changed);
     }
 
+    pub(crate) fn launch_agent(&mut self, command: &str) {
+        let line=format!("{command}\r");
+        if self.is_connected() { self.write_text(&line); }
+        else if self.connecting { self.pending_launch=Some(line); }
+    }
+
     pub fn write_text(&self, text: &str) {
         if !text.is_empty()
             && let Some(session) = &self.session
@@ -1441,7 +1455,6 @@ impl TerminalPane {
     }
 
     /// Whether this pane is live and ready for keyboard input.
-    #[cfg(test)]
     pub fn is_connected(&self) -> bool {
         self.session.is_some() && !self.connecting
     }

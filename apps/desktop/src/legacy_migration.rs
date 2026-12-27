@@ -219,6 +219,7 @@ fn map_legacy_layouts(legacy: LegacyLayoutStore) -> LayoutStore {
                 pane_id,
                 PaneRecord {
                     kind: PaneKind::Terminal,
+                    chat: None,
                     title: pane.title.clone(),
                     path: None,
                     cwd: pane.cwd.clone(),

@@ -17,6 +17,7 @@ use cob_search::SearchOptions;
 use cob_server_client::Client;
 use cob_server_core::NativeWorkspace;
 mod git;
+pub(crate) use git::RepoCommand;
 
 use crate::runtime;
 use crate::search_model::ContentFileRow;

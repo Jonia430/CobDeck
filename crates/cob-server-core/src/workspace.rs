@@ -107,12 +107,14 @@ const IDEMPOTENT_FILE_METHODS: &[&str] = &[
     METHOD_FILES_UPLOAD_FINISH,
 ];
 const GIT_WRITES: &[&str] = &[
+    cob_server_protocol::METHOD_GIT_ACTION,
     METHOD_GIT_STAGE,
     METHOD_GIT_UNSTAGE,
     METHOD_GIT_DISCARD,
     METHOD_GIT_MERGE,
     METHOD_GIT_REBASE,
     METHOD_GIT_CHERRY_PICK,
+    cob_server_protocol::METHOD_GIT_REVERT,
     METHOD_GIT_COMMIT,
     METHOD_GIT_PUSH,
     METHOD_GIT_BRANCH_CREATE,
@@ -417,6 +419,7 @@ impl Broadcast {
 }
 
 struct Workspace {
+    chats: Arc<Mutex<crate::chat::Chats>>,
     id: String,
     root: PathBuf,
     name: String,
@@ -808,6 +811,7 @@ impl Core {
             fs.watch(move |batch| broadcast.publish(state.publish_batch(&batch)))
         };
         let workspace = Workspace {
+            chats: Default::default(),
             id,
             root: canonical,
             name,
@@ -985,6 +989,14 @@ impl Core {
             METHOD_AGENT_DISCOVER => {
                 let result = host::discover_agents();
                 to_value(&result)
+            }
+            cob_server_protocol::METHOD_CHAT => {
+                let request: cob_server_protocol::ChatRequest = parse_params(params)?;
+                let reply = self.with_workspace(&request.workspace_id, |workspace| {
+                    workspace.chats.lock().unwrap_or_else(|e| e.into_inner())
+                        .exchange(&workspace.root, request.handle, request.action)
+                })?;
+                to_value(&reply)
             }
             METHOD_TREE_ATTACH => {
                 let request: TreeAttach = parse_params(params)?;
@@ -1239,6 +1251,32 @@ impl Core {
                 query.check()?;
                 to_value(&result)
             }
+            cob_server_protocol::METHOD_GIT_REPOSITORY => {
+                let params: GitBranchesParams = parse_params(params)?;
+                let result = self.with_workspace(&params.workspace_id, |workspace| {
+                    git::repository(&workspace.root)
+                })?;
+                to_value(&result)
+            }
+            cob_server_protocol::METHOD_GIT_STASH_SHOW => {
+                let params: GitShowParams = parse_params(params)?;
+                let result = self.with_workspace(&params.workspace_id, |workspace| {
+                    git::stash_show(&workspace.id, &workspace.root, workspace.state.generation(), &params.revision)
+                })?;
+                to_value(&result)
+            }
+            cob_server_protocol::METHOD_GIT_ACTION => {
+                let params: cob_server_protocol::GitActionParams = parse_params(params)?;
+                let result = self.with_git_write(&params.workspace_id, |workspace| {
+                    let result = git::action(&workspace.root, params.action);
+                    if result.is_err() {
+                        // Stash application and pull can leave a changed working tree.
+                        self.broadcast.publish(workspace.state.publish_git_change());
+                    }
+                    result
+                })?;
+                to_value(&result)
+            }
             METHOD_GIT_STAGE => {
                 let params: GitPathsParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
@@ -1263,11 +1301,12 @@ impl Core {
                 })?;
                 to_value(&result)
             }
-            METHOD_GIT_MERGE | METHOD_GIT_REBASE | METHOD_GIT_CHERRY_PICK => {
+            METHOD_GIT_MERGE | METHOD_GIT_REBASE | METHOD_GIT_CHERRY_PICK | cob_server_protocol::METHOD_GIT_REVERT => {
                 let params: cob_server_protocol::GitIntegrationParams = parse_params(params)?;
                 let operation = match method {
                     METHOD_GIT_MERGE => "merge",
                     METHOD_GIT_REBASE => "rebase",
+                    cob_server_protocol::METHOD_GIT_REVERT => "revert",
                     _ => "cherry-pick",
                 };
                 let result = self.with_git_write(&params.workspace_id, |workspace| {
@@ -1749,6 +1788,7 @@ impl Default for Core {
 /// A cheap snapshot of one workspace that runs filesystem or Git work without
 /// holding the registry lock.
 struct WorkspaceHandle {
+    chats: Arc<Mutex<crate::chat::Chats>>,
     id: String,
     root: PathBuf,
     fs: NativeWorkspace,
@@ -1767,6 +1807,7 @@ impl Workspace {
 
     fn handle(&self) -> WorkspaceHandle {
         WorkspaceHandle {
+            chats: self.chats.clone(),
             id: self.id.clone(),
             root: self.root.clone(),
             fs: self.fs.clone(),

@@ -2,6 +2,7 @@
 //!
 //! This crate is UI-free: the desktop app and the session actor share it.
 
+pub mod chat;
 mod definition;
 mod detect;
 mod discover;

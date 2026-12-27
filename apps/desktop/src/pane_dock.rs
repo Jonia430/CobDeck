@@ -49,6 +49,7 @@ use crate::terminal_pane::TerminalPane;
 #[derive(Clone)]
 pub(crate) enum PaneDockContent {
     Terminal(Entity<TerminalPane>),
+    Chat(Entity<crate::chat_pane::ChatPane>),
     Editor(Entity<EditorPane>),
     Diff(Entity<DiffPane>),
     DeferredTerminal {
@@ -62,6 +63,7 @@ impl PaneDockContent {
     fn same_entity(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Terminal(left), Self::Terminal(right)) => left == right,
+            (Self::Chat(left), Self::Chat(right)) => left == right,
             (Self::Editor(left), Self::Editor(right)) => left == right,
             (Self::Diff(left), Self::Diff(right)) => left == right,
             (
@@ -90,6 +92,7 @@ impl PaneDockContent {
     fn title(&self, _fallback: &SharedString, cx: &App) -> SharedString {
         match self {
             Self::Terminal(pane) => pane.read(cx).title(),
+            Self::Chat(pane) => pane.read(cx).title(),
             Self::Editor(pane) => pane.read(cx).title(),
             Self::Diff(pane) => pane.read(cx).title(),
             Self::DeferredTerminal { title, .. } => title.clone(),
@@ -796,6 +799,7 @@ impl DockPanePanel {
         let focus_handle = cx.focus_handle().tab_stop(deferred);
         let observed = match &seed.content {
             PaneDockContent::Terminal(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
+            PaneDockContent::Chat(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
             PaneDockContent::Editor(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
             PaneDockContent::Diff(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
             PaneDockContent::DeferredTerminal { .. } | PaneDockContent::Missing(_) => None,
@@ -833,6 +837,13 @@ impl DockPanePanel {
             PaneDragSource::for_panel(PanelId::from(cx.entity().entity_id()), self.pane_id.clone());
         let zoom = PaneZoomControl::new(self.owner.clone(), &self.tab_id, &self.pane_id);
         match &self.content {
+            PaneDockContent::Chat(pane) => {
+                pane.update(cx, |pane,cx| {
+                    pane.drag=Some(source);
+                    pane.zoom=Some(zoom);
+                    cx.notify();
+                });
+            }
             PaneDockContent::Editor(pane) => {
                 pane.update(cx, |pane, cx| {
                     pane.set_pane_drag(Some(source), cx);
@@ -861,6 +872,9 @@ impl DockPanePanel {
     fn set_zoomed_state(&mut self, zoomed: bool, cx: &mut Context<Self>) {
         self.zoomed = zoomed;
         match &self.content {
+            PaneDockContent::Chat(pane) => {
+                pane.update(cx, |pane,cx| {pane.zoomed=zoomed;cx.notify();});
+            }
             PaneDockContent::Editor(pane) => {
                 pane.update(cx, |pane, cx| pane.set_pane_zoomed(zoomed, cx));
             }
@@ -912,6 +926,7 @@ impl PaneDockContent {
     fn observe(&self, cx: &mut Context<DockPanePanel>) -> Option<Subscription> {
         match self {
             Self::Terminal(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
+            Self::Chat(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
             Self::Editor(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
             Self::Diff(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
             Self::DeferredTerminal { .. } | Self::Missing(_) => None,
@@ -1219,7 +1234,13 @@ impl Render for DockPanePanel {
                     .child(pane.clone())
                     .into_any_element()
             }
-            PaneDockContent::Editor(pane) => {
+            PaneDockContent::Editor(_) | PaneDockContent::Diff(_) | PaneDockContent::Chat(_) => {
+                let content=match &self.content {
+                    PaneDockContent::Editor(pane)=>pane.clone().into_any_element(),
+                    PaneDockContent::Diff(pane)=>pane.clone().into_any_element(),
+                    PaneDockContent::Chat(pane)=>pane.clone().into_any_element(),
+                    _=>unreachable!(),
+                };
                 let owner = self.owner.clone();
                 let tab_id = self.tab_id.clone();
                 let pane_id = self.pane_id.clone();
@@ -1231,22 +1252,7 @@ impl Render for DockPanePanel {
                             app.dock_pane_activate(&tab_id, &pane_id, window, cx);
                         });
                     })
-                    .child(pane.clone())
-                    .into_any_element()
-            }
-            PaneDockContent::Diff(pane) => {
-                let owner = self.owner.clone();
-                let tab_id = self.tab_id.clone();
-                let pane_id = self.pane_id.clone();
-                div()
-                    .id(("dock-pane-activate", cx.entity().entity_id()))
-                    .size_full()
-                    .capture_any_mouse_down(move |_, window, cx| {
-                        let _ = owner.update(cx, |app, cx| {
-                            app.dock_pane_activate(&tab_id, &pane_id, window, cx);
-                        });
-                    })
-                    .child(pane.clone())
+                    .child(content)
                     .into_any_element()
             }
             PaneDockContent::DeferredTerminal {

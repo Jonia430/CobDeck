@@ -70,6 +70,7 @@ use gpui_kit::*;
 use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
 
 use crate::backend::{Backend, FsReply};
+use crate::chat_pane::{ChatPane, ChatPaneEvent};
 use crate::connections::{SavedLogin, SavedLoginAuth};
 use crate::diff_pane::{DiffPane, DiffPaneEvent, OpenFind};
 use crate::editor::{EditorEvent, EditorPane, SaveOutcome};
@@ -233,6 +234,7 @@ impl ToolKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cmd {
     NewTab,
+    NewChat,
     CloseTab,
     NextTab,
     PrevTab,
@@ -256,6 +258,7 @@ enum Cmd {
 
 const COMMANDS: &[Cmd] = &[
     Cmd::NewTab,
+    Cmd::NewChat,
     Cmd::CloseTab,
     Cmd::NextTab,
     Cmd::PrevTab,
@@ -307,6 +310,7 @@ impl PaletteGroup {
         match self {
             Self::Terminal => &[
                 Cmd::NewTab,
+                Cmd::NewChat,
                 Cmd::CloseTab,
                 Cmd::NextTab,
                 Cmd::PrevTab,
@@ -348,7 +352,7 @@ fn command_shortcut_action(cmd: Cmd) -> Option<&'static str> {
         Cmd::ToggleSidebar => "toggle_sidebar",
         Cmd::Settings => "settings",
         Cmd::Refresh => "refresh",
-        Cmd::AddWorkspace | Cmd::NewLocalWindow | Cmd::ConnectSsh => return None,
+        Cmd::NewChat | Cmd::AddWorkspace | Cmd::NewLocalWindow | Cmd::ConnectSsh => return None,
     })
 }
 
@@ -359,6 +363,7 @@ fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
         .unwrap_or_default();
     match cmd {
         Cmd::NewTab => (tr("新建终端标签页"), shortcut),
+        Cmd::NewChat => (tr("新建 Agent 对话"), shortcut),
         Cmd::CloseTab => (tr("关闭当前标签页"), shortcut),
         Cmd::NextTab => (tr("下一个标签页"), shortcut),
         Cmd::PrevTab => (tr("上一个标签页"), shortcut),
@@ -588,6 +593,7 @@ fn focused_markdown_editor(window: &Window) -> bool {
 fn command_icon(cmd: Cmd) -> IconName {
     match cmd {
         Cmd::NewTab => IconName::SquareTerminal,
+        Cmd::NewChat => IconName::Bot,
         Cmd::CloseTab => IconName::Close,
         Cmd::NextTab | Cmd::PrevTab => IconName::SquareTerminal,
         Cmd::SplitLeft | Cmd::SplitRight | Cmd::SplitUp | Cmd::SplitDown => IconName::PanelLeft,
@@ -652,6 +658,7 @@ fn palette_command_item(command: Cmd, prefs: &prefs::Prefs) -> CommandItem {
 
 enum PaneKind {
     Terminal(Entity<TerminalPane>),
+    Chat(Entity<ChatPane>),
     Editor(Entity<EditorPane>),
     Diff(Entity<DiffPane>),
 }
@@ -659,6 +666,7 @@ enum PaneKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaneKindTag {
     Terminal,
+    Chat,
     Editor,
     Diff,
 }
@@ -676,7 +684,7 @@ impl PreviewKind {
         match tag {
             PaneKindTag::Editor => Some(Self::File),
             PaneKindTag::Diff => Some(Self::Diff),
-            PaneKindTag::Terminal => None,
+            PaneKindTag::Terminal | PaneKindTag::Chat => None,
         }
     }
 
@@ -697,6 +705,7 @@ impl PaneItem {
     fn title(&self, cx: &App) -> SharedString {
         match &self.kind {
             PaneKind::Terminal(pane) => pane.read(cx).title(),
+            PaneKind::Chat(chat) => chat.read(cx).title(),
             PaneKind::Editor(editor) => editor.read(cx).title(),
             PaneKind::Diff(diff) => diff.read(cx).title(),
         }
@@ -705,6 +714,7 @@ impl PaneItem {
     fn icon(&self) -> IconName {
         match self.kind {
             PaneKind::Terminal(_) => IconName::SquareTerminal,
+            PaneKind::Chat(_) => IconName::Bot,
             PaneKind::Editor(_) => IconName::FileText,
             PaneKind::Diff(_) => IconName::GitBranch,
         }
@@ -713,6 +723,7 @@ impl PaneItem {
     fn kind_tag(&self) -> PaneKindTag {
         match self.kind {
             PaneKind::Terminal(_) => PaneKindTag::Terminal,
+            PaneKind::Chat(_) => PaneKindTag::Chat,
             PaneKind::Editor(_) => PaneKindTag::Editor,
             PaneKind::Diff(_) => PaneKindTag::Diff,
         }
@@ -721,21 +732,37 @@ impl PaneItem {
     fn terminal(&self) -> Option<&Entity<TerminalPane>> {
         match &self.kind {
             PaneKind::Terminal(pane) => Some(pane),
-            PaneKind::Editor(_) | PaneKind::Diff(_) => None,
+            _ => None,
         }
     }
 
-    fn editor(&self) -> Option<&Entity<EditorPane>> {
+    fn chat(&self) -> Option<&Entity<ChatPane>> {
+        match &self.kind {
+            PaneKind::Chat(chat) => Some(chat),
+            _ => None,
+        }
+    }
+
+    fn session_status(&self, cx:&App) -> Option<crate::terminal_pane::PaneStatus> {
+        match &self.kind {
+            PaneKind::Terminal(pane) => Some(pane.read(cx).status()),
+            PaneKind::Chat(chat) => Some(chat.read(cx).status()),
+            _ => None,
+        }
+    }
+
+    fn editor<'a>(&'a self, cx: &'a App) -> Option<&'a Entity<EditorPane>> {
         match &self.kind {
             PaneKind::Editor(editor) => Some(editor),
-            PaneKind::Terminal(_) | PaneKind::Diff(_) => None,
+            PaneKind::Diff(diff) => diff.read(cx).editor(),
+            _ => None,
         }
     }
 
     fn diff(&self) -> Option<&Entity<DiffPane>> {
         match &self.kind {
             PaneKind::Diff(diff) => Some(diff),
-            PaneKind::Terminal(_) | PaneKind::Editor(_) => None,
+            _ => None,
         }
     }
 
@@ -744,7 +771,7 @@ impl PaneItem {
     }
 
     fn is_dirty(&self, cx: &App) -> bool {
-        self.editor()
+        self.editor(cx)
             .is_some_and(|editor| editor.read(cx).is_dirty())
     }
 
@@ -753,7 +780,8 @@ impl PaneItem {
             dirty_files: usize::from(self.is_dirty(cx)),
             running_terminals: usize::from(
                 self.terminal()
-                    .is_some_and(|terminal| terminal.read(cx).has_running_process()),
+                    .is_some_and(|terminal| terminal.read(cx).has_running_process())
+                    || self.chat().is_some_and(|chat| chat.read(cx).running()),
             ),
         }
     }
@@ -3304,6 +3332,8 @@ struct GitFileRow {
 struct GitInfo {
     repo: bool,
     branch: SharedString,
+    upstream: Option<String>,
+    operation: String,
     ahead: u32,
     behind: u32,
     commits: Vec<GitCommit>,
@@ -3318,6 +3348,8 @@ impl Default for GitInfo {
         Self {
             repo: false,
             branch: "—".into(),
+            upstream: None,
+            operation: String::new(),
             ahead: 0,
             behind: 0,
             commits: Vec::new(),
@@ -3334,6 +3366,8 @@ impl GitInfo {
     fn from_status(status: GitStatus, commits: Vec<GitCommit>) -> Self {
         Self {
             repo: true,
+            upstream: status.upstream.clone(),
+            operation: status.operation.label().into(),
             branch: if status.branch.is_empty() {
                 "HEAD".into()
             } else {
@@ -5205,6 +5239,7 @@ async fn unique_copy_destination(
 /// kept so a layout write while the pane is still pending cannot drop its kind
 /// or path and turn the tab into a terminal on the next restore.
 enum PendingRemotePane {
+    Chat(PaneRecord),
     Editor(PaneRecord),
     Diff(PaneRecord),
     Comparison(PaneRecord),
@@ -5213,12 +5248,13 @@ enum PendingRemotePane {
 impl PendingRemotePane {
     fn record(&self) -> &PaneRecord {
         match self {
-            Self::Editor(record) | Self::Diff(record) | Self::Comparison(record) => record,
+            Self::Chat(record) | Self::Editor(record) | Self::Diff(record) | Self::Comparison(record) => record,
         }
     }
 
     fn icon(&self) -> IconName {
         match self {
+            Self::Chat(_) => IconName::Bot,
             Self::Editor(_) => IconName::FileText,
             Self::Diff(_) | Self::Comparison(_) => IconName::GitBranch,
         }
@@ -5347,6 +5383,7 @@ struct Space {
     undo: Vec<FileUndo>,
     /// A commit is in flight; the GIT panel disables its buttons.
     git_committing: bool,
+    git_operation: Option<SharedString>,
     /// The last commit failure, kept until the next successful commit.
     git_message_error: Option<SharedString>,
 }
@@ -5392,6 +5429,7 @@ impl Space {
             search_options: SearchQueryOptions::default(),
             undo: Vec::new(),
             git_committing: false,
+            git_operation: None,
             git_message_error: None,
         })
     }
@@ -5436,6 +5474,7 @@ impl Space {
             search_options: SearchQueryOptions::default(),
             undo: Vec::new(),
             git_committing: false,
+            git_operation: None,
             git_message_error: None,
         }
     }
@@ -6340,6 +6379,9 @@ impl DeleteDialogMode {
 }
 
 pub(crate) mod collaboration;
+mod chat;
+mod review;
+pub(crate) mod repository;
 mod control;
 mod session_tree;
 #[cfg(test)]
@@ -6803,6 +6845,7 @@ impl DeckApp {
                 // The commit itself continues on the old host; its result is
                 // dropped, so the panel must not stay disabled forever.
                 space.git_committing = false;
+                space.git_operation = None;
             }
             let error = self.active_host_error.take();
             self.hosts.insert(
@@ -8356,8 +8399,7 @@ impl DeckApp {
                     .flat_map(|slot| slot.state.spaces.values()),
             )
             .flat_map(|space| space.panes.values())
-            .filter_map(PaneItem::terminal)
-            .filter(|terminal| terminal.read(cx).has_running_process())
+            .filter(|pane| pane.close_risk(cx).running_terminals>0)
             .count()
     }
 
@@ -8368,7 +8410,7 @@ impl DeckApp {
                 space
                     .panes
                     .values()
-                    .filter_map(PaneItem::editor)
+                    .filter_map(|pane| pane.editor(cx))
                     .filter(|editor| editor.read(cx).is_dirty())
                     .map(|editor| editor.read(cx).title()),
             );
@@ -8379,7 +8421,7 @@ impl DeckApp {
                     space
                         .panes
                         .values()
-                        .filter_map(PaneItem::editor)
+                        .filter_map(|pane| pane.editor(cx))
                         .filter(|editor| editor.read(cx).is_dirty())
                         .map(|editor| editor.read(cx).title()),
                 );
@@ -8956,6 +8998,9 @@ impl DeckApp {
                 continue;
             }
             match pending {
+                PendingRemotePane::Chat(record) => {
+                    Self::install_chat(space, ws_id, pane_id, backend.clone(), record.chat, window, cx);
+                }
                 PendingRemotePane::Diff(record) => {
                     let diff = if let Some(revision) = record.commit.clone() {
                         cx.new(|cx| DiffPane::new_commit(backend.clone(), revision, window, cx))
@@ -10057,8 +10102,9 @@ impl DeckApp {
         let editors: Vec<(String, Entity<EditorPane>)> = space
             .panes
             .iter()
+            .filter(|(_, pane)| pane.diff().is_none())
             .filter_map(|(pane_id, pane)| {
-                pane.editor()
+                pane.editor(cx)
                     .map(|editor| (pane_id.clone(), editor.clone()))
             })
             .collect();
@@ -10460,8 +10506,19 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sub = cx.subscribe_in(
-            &editor,
+        let sub = Self::editor_subscription(&editor, window, cx);
+        space.panes.insert(
+            pane_id,
+            PaneItem {
+                kind: PaneKind::Editor(editor),
+                _sub: Some(sub),
+            },
+        );
+    }
+
+    fn editor_subscription(editor: &Entity<EditorPane>, window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe_in(
+            editor,
             window,
             |this, editor, event: &EditorEvent, window, cx| {
                 match event {
@@ -10494,18 +10551,9 @@ impl DeckApp {
                 }
                 cx.notify();
             },
-        );
-        space.panes.insert(
-            pane_id,
-            PaneItem {
-                kind: PaneKind::Editor(editor),
-                _sub: Some(sub),
-            },
-        );
+        )
     }
 
-    /// The diff tab is read-only; the only shell action is its Open file
-    /// button, which routes the diffed path through the normal editor open.
     fn install_diff(
         space: &mut Space,
         pane_id: String,
@@ -10513,24 +10561,11 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sub = cx.subscribe_in(
-            &diff,
-            window,
-            |this, diff, event: &DiffPaneEvent, window, cx| match event {
-                DiffPaneEvent::OpenFile(path) => {
-                    let ws_id = this
-                        .spaces
-                        .iter()
-                        .find(|(_, space)| {
-                            space.panes.values().any(|pane| pane.diff() == Some(&diff))
-                        })
-                        .map(|(id, _)| id.clone());
-                    if let Some(ws_id) = ws_id {
-                        this.open_file(&ws_id, path, window, cx);
-                    }
-                }
-            },
-        );
+        if let Some(editor) = diff.read(cx).editor().cloned() {
+            let sub = Self::editor_subscription(&editor, window, cx);
+            diff.update(cx, |pane,cx| pane.set_editor(editor, sub, cx));
+        }
+        let sub = cx.subscribe_in(&diff, window, Self::on_diff_event);
         space.panes.insert(
             pane_id,
             PaneItem {
@@ -10574,7 +10609,7 @@ impl DeckApp {
                 space.deferred_remote_terminals.insert(pane_id, record);
                 continue;
             }
-            master_record_restore(space, &pane_id, record, remote.clone(), window, cx);
+            master_record_restore(space, workspace_id, &pane_id, record, remote.clone(), window, cx);
         }
         // Older 1.0 builds stored the shell name as the tab title. Treat a
         // single terminal whose saved title still equals that shell name as
@@ -10644,6 +10679,10 @@ impl DeckApp {
                 for pane_id in tab.leaves() {
                     let record = if let Some(pane) = space.panes.get(pane_id) {
                         match &pane.kind {
+                            PaneKind::Chat(chat) => {
+                                let chat=chat.read(cx);
+                                PaneRecord::chat(chat.title().to_string(),chat.record())
+                            }
                             PaneKind::Terminal(terminal) => {
                                 let terminal = terminal.read(cx);
                                 let mut record = PaneRecord::terminal(
@@ -10762,7 +10801,7 @@ impl DeckApp {
                     self.current_space()?
                         .panes
                         .get(pane_id)?
-                        .editor()
+                        .editor(cx)
                         .filter(|editor| editor.read(cx).is_dirty())
                         .cloned()
                 })
@@ -11099,7 +11138,7 @@ impl DeckApp {
         let dirty_editor = self
             .current_space()
             .and_then(|space| space.panes.get(pane_id))
-            .and_then(PaneItem::editor)
+            .and_then(|pane| pane.editor(cx))
             .filter(|editor| editor.read(cx).is_dirty())
             .cloned();
         if let Some(editor) = dirty_editor {
@@ -11182,7 +11221,7 @@ impl DeckApp {
         let dirty_count = space
             .panes
             .values()
-            .filter_map(PaneItem::editor)
+            .filter_map(|pane| pane.editor(cx))
             .filter(|editor| editor.read(cx).is_dirty())
             .count();
         if dirty_count > 0 {
@@ -11316,9 +11355,11 @@ impl DeckApp {
     ) {
         let Some(cwd) = self
             .current_space()
-            .and_then(|space| space.panes.get(pane_id))
-            .and_then(PaneItem::terminal)
-            .map(|terminal| terminal.read(cx).cwd_display())
+            .and_then(|space| {
+                let pane=space.panes.get(pane_id)?;
+                pane.terminal().map(|terminal|terminal.read(cx).cwd_display())
+                    .or_else(||pane.chat().map(|_|space.root_display()))
+            })
         else {
             return;
         };
@@ -11443,7 +11484,7 @@ impl DeckApp {
         if !space.layout.activate_tab(tab_id) || !space.layout.set_active_pane(tab_id, pane_id) {
             return;
         }
-        if let Some(editor) = space.panes.get(pane_id).and_then(PaneItem::editor).cloned() {
+        if let Some(editor) = space.panes.get(pane_id).and_then(|pane| pane.editor(cx)).cloned() {
             editor.update(cx, |pane, cx| pane.check_external(window, cx));
         }
         self.focus_active_tab(window, cx);
@@ -11490,7 +11531,7 @@ impl DeckApp {
             return false;
         };
         let context = remote_pane_context_from(space, &remote, &registry, &workspace_id);
-        master_record_restore(space, pane_id, record, Some(context), window, cx);
+        master_record_restore(space, &workspace_id, pane_id, record, Some(context), window, cx);
         self.reconcile_marks(cx);
         self.persist_layouts(cx);
         cx.notify();
@@ -11579,7 +11620,7 @@ impl DeckApp {
     ) {
         let Some(pane_id) = self.current_space().and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
-                pane.editor()
+                pane.editor(cx)
                     .is_some_and(|open| open.entity_id() == editor.entity_id())
                     .then(|| pane_id.clone())
             })
@@ -11954,7 +11995,7 @@ impl DeckApp {
             return;
         };
         if space.layout.activate_tab(&tab.id) {
-            if let Some(editor) = space.pane_in_tab(&tab).and_then(PaneItem::editor).cloned() {
+            if let Some(editor) = space.pane_in_tab(&tab).and_then(|pane| pane.editor(cx)).cloned() {
                 editor.update(cx, |pane, cx| pane.check_external(window, cx));
             }
             self.focus_active_tab(window, cx);
@@ -12020,6 +12061,7 @@ impl DeckApp {
             return;
         };
         match &pane.kind {
+            PaneKind::Chat(chat) => chat.update(cx,|chat,cx|chat.focus(window,cx)),
             PaneKind::Terminal(terminal) => {
                 terminal.update(cx, |pane, cx| pane.grab_focus(window, cx));
             }
@@ -12040,7 +12082,7 @@ impl DeckApp {
     fn save_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((tab_id, editor)) = self.current_space().and_then(|space| {
             let tab = space.active_tab()?;
-            Some((tab.id.clone(), space.active_pane()?.editor().cloned()))
+            Some((tab.id.clone(), space.active_pane()?.editor(cx).cloned()))
         }) else {
             return false;
         };
@@ -12070,7 +12112,7 @@ impl DeckApp {
                 space
                     .panes
                     .values()
-                    .filter_map(PaneItem::editor)
+                    .filter_map(|pane| pane.editor(cx))
                     .cloned()
                     .collect()
             })
@@ -12085,7 +12127,7 @@ impl DeckApp {
             .spaces
             .values()
             .flat_map(|space| space.panes.values())
-            .filter_map(PaneItem::editor)
+            .filter_map(|pane| pane.editor(cx))
             .cloned()
             .collect();
         for editor in editors {
@@ -12775,7 +12817,7 @@ impl DeckApp {
         let preview_generation = space.preview_open_generation;
         let existing = self.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
-                pane.editor()
+                pane.editor(cx)
                     .filter(|editor| editor.read(cx).path().as_ref() == path)
                     .map(|editor| (pane_id.clone(), editor.clone()))
             })
@@ -12935,7 +12977,7 @@ impl DeckApp {
         let path_label = absolute.to_string();
         let existing = self.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
-                let editor = pane.editor()?;
+                let editor = pane.editor(cx)?;
                 let is_match = {
                     let editor = editor.read(cx);
                     editor.is_external() && editor.path().as_ref() == path_label
@@ -13065,7 +13107,7 @@ impl DeckApp {
         let path_label = path.to_string_lossy().into_owned();
         let existing = self.current_space().and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
-                let editor = pane.editor()?;
+                let editor = pane.editor(cx)?;
                 let is_match = {
                     let editor = editor.read(cx);
                     editor.is_external() && editor.path().as_ref() == path_label
@@ -13907,7 +13949,7 @@ impl DeckApp {
                 space
                     .panes
                     .values()
-                    .filter_map(PaneItem::editor)
+                    .filter_map(|pane| pane.editor(cx))
                     .filter(|editor| {
                         let editor = editor.read(cx);
                         editor.is_dirty() && is_within(editor.path().as_ref(), path)
@@ -14477,7 +14519,7 @@ impl DeckApp {
             .panes
             .iter()
             .filter_map(|(pane_id, pane)| {
-                pane.editor()
+                pane.editor(cx)
                     .map(|editor| (pane_id.clone(), editor.clone()))
             })
             .collect();
@@ -14964,6 +15006,7 @@ impl DeckApp {
                     return;
                 };
                 space.git = server_git_info(status, log);
+                Self::update_chat_git(space,cx);
                 this.refresh_tool_panels(cx);
                 cx.notify();
             });
@@ -15220,7 +15263,7 @@ impl DeckApp {
         if self
             .spaces
             .get(&ws)
-            .is_some_and(|space| space.git_committing)
+            .is_some_and(|space| space.git_committing || space.git_operation.is_some())
         {
             return;
         }
@@ -17588,6 +17631,7 @@ impl DeckApp {
         self.close_overlays(window, cx);
         match cmd {
             Cmd::NewTab => self.new_tab(window, cx),
+            Cmd::NewChat => {self.new_chat(None,window,cx);}
             Cmd::CloseTab => {
                 let index = self
                     .current_space()
@@ -17761,7 +17805,7 @@ impl DeckApp {
                 let Some(editor) = self
                     .current_space()
                     .and_then(Space::active_pane)
-                    .and_then(PaneItem::editor)
+                    .and_then(|pane| pane.editor(cx))
                     .cloned()
                 else {
                     return false;
@@ -17881,10 +17925,13 @@ impl DeckApp {
         let visible = self.visible_pane_ids();
         for (ws_id, space) in &self.spaces {
             for (pane_id, pane) in &space.panes {
+                let shown = ws_id == &active && visible.contains(pane_id);
+                if let Some(chat)=pane.chat(){
+                    chat.update(cx, |chat,_|chat.set_visible(shown));
+                }
                 let Some(terminal) = pane.terminal() else {
                     continue;
                 };
-                let shown = ws_id == &active && visible.contains(pane_id);
                 terminal.update(cx, |pane, cx| pane.set_visible(shown, cx));
                 if shown {
                     terminal.read(cx).mark_seen();
@@ -17931,10 +17978,9 @@ impl DeckApp {
     fn indicator_for<'a>(&self, panes: impl Iterator<Item = &'a PaneItem>, cx: &App) -> Flags {
         let mut flags = Flags::default();
         for pane in panes {
-            let Some(terminal) = pane.terminal() else {
+            let Some(status) = pane.session_status(cx) else {
                 continue;
             };
-            let status = terminal.read(cx).status();
             let has_agent = status.agent.is_some();
             flags.add(
                 has_agent,
@@ -18979,6 +19025,7 @@ fn pending_remote_terminals(space: &Space) -> Vec<Entity<TerminalPane>> {
 
 fn master_record_restore(
     space: &mut Space,
+    workspace_id: &str,
     pane_id: &str,
     record: PaneRecord,
     remote: Option<RemotePaneContext>,
@@ -18986,6 +19033,14 @@ fn master_record_restore(
     cx: &mut Context<DeckApp>,
 ) {
     let show_line_timestamps = record.show_line_timestamps;
+    if record.kind == PersistedPaneKind::Chat {
+        if let Some(backend)=space.backend.clone() {
+            DeckApp::install_chat(space,workspace_id,pane_id.to_owned(),backend,record.chat,window,cx);
+        } else {
+            space.pending_remote_panes.insert(pane_id.to_owned(),PendingRemotePane::Chat(record));
+        }
+        return;
+    }
     if let Some(context) = remote {
         match record.kind {
             PersistedPaneKind::Editor if record.path.is_some() => {
@@ -19394,7 +19449,7 @@ impl Render for DeckApp {
                 let Some(editor) = this
                     .current_space()
                     .and_then(Space::active_pane)
-                    .and_then(PaneItem::editor)
+                    .and_then(|pane| pane.editor(cx))
                     .cloned()
                 else {
                     return;
@@ -21176,6 +21231,86 @@ mod session_pane_zoom_tests {
         });
     }
 
+    #[gpui_kit::test]
+    fn review_editor_saves_stages_and_prepares_a_chat_without_sending(cx: &mut TestAppContext) {
+        use gpui_kit::{ElementId, Modifiers, Point, Pixels};
+        use std::time::{Duration, Instant};
+        fn button(shell: &mut TestShell<'_>, id: impl Into<ElementId>) -> Point<Pixels> {
+            let id = id.into();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                draw_settings(shell);
+                if let Some(center) = shell.cx.update(|window,_| {
+                    gpui_kit::base::test_support::find_all(window,&[],&id).into_iter().next().map(|element|element.bounds().center())
+                }) { return center; }
+                assert!(Instant::now() < deadline, "missing {id:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        let ws = shell.workspace_a.clone();
+        let root = shell._dirs[0].path().to_path_buf();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").current_dir(&root).args(args).output().unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init","--quiet"]);
+        git(&["config","user.name","CobDeck"]);
+        git(&["config","user.email","test@cobdeck.invalid"]);
+        git(&["config","core.autocrlf","false"]);
+        std::fs::write(root.join("example.rs"),"before\n").unwrap();
+        git(&["add","example.rs"]);
+        git(&["commit","--quiet","-m","baseline"]);
+        std::fs::write(root.join("example.rs"),"after\n").unwrap();
+        shell.cx.simulate_resize(gpui_kit::size(gpui_kit::px(1450.),gpui_kit::px(880.)));
+        shell.cx.update(|window,cx|shell.app.update(cx,|app,cx|app.open_diff(&ws,"example.rs",None,false,window,cx)));
+        button(&mut shell,("hunk-stage",0usize));
+        let edit = button(&mut shell, "diff-edit");
+        shell.cx.simulate_click(edit, Modifiers::default());
+        button(&mut shell,"diff-save");
+        shell.cx.simulate_input("changed ");
+        draw_settings(&mut shell);
+        shell.cx.update(|_,cx| {
+            let space = &shell.app.read(cx).spaces[&ws];
+            assert!(space.active_pane().unwrap().is_dirty(cx));
+            assert!(space.preview_diff_tab_id.is_none());
+        });
+        let save = button(&mut shell,"diff-save");
+        shell.cx.simulate_click(save,Modifiers::default());
+        draw_settings(&mut shell);
+        assert_eq!(std::fs::read_to_string(root.join("example.rs")).unwrap(),"changed after\n");
+        let deadline = Instant::now()+Duration::from_secs(10);
+        while !shell.cx.update(|_,cx| {
+            shell.app.read(cx).spaces[&ws].active_pane().unwrap().diff().unwrap().read(cx).patch_contains("changed after")
+        }) {
+            draw_settings(&mut shell);
+            assert!(Instant::now()<deadline,"saving refreshes the diff");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stage = button(&mut shell, ("hunk-stage",0usize));
+        shell.cx.simulate_click(stage,Modifiers::default());
+        let deadline = Instant::now()+Duration::from_secs(10);
+        while git(&["show",":example.rs"]) != "changed after\n" {
+            draw_settings(&mut shell);
+            assert!(Instant::now()<deadline,"hunk added to index");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        shell.cx.update(|window,cx|shell.app.update(cx,|app,cx|app.open_diff(&ws,"example.rs",None,true,window,cx)));
+        button(&mut shell, ("hunk-stage",0usize));
+        let draft = button(&mut shell,"diff-review");
+        shell.cx.simulate_click(draft,Modifiers::default());
+        draw_settings(&mut shell);
+        shell.cx.update(|_,cx| {
+            let space = &shell.app.read(cx).spaces[&ws];
+            let chat = space.active_pane().unwrap().chat().unwrap().read(cx);
+            assert!(chat.draft(cx).contains("example.rs"));
+            assert!(!chat.running());
+            assert!(space.panes.values().any(|p|p.diff().is_some()));
+        });
+    }
+
     fn draw_settings(shell: &mut TestShell<'_>) {
         shell.cx.run_until_parked();
         shell.cx.update(|window, cx| {
@@ -21858,25 +21993,17 @@ impl DeckApp {
             let workspace_row_start = rows.len();
             for (tab_index, tab) in space.layout.tabs.iter().enumerate() {
                 for pane_id in tab.leaves() {
-                    let Some(terminal) = space
-                        .panes
-                        .get(pane_id)
-                        .and_then(PaneItem::terminal)
-                        .cloned()
-                    else {
-                        continue;
-                    };
+                    let Some(pane)=space.panes.get(pane_id) else {continue};
+                    let Some(pane_status)=pane.session_status(cx) else {continue};
                     has_terminal_panes = true;
-                    let pane_status = terminal.read(cx).status();
                     let has_agent = pane_status.agent.is_some();
                     if !sidebar_session_visible(show_terminals, has_agent) {
                         continue;
                     }
-                    let title = sidebar_session_label(
-                        pane_status.agent.as_deref(),
-                        terminal.read(cx).session_title().as_deref(),
-                        terminal.read(cx).title().as_ref(),
-                    );
+                    let title = if let Some(chat)=pane.chat(){chat.read(cx).topic()}else{
+                        let terminal=pane.terminal().unwrap().read(cx);
+                        sidebar_session_label(pane_status.agent.as_deref(),terminal.session_title().as_deref(),terminal.title().as_ref())
+                    };
                     let label = if self.sessions_show_all {
                         SharedString::from(format!("{title}  ·  {workspace_name}"))
                     } else {
@@ -22754,7 +22881,11 @@ impl DeckApp {
                             })),
                     )
                     .suffix(
-                        h_flex().px_2().child(
+                        h_flex().px_2().gap_1().child(
+                            Button::new("v1-new-chat").ghost().xsmall().icon(IconName::Bot)
+                                .tooltip(tr("新建 Agent 对话"))
+                                .on_click(cx.listener(|this,_,window,cx|{this.new_chat(None,window,cx);})),
+                        ).child(
                             Button::new("v1-new-tab")
                                 .ghost()
                                 .xsmall()
@@ -22837,6 +22968,7 @@ impl DeckApp {
                     .unwrap_or_else(|| tr("正在恢复远程文件…").into());
                 let content = match space.panes.get(pane_id).map(|pane| &pane.kind) {
                     Some(PaneKind::Terminal(pane)) => PaneDockContent::Terminal(pane.clone()),
+                    Some(PaneKind::Chat(chat)) => PaneDockContent::Chat(chat.clone()),
                     Some(PaneKind::Editor(pane)) => PaneDockContent::Editor(pane.clone()),
                     Some(PaneKind::Diff(pane)) => PaneDockContent::Diff(pane.clone()),
                     None if space.deferred_remote_terminals.contains_key(pane_id) => {
@@ -23257,6 +23389,9 @@ impl DeckApp {
             files: space.search.content.clone(),
         };
         let git = GitToolData {
+            operation: space.git.operation.clone(),
+            running: space.git_operation.clone(),
+            upstream: space.git.upstream.clone(),
             ws_id: self.active_ws.clone(),
             repo: space.git.repo,
             branch: space.git.branch.clone(),

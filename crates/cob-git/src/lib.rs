@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 use cob_gitcmd::{GitCommand, PathPlatform};
 
+mod review;
+pub use review::GitWorktree;
+
 /// Largest single file the diff viewer handles. A file larger than this is
 /// reported as truncated instead of being loaded into memory; the same limit
 /// caps `git diff` text so the viewer never sees more than one such file.
@@ -517,6 +520,8 @@ impl DiffHunk {
 /// the new side is the index and the working tree respectively.
 #[derive(Clone, Debug)]
 pub struct FileDiff {
+    /// Opaque optimistic concurrency token for this pair of unmodified sources.
+    pub review_id: Option<String>,
     pub path: String,
     pub old_path: String,
     pub staged: bool,
@@ -618,6 +623,7 @@ impl FileDiff {
         truncated: bool,
     ) -> Self {
         let mut diff = Self {
+            review_id: None,
             path: path.to_string(),
             old_path: old_path.to_string(),
             staged,
@@ -674,6 +680,7 @@ impl FileDiff {
         diff.deletions = deletions;
         diff.rows = rows;
         diff.hunks = hunks;
+        diff.review_id = review::review_id(&diff, old, new);
         diff
     }
 
@@ -688,12 +695,14 @@ impl FileDiff {
     ) -> Self {
         let mut diff = Self::build(path, old_path, false, old, new, truncated);
         diff.is_comparison = true;
+        diff.review_id = None;
         diff
     }
 
     /// Recompute the right side after it was edited in the diff editor. The
     /// left side stays the same; only the working-tree text changed.
     pub fn update_working_text(&mut self, text: &str) {
+        self.review_id = None;
         let Some(decoded) = decode_text(text.as_bytes()) else {
             self.binary = true;
             self.rows.clear();

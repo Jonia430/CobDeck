@@ -57,6 +57,7 @@ pub struct TreeRetention {
 #[serde(rename_all = "snake_case")]
 pub enum PaneKind {
     Terminal,
+    Chat,
     Editor,
     Diff,
 }
@@ -80,9 +81,19 @@ impl ServerSessionIdentity {
     }
 }
 
+/// Restoring this reference must not start a process or submit a prompt.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatRecord {
+    pub agent: String,
+    pub history_id: String,
+    pub session: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PaneRecord {
     pub kind: PaneKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ChatRecord>,
     #[serde(default)]
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,9 +129,19 @@ pub struct PaneRecord {
 }
 
 impl PaneRecord {
+    pub fn chat(title: impl Into<String>, chat: ChatRecord) -> Self {
+        Self {
+            kind: PaneKind::Chat,
+            chat: Some(chat),
+            cwd: None,
+            ..Self::terminal(title, "")
+        }
+    }
+
     pub fn terminal(title: impl Into<String>, cwd: impl Into<String>) -> Self {
         Self {
             kind: PaneKind::Terminal,
+            chat: None,
             title: title.into(),
             path: None,
             cwd: Some(cwd.into()),
@@ -159,6 +180,7 @@ impl PaneRecord {
     pub fn editor(title: impl Into<String>, path: impl Into<String>) -> Self {
         Self {
             kind: PaneKind::Editor,
+            chat: None,
             title: title.into(),
             path: Some(path.into()),
             cwd: None,
@@ -175,6 +197,7 @@ impl PaneRecord {
     pub fn external_editor(title: impl Into<String>, path: impl Into<String>) -> Self {
         Self {
             kind: PaneKind::Editor,
+            chat: None,
             title: title.into(),
             path: Some(path.into()),
             cwd: None,
@@ -196,6 +219,7 @@ impl PaneRecord {
     ) -> Self {
         Self {
             kind: PaneKind::Diff,
+            chat: None,
             title: title.into(),
             path: Some(path.into()),
             cwd: None,
@@ -216,6 +240,7 @@ impl PaneRecord {
     ) -> Self {
         Self {
             kind: PaneKind::Diff,
+            chat: None,
             title: title.into(),
             path: Some(right_path.into()),
             cwd: None,
@@ -232,6 +257,7 @@ impl PaneRecord {
     pub fn commit(title: impl Into<String>, revision: impl Into<String>) -> Self {
         Self {
             kind: PaneKind::Diff,
+            chat: None,
             title: title.into(),
             path: None,
             cwd: None,

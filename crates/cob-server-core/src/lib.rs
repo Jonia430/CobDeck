@@ -10,6 +10,7 @@
 //! its own thread and publishes batches into the per-workspace event log.
 
 mod agents;
+pub mod chat;
 mod error;
 mod files;
 pub mod git;
