@@ -61,7 +61,7 @@ server 二进制与桌面客户端版本绑定：
 - 目录和文件只允许当前用户访问，建议目录 `0700`、二进制 `0700` 或 `0755`。
 - server 不能依赖远端预装 Rust 工具链；桌面端内置预编译目标，或按远端 OS/arch 选择对应二进制。
 - 不同版本二进制可以短时间并存，但同一 `~/.cobdeck` 只能有一个活动 server 实例。
-- 升级不在运行中的二进制上原地覆盖，而是上传新文件名、校验、启动新版本，再完成会话/状态交接和旧版本退出。
+- 升级不在运行中的二进制上原地覆盖，而是上传新文件名、校验、优雅停止旧版本、启动新版本并在同一状态目录上恢复持久布局；不迁移旧进程的运行态（见 §3.3）。
 
 ### 3.2 连接与启动流程
 
@@ -75,6 +75,25 @@ server 二进制与桌面客户端版本绑定：
 8. 桌面端关闭 SSH 登录 shell 的临时控制逻辑，后续业务通信统一走 server 协议。
 
 桌面端和 server 的产品版本要求一致；协议本身仍应有独立 `protocol_version`。版本或协议不兼容时明确报错并触发上传/升级，不静默连接旧 server。
+
+### 3.3 升级与状态兼容（2026-12-27 决定）
+
+采用**冷切换（排空重启）**：把换 server 版本定义为一次受控的 daemon 重启，不做 PTY/进程交接，也不允许新旧版本 daemon 同时运行。
+
+状态分两类：
+
+- **持久数据**：`state/sessions/*.json`（工作区与布局，落盘时清空 pane 的 `server_session`）、`state/agents/*.json`（Agent 快照与待处理队列）、工作区真实文件。持久 JSON 增加 `schema_version`，新版本启动时只做前向迁移，不复活旧代 Agent 快照和终端身份。
+- **运行态**：PTY 子进程、VT 屏幕与回滚、事件 seq/generation、watcher 缓存、上传/下载传输会话、连接 token。**升级即丢弃**，不承诺跨 daemon 重启；重启后只剩布局，终端 pane 在 attach 时按需重建新会话。
+
+版本策略：
+
+- `protocol_version` 不同：禁止附着旧 daemon，必须切换。
+- `protocol_version` 相同但产品版本不同：默认也切换，不静默长期连接旧 server；允许把切换推迟到现有会话结束（旧 daemon 保持运行，自己的会话跑完后优雅退出）。推迟期间客户端只按 `capabilities` 使用功能，不假设新版本能力存在。
+- 切换时机：没有存活终端会话（含保留中的分离会话）时自动停旧起新；有存活会话时明确提示将终止的远端终端/Agent 数量，用户确认后切换，或选择推迟。文件与布局不受影响。
+- 受控停止：通过管理员 RPC 或信号让旧 daemon 优雅退出并释放 `state/server.lock`，确认锁释放后再由 `--attach` 拉起新版本。
+- 切换完成后清理旧版本二进制与不属于当前代的 `state/` 残留文件。
+
+桌面端 `session.attach` 得到 `NotFound` 时应按本地 `layouts.json` 里记录的身份在同一 pane 重建会话，不把旧会话身份当作有效状态。
 
 ## 4. 职责边界
 
@@ -227,7 +246,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 ## 9. 主要风险
 
 1. **目标平台分发**：Linux x86_64/aarch64 的 libc 兼容、静态链接、macOS 目标与包体大小。
-2. **升级时的运行中会话**：旧 server 上的 PTY/Agent 如何交接给新版本，需要明确是排空、双版本并存还是只允许空闲升级。
+2. **升级时的运行中会话**：已决（2026-12-27）：冷切换/排空重启，运行态不跨重启，持久数据按 `schema_version` 前向迁移，详见 §3.3。
 3. **安全问题**：上传文件的校验、`~/.cobdeck` 权限、SSH 复用、避免任意远程命令执行面。
 4. **状态一致性**：server 重启、协议断线、重复请求、事件乱序和缓存失效。
 5. **`gix` 与 Git CLI 行为差异**：必须用仓库级兼容测试覆盖 hooks、filters、LFS、submodule 和异常仓库。
@@ -264,6 +283,11 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - 首版技术选型：新增纯协议 crate `cob-control-protocol`（NDJSON 编解码，无 GPUI 依赖；已于第六波 T38 落地，§43：信封/11 个命令 DTO/`AgentStatus`/稳定错误码/纯 std 行编解码，仅依赖 serde/serde_json）+ 桌面端 `apps/desktop/src/control/` 本地控制面（回环 TCP `127.0.0.1:0` + NDJSON、状态目录 discovery 文件、监听在 `crate::runtime::runtime()`，需改 UI 状态的命令经每窗口 GPUI 任务回主线程）；外部入口为同二进制的 `cobdeck ctl` CLI（状态目录管理员 token 仅给外部 CLI，不注入 agent 环境；权限始终围绕 caller pane）。新 pane 注入 `COBDECK_CONTROL_ENDPOINT`/`COBDECK_CONTROL_TOKEN`/`COBDECK_PANE_ID`/`COBDECK_EXE`，不注入 workspace 快照。
    - 推进顺序：共享协议 crate（已完成）→ 桌面本地控制面 → `cobdeck ctl` CLI（MVP）→ tmux 兼容 shim（PATH 前置 + `$TMUX`/`$TMUX_PANE` 翻译 `split-window`/`send-keys`/`capture-pane`/`list-panes` 子集，用于只认 tmux 的官方多 agent 功能）→ skill/指令一键安装 → 远程 pane 控制面（经 `cobdeck-server` 协议扩展）。MCP server（`cobdeck mcp`）不做（2026-12-26 决定）。与 M3 相关但不由 M3 验收口径约束，暂列独立待办。
 9. **长期演进**。命名 Session 与选择器、终端 RPC 命名与版本迁移、独立本地 Server 进程另行排期。首版本地布局仍由桌面保存，本地任务跟随桌面生命周期。
+10. **Server 升级冷切换（§3.3）**
+    - 校验 daemon 版本：`--attach` / 握手路径把 daemon 的 `server_version` 与当前客户端版本比较，区分协议不兼容（禁止附着）与同协议版本不一致（默认升级、可推迟）。
+    - 受控停止：旧 daemon 的管理入口（RPC 或信号）优雅退出并释放 `state/server.lock`，`--attach` 等锁释放后由新版本二进制拉起。
+    - 状态版本化：`state/sessions/*.json` 与 `state/agents/*.json` 增加 `schema_version` 前向迁移；启动时清理旧代 `agents/*` 残留与旧版本二进制。
+    - 桌面端交互：空闲自动切换；有存活终端/Agent 时提示将终止数量并让用户确认或推迟（推迟期间按 `capabilities` 降级）；`session.attach` 返回 `NotFound` 时按 `layouts.json` 身份在同一 pane 重建会话。
 
 ## 11. M0 骨架落地记录（2026-12-18）
 
