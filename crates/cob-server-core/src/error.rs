@@ -2,7 +2,7 @@
 
 use cob_fs::FsError;
 use cob_git::{GitError, GitErrorKind};
-use cob_server_protocol::{ErrorCode, ProtocolError};
+use cob_server_protocol::{ErrorCode, FileRevision, ProtocolError};
 
 /// Failure of a core operation, already classified for the wire protocol.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10,6 +10,7 @@ pub struct CoreError {
     pub code: ErrorCode,
     pub message: String,
     pub retryable: bool,
+    pub file_revision: Option<FileRevision>,
 }
 
 impl CoreError {
@@ -18,6 +19,7 @@ impl CoreError {
             code,
             message: message.into(),
             retryable: false,
+            file_revision: None,
         }
     }
 
@@ -36,6 +38,10 @@ impl CoreError {
 
     pub fn from_fs(error: FsError) -> Self {
         match error {
+            FsError::PermissionDenied(message) => Self::new(ErrorCode::PermissionDenied, message),
+            FsError::NotADirectory(path) => {
+                Self::new(ErrorCode::NotADirectory, format!("not a directory: {path}"))
+            }
             FsError::BadPath(path) => {
                 Self::new(ErrorCode::InvalidParams, format!("invalid path: {path}"))
             }
@@ -57,11 +63,21 @@ impl CoreError {
                 current_etag,
                 mtime,
                 size,
-            } => Self::new(
-                ErrorCode::Conflict,
-                format!("file changed on disk (etag {current_etag}, mtime {mtime}, size {size})"),
-            )
-            .retryable(),
+            } => {
+                let mut error = Self::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "file changed on disk (etag {current_etag}, mtime {mtime}, size {size})"
+                    ),
+                )
+                .retryable();
+                error.file_revision = Some(FileRevision {
+                    current_etag,
+                    mtime,
+                    size,
+                });
+                error
+            }
             FsError::Unsupported(operation) => Self::new(
                 ErrorCode::Unsupported,
                 format!("not supported: {operation}"),
@@ -101,6 +117,7 @@ impl CoreError {
 
     pub fn into_protocol(self) -> ProtocolError {
         let mut error = ProtocolError::new(self.code, self.message);
+        error.file_revision = self.file_revision;
         if self.retryable {
             error = error.retryable();
         }
@@ -186,4 +203,26 @@ fn classify_git_message(message: &str) -> Option<ErrorCode> {
         return Some(ErrorCode::InvalidParams);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localized_io_errors_keep_their_kind_on_the_wire() {
+        use std::io::ErrorKind;
+        for (kind, code) in [
+            (ErrorKind::PermissionDenied, ErrorCode::PermissionDenied),
+            (ErrorKind::ReadOnlyFilesystem, ErrorCode::PermissionDenied),
+            (ErrorKind::NotADirectory, ErrorCode::NotADirectory),
+            (ErrorKind::DirectoryNotEmpty, ErrorCode::NotEmpty),
+            (ErrorKind::AlreadyExists, ErrorCode::AlreadyExists),
+        ] {
+            let error = std::io::Error::new(kind, "操作失败");
+            let wire = CoreError::from_fs(error.into()).into_protocol();
+            assert_eq!(wire.code, code);
+            assert!(wire.file_revision.is_none());
+        }
+    }
 }

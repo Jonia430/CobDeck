@@ -163,6 +163,14 @@ pub struct ServerInfo {
     pub capabilities: Vec<String>,
 }
 
+/// Current on-disk revision when a file write or transfer lost a version check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRevision {
+    pub current_etag: String,
+    pub mtime: u64,
+    pub size: u64,
+}
+
 /// Structured error carried by responses and control errors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolError {
@@ -171,6 +179,8 @@ pub struct ProtocolError {
     /// Whether retrying the same request later can succeed. Absent means no.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retryable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_revision: Option<FileRevision>,
 }
 
 impl ProtocolError {
@@ -179,6 +189,7 @@ impl ProtocolError {
             code,
             message: message.into(),
             retryable: None,
+            file_revision: None,
         }
     }
 

@@ -21,15 +21,22 @@ impl SaveChain {
 enum Command {
     Save(TreeUpdate, SaveChain),
     Refresh,
-    Open(String),
+    Open { id: String, root: String },
     Detach(String),
     Rename(String, String),
     Retention(u32),
 }
 
+enum TreeEvent {
+    Snapshot(SessionSnapshot, bool),
+    Failed(String),
+    OpenFailed { id: String, error: String },
+}
+
 pub(super) struct Tree {
     client: Arc<Client>,
     tx: async_channel::Sender<Command>,
+    initializing: bool,
     pending: Option<String>,
     rows: HashMap<String, WorkspaceSnapshot>,
     days: u32,
@@ -38,6 +45,10 @@ pub(super) struct Tree {
 }
 
 impl Tree {
+    pub(super) fn awaiting(&self, id: &str) -> bool {
+        self.initializing || self.pending.as_deref() == Some(id)
+    }
+
     pub(super) fn retention(&mut self, days: u32) {
         if self.days != days {
             self.days = days;
@@ -84,12 +95,12 @@ impl Tree {
 async fn drive(
     client: Arc<Client>,
     rx: async_channel::Receiver<Command>,
-    out: async_channel::Sender<Result<(SessionSnapshot, bool), String>>,
+    out: async_channel::Sender<TreeEvent>,
 ) -> Result<(), String> {
     let mut events = client.event_receiver().await;
     let first = client.attach_tree().await.map_err(|e| e.to_string())?;
     let mut revision = first.revision;
-    if out.send(Ok((first, true))).await.is_err() {
+    if out.send(TreeEvent::Snapshot(first, true)).await.is_err() {
         return Ok(());
     }
     loop {
@@ -100,7 +111,7 @@ async fn drive(
                     Command::Refresh => {
                         let fresh = client.attach_tree().await.map_err(|e| e.to_string())?;
                         revision = fresh.revision;
-                        if out.send(Ok((fresh, false))).await.is_err() {break}
+                        if out.send(TreeEvent::Snapshot(fresh, false)).await.is_err() {break}
                         continue;
                     }
                     Command::Save(update, chain) => {
@@ -113,13 +124,18 @@ async fn drive(
                     Command::Rename(id,name)=>client.rename_tree_workspace(id,name).await.map(|_|()).map_err(|e|e.to_string()),
                     Command::Detach(id)=>client.detach_workspace(id).await.map(|_|()).map_err(|e|e.to_string()),
                     Command::Retention(days)=>client.set_tree_retention(days).await.map(|_|()).map_err(|e|e.to_string()),
-                    Command::Open(root)=>ServerFs::open(client.clone(),&root).await.map(|_|()).map_err(|e|e.to_string()),
+                    Command::Open { id, root } => {
+                        if let Err(error) = ServerFs::open(client.clone(), &root).await {
+                            let _ = out.send(TreeEvent::OpenFailed { id, error: error.to_string() }).await;
+                        }
+                        continue;
+                    }
                 };
                 if let Err(e)=result {
-                    let _=out.send(Err(e)).await;
+                    let _=out.send(TreeEvent::Failed(e)).await;
                     let fresh=client.attach_tree().await.map_err(|e|e.to_string())?;
                     revision=fresh.revision;
-                    if out.send(Ok((fresh,true))).await.is_err(){break}
+                    if out.send(TreeEvent::Snapshot(fresh, true)).await.is_err(){break}
                 }
             }
             event = events.recv() => {
@@ -127,11 +143,18 @@ async fn drive(
                 if event.topic != TOPIC_TREE_CHANGED || event.seq <= revision {continue}
                 let snapshot = serde_json::from_value(event.payload).map_err(|e|e.to_string())?;
                 revision=event.seq;
-                if out.send(Ok((snapshot,false))).await.is_err(){break}
+                if out.send(TreeEvent::Snapshot(snapshot, false)).await.is_err(){break}
             }
         }
     }
     Ok(())
+}
+
+fn has_unrestorable_panes(space: &Space, cx: &App) -> bool {
+    space
+        .panes
+        .values()
+        .any(|pane| pane.is_dirty(cx) || pane.terminal().is_some_and(|p| p.read(cx).is_plain_ssh()))
 }
 
 impl DeckApp {
@@ -142,9 +165,12 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) -> bool {
         // A Server becoming available must not replay its layout over shells
-        // the user already opened during deployment. Adopt its tree once the
+        // the user opened after a deployment failure. Adopt its tree once the
         // temporary SSH panes have been closed.
-        if self.tree.is_none()
+        if self
+            .tree
+            .as_ref()
+            .is_none_or(|tree| tree.client.is_closed())
             && self.spaces.values().any(|space| {
                 space
                     .panes
@@ -171,9 +197,16 @@ impl DeckApp {
             if tree.rows.get(id).is_some_and(|w| w.attached) {
                 return false;
             }
-            tree.pending = Some(id.to_owned());
+            if tree.awaiting(id) {
+                tree.pending = Some(id.to_owned());
+                return true;
+            }
             if let Some(root) = self.workspaces.get(id).and_then(Workspace::remote_root) {
-                let _ = tree.tx.try_send(Command::Open(root.to_owned()));
+                tree.pending = Some(id.to_owned());
+                let _ = tree.tx.try_send(Command::Open {
+                    id: id.to_owned(),
+                    root: root.to_owned(),
+                });
             }
             return true;
         }
@@ -182,6 +215,7 @@ impl DeckApp {
         self.tree = Some(Tree {
             client: client.clone(),
             tx,
+            initializing: true,
             pending: Some(id.to_owned()),
             rows: HashMap::new(),
             days: 0,
@@ -191,7 +225,7 @@ impl DeckApp {
         let worker = client.clone();
         crate::runtime::runtime().spawn(async move {
             if let Err(e) = drive(worker, rx, out.clone()).await {
-                let _ = out.send(Err(e)).await;
+                let _ = out.send(TreeEvent::Failed(e)).await;
             }
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -208,13 +242,34 @@ impl DeckApp {
                             return false;
                         }
                         match message {
-                            Ok((snapshot, force)) => {
+                            TreeEvent::Snapshot(snapshot, force) => {
                                 app.project_tree(snapshot, initial, force, window, cx);
                                 initial = false;
                             }
-                            Err(error) => {
+                            TreeEvent::OpenFailed { id, error } => {
+                                if let Some(tree) = app.tree.as_mut()
+                                    && tree.pending.as_deref() == Some(&id)
+                                {
+                                    tree.pending = None;
+                                }
+                                app.remote_backend_failed(
+                                    &id,
+                                    RemoteBackendError::Workspace(error.clone().into()),
+                                    cx,
+                                );
+                                window.push_notification(Notification::error(error), cx);
+                            }
+                            TreeEvent::Failed(error) => {
                                 if initial {
                                     app.tree = None;
+                                    // A server without tree support can still serve
+                                    // files and terminals for the active workspace.
+                                    let id = app.active_ws.clone();
+                                    if let Some(root) =
+                                        app.spaces.get(&id).and_then(|s| s.remote_root.clone())
+                                    {
+                                        app.connect_remote_backend(id, root, window, cx);
+                                    }
                                 } else if let Some(tree) = app.tree.as_mut() {
                                     tree.pending = None;
                                 }
@@ -251,6 +306,7 @@ impl DeckApp {
         let mut first = None;
         let empty = snapshot.workspaces.is_empty();
         if initial {
+            tree.initializing = false;
             tree.days = snapshot.idle_days;
             let local = cx.global::<Prefs>().workspace_session_idle_days.max(1);
             if local != prefs::DEFAULT_WORKSPACE_SESSION_IDLE_DAYS {
@@ -289,10 +345,12 @@ impl DeckApp {
             if self
                 .spaces
                 .get(&id)
-                .is_some_and(|s| s.panes.values().any(|p| p.is_dirty(cx)))
+                .is_some_and(|s| has_unrestorable_panes(s, cx))
             {
                 if tree.deferred.insert(id.clone()) {
-                    log::warn!("deferring remote layout for workspace with unsaved editors");
+                    log::warn!(
+                        "deferring remote layout for workspace with unsaved editors or live SSH shells"
+                    );
                     // A quiet server may never push another revision. Fetch its
                     // latest view once the editor has been saved or discarded.
                     let client = tree.client.clone();
@@ -308,7 +366,7 @@ impl DeckApp {
                                 if app
                                     .spaces
                                     .get(&id)
-                                    .is_some_and(|s| s.panes.values().any(|p| p.is_dirty(cx)))
+                                    .is_some_and(|s| has_unrestorable_panes(s, cx))
                                 {
                                     return true;
                                 }

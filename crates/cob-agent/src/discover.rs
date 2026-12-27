@@ -131,7 +131,7 @@ fn probe_version(path: &Path) -> Probe {
         if is_windows_script {
             command
                 .args(["/d", "/s", "/c"])
-                .raw_arg(format!("\"{}\" --version", path.display()));
+                .raw_arg(format!("\"\"{}\" --version\"", path.display()));
         } else {
             command.arg("--version");
         }
@@ -411,25 +411,20 @@ pub fn find_executable(bin: &str, options: &DiscoveryOptions<'_>) -> Option<Path
         if !seen.insert(dir.clone()) {
             continue;
         }
-        if let Some(path) = executable_candidate(&dir.join(bin)) {
+        if let Some(path) = direct_candidates(&dir.join(bin))
+            .into_iter()
+            .find_map(|candidate| executable_candidate(&candidate))
+        {
             return Some(path);
-        }
-        if cfg!(windows) && !has_extension(bin) {
-            for ext in pathext() {
-                let candidate = dir.join(format!("{bin}{ext}"));
-                if let Some(path) = executable_candidate(&candidate) {
-                    return Some(path);
-                }
-            }
         }
     }
     None
 }
 
-/// Candidates for an explicit path: the path itself, then — on Windows — the
-/// same name with every `PATHEXT` suffix when it has no extension of its own.
+/// npm installs an extensionless POSIX shell shim beside its Windows .cmd
+/// launcher. Prefer the launchers in PATHEXT order in the same directory.
 fn direct_candidates(path: &Path) -> Vec<PathBuf> {
-    let mut candidates = vec![path.to_path_buf()];
+    let mut candidates = Vec::new();
     if cfg!(windows) && path.extension().is_none() {
         for ext in pathext() {
             let mut name = path.as_os_str().to_owned();
@@ -437,6 +432,7 @@ fn direct_candidates(path: &Path) -> Vec<PathBuf> {
             candidates.push(PathBuf::from(name));
         }
     }
+    candidates.push(path.to_path_buf());
     candidates
 }
 
@@ -452,13 +448,19 @@ fn executable_candidate(path: &Path) -> Option<PathBuf> {
             return None;
         }
     }
+    // cmd.exe cannot run the verbatim \\?\ drive paths returned by
+    // canonicalize. Keep a normal absolute path for batch launchers.
+    #[cfg(windows)]
+    if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+    {
+        return std::path::absolute(path).ok();
+    }
     std::fs::canonicalize(path)
         .ok()
         .or_else(|| Some(path.to_path_buf()))
-}
-
-fn has_extension(bin: &str) -> bool {
-    Path::new(bin).extension().is_some()
 }
 
 fn pathext() -> Vec<String> {
@@ -568,7 +570,16 @@ mod tests {
             project_root: None,
             extra_path: None,
         };
+        std::fs::write(dir.join("cobdeck-fake-agent"), "#!/bin/sh\n").unwrap();
         let found = find_executable(dir.join("cobdeck-fake-agent").to_str().unwrap(), &options);
+        let via_path = find_executable(
+            "cobdeck-fake-agent",
+            &DiscoveryOptions {
+                project_root: Some(&dir),
+                extra_path: None,
+            },
+        );
+        assert_eq!(via_path, found);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             found.map(|path| path.file_name().unwrap().to_string_lossy().to_uppercase()),
@@ -580,7 +591,7 @@ mod tests {
     #[test]
     fn version_probe_runs_cmd_shims_through_cmd_exe() {
         let dir = std::env::current_dir().unwrap().join(format!(
-            "target-version-shim-test-{}-{}",
+            "target version shim test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -591,7 +602,7 @@ mod tests {
         let script = dir.join("agent.cmd");
         std::fs::write(&script, "@echo off\r\necho agent 2.3.4\r\n").unwrap();
         assert!(matches!(
-            probe_version(&script),
+            probe_version(&executable_candidate(&script).unwrap()),
             Probe::Version(ref value) if value.contains("2.3.4")
         ));
         let _ = std::fs::remove_dir_all(&dir);

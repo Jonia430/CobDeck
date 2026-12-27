@@ -44,7 +44,7 @@ if [[ $target == *linux* ]]; then
     exit 1
   fi
 fi
-cargo test --locked -p cobdeck-server --target "$target" --test session_lifecycle
+cargo test --locked -p cobdeck-server --target "$target" --test session_lifecycle --test transport
 out="$CARGO_TARGET_DIR/server-assets/$target"
 mkdir -p "$out"
 cp "$binary" "$out/cobdeck-server"

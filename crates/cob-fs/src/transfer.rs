@@ -240,7 +240,7 @@ impl FileUpload {
         file.sync_all()?;
         drop(file);
 
-        let existing = fs::symlink_metadata(&self.target).ok();
+        let existing = crate::existing_entry(&self.target)?;
         if let Some(metadata) = existing.as_ref()
             && metadata.is_dir()
         {
@@ -341,7 +341,7 @@ impl LocalFs {
         declared_size: Option<u64>,
     ) -> Result<FileUpload, FsError> {
         let (path, target) = self.resolve_parent(relative)?;
-        let existing = fs::symlink_metadata(&target).ok();
+        let existing = crate::existing_entry(&target)?;
         if let Some(metadata) = existing.as_ref()
             && metadata.is_dir()
         {

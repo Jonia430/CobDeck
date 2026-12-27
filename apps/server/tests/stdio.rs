@@ -527,7 +527,14 @@ async fn chunked_file_transfer_over_stdio() {
         .upload_bytes(&info.id, "blob.bin", b"replacement", Some("stale"), false)
         .await;
     match stale {
-        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::Conflict),
+        Err(ClientError::Protocol(error)) => {
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert_eq!(error.retryable, Some(true));
+            let revision = error.file_revision.expect("current revision");
+            assert_eq!(revision.current_etag, written.etag);
+            assert_eq!(revision.mtime, written.mtime);
+            assert_eq!(revision.size, written.size);
+        }
         other => panic!("expected conflict, got {other:?}"),
     }
     assert_eq!(std::fs::read(workspace.join("blob.bin")).unwrap(), payload);

@@ -256,7 +256,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 按开发会话接手任务、查看依赖和验收条件，请看[Server 开发会话安排](SERVER-WORK-SESSIONS.md)。本节保留范围定义，实际落地记录从 §56 继续追加。
 
-截至 2026-12-25，M0、M1 已收口。M2、M3 的代码已落地。M4 默认 Session 和本地进程内 host 已接入，实施范围见 §53–§55。接口和界面索引见 [Server API](SERVER-API.md) 与 [UI 交互](UI-INTERACTION.md)。
+截至 2026-12-27，M0–M3 的代码已落地。M4 默认 Session 和本地进程内 host 已接入，实施范围见 §53–§55。A–G 已落地，H 已完成设计评估。V1–V4 的实测结果和剩余环境见 §65。接口和界面索引见 [Server API](SERVER-API.md) 与 [UI 交互](UI-INTERACTION.md)。
 
 1. **部署验收**。在 Linux musl 和 macOS 的 x86_64、aarch64 runner 执行 Server assets 工作流，验证四份产物、打包、真实 SSH 安装、权限、升级和失败重试。仅首次部署或替换不兼容版本时需要本地资产。
 2. **M2 与默认 Session 实机验收**。真实桌面和 SSH 主机用编号输出验证断线重连、重启桌面、跨窗口布局冲突、分离重开、多工作区隔离、过期回收及 daemon 空转退出。daemon 重启只恢复布局。
@@ -267,12 +267,12 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - 上传/下载进度节流间隔、进度日志配额与生命周期日志配额均已通过 `Core` 构造器与 server CLI 开关可调（§32、§33）。文件事件回放软配额见 §56。
 6. **长操作与 Files 语义**
    - `files.search`/`files.find` 与服务端只读 Git 查询（`git.status`/`diff`/`log`/`show`/`branches`）已在后台线程执行并支持取消响应（§35、§36），并已有 stdio 端到端覆盖（§37）；Git 查询支持协作取消，详见 §58。`Cancel` 帧先于对应 `Request` 帧的预取消不属于协议语义，会被当作未知 id no-op（`discard_early`）。
-   - 更细分的文件/权限/冲突错误码按需补齐。
+   - 文件权限、非目录和结构化版本冲突错误已补齐，见 §65。
 7. **Git 深化**
    - `diff`/`log`/`branches` 已切到 gix 主路径并保留系统 Git fallback（§31），filters/LFS pointer/submodule/异常仓库/等时间戳排序等兼容测试与差异修复已完成（§33）；后续扩展到 hooks、真实 LFS 进程与更复杂仓库布局。
-   - 接入 merge/rebase/cherry-pick/abort/continue/resolve 等复杂写操作。
-   - push 的凭据交互、超时与进度流建模。
-8. **Agent 控制面与多 agent 协作（协议见 §43，本地发现、身份和查询见 §62，协作命令由 G 跟进）**
+   - merge、rebase、cherry-pick 及冲突处理已接入服务端，见 §61。
+   - push 已支持主机凭据、超时及进度查询，见 §60。
+8. **Agent 控制面与多 agent 协作（协议见 §43，本地发现、身份和查询见 §62，协作命令见 §63）**
    - 目标：让 CobDeck 内的 agent 能自动发现并操作 CobDeck 及同 workspace 的其他 agent——自己开 tab/分屏、启动子 agent、注入输入、读取屏幕、等待子 agent 空闲/退出、把焦点拉回自身，实现类似 tmux 的多 agent 协作，而不依赖外部 tmux。
    - 身份与自省：调用方以稳定 `pane_id` + 每 pane 独立的 capability token 识别（token 随终端启动环境注入）；tab/workspace 归属每次由布局实时反查，不依赖启动时环境变量快照。`whoami` 返回调用方 pane、当前 tab、workspace、cwd、agent 状态、host 等；`list` 的只读范围为 **B 档：仅调用方所在 workspace 内的全部 tab/pane 元数据**（id、标题、cwd、agent 状态、是否自己创建、是否可控制），不跨 workspace、不跨 host。
    - 布局与命名：`split` 在目标 pane（默认自身，可 `--pane`）所在 tab 内拆分（row/column，支持 `--cwd`/`--cmd`/`--title`/`--ratio`/`--no-focus`）；`new-tab` 在调用方所在 workspace 新建 tab（支持标题/cwd/命令/`--no-focus`）；`rename-pane` 改 `custom_title`；`rename-tab` 允许改自己创建的 tab，也允许改自己当前所在的 tab（不限定原为默认编号标题）。`send`/`capture`/`kill`/`rename-pane`/`split`/`focus` 仍限于自身 + 自己创建的 pane。
@@ -281,7 +281,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - Agent 状态：`whoami`/`list` 直接读取 `SessionHandle::meta()` 的归一化状态（`SessionStatus`：Starting/Unknown/Working/Thinking/Waiting/Blocked/Idle/Exited/Error）及 agent id/name/version、task、exit_code；不新建 agent 上报协议（上游 OSC 7501 Program Status Protocol rev 0.4 属后续，控制面不等它）。`wait --agent-idle` 要求 `meta.agent.is_some()`，并先观察到离开 Idle 再回到 Idle，避免 send 后立即误返回；普通 shell 报错并提示改用 `--exit`/`--pattern`。
    - 明确不暴露：工作区创建/删除/重命名/切换 active、改 workspace root/tag；跨 workspace/window 移动 tab/pane；host 切换与连接管理；设置、文件写、git 写；远程 pane（SSH/server）首版返回 `unsupported`；抢 OS 窗口焦点。
    - 首版技术选型：新增纯协议 crate `cob-control-protocol`（NDJSON 编解码，无 GPUI 依赖；已于第六波 T38 落地，§43：信封/11 个命令 DTO/`AgentStatus`/稳定错误码/纯 std 行编解码，仅依赖 serde/serde_json）+ 桌面端 `apps/desktop/src/control/` 本地控制面（回环 TCP `127.0.0.1:0` + NDJSON、状态目录 discovery 文件、监听在 `crate::runtime::runtime()`，需改 UI 状态的命令经每窗口 GPUI 任务回主线程）；外部入口为同二进制的 `cobdeck ctl` CLI（状态目录管理员 token 仅给外部 CLI，不注入 agent 环境；权限始终围绕 caller pane）。新 pane 注入 `COBDECK_CONTROL_ENDPOINT`/`COBDECK_CONTROL_TOKEN`/`COBDECK_PANE_ID`/`COBDECK_EXE`，不注入 workspace 快照。
-   - 推进顺序：共享协议 crate（已完成）→ 桌面本地控制面 → `cobdeck ctl` CLI（MVP）→ tmux 兼容 shim（PATH 前置 + `$TMUX`/`$TMUX_PANE` 翻译 `split-window`/`send-keys`/`capture-pane`/`list-panes` 子集，用于只认 tmux 的官方多 agent 功能）→ skill/指令一键安装 → 远程 pane 控制面（经 `cobdeck-server` 协议扩展）。MCP server（`cobdeck mcp`）不做（2026-12-26 决定）。与 M3 相关但不由 M3 验收口径约束，暂列独立待办。
+   - 已提供共享协议、桌面本地控制面和 `cobdeck ctl`。tmux 兼容、技能安装和远程控制授权按 §64 独立评估。MCP server 不在本轮范围。
 9. **长期演进**。命名 Session 与选择器、终端 RPC 命名与版本迁移、独立本地 Server 进程另行排期。首版本地布局仍由桌面保存，本地任务跟随桌面生命周期。
 10. **Server 升级冷切换（§3.3）**
     - 校验 daemon 版本：`--attach` / 握手路径把 daemon 的 `server_version` 与当前客户端版本比较，区分协议不兼容（禁止附着）与同协议版本不一致（默认升级、可推迟）。
@@ -1744,3 +1744,29 @@ cobdeck-server（每 Linux 用户一个 daemon，~/.cobdeck，单实例锁）
 ### 验证和交接
 
 本轮复跑 cargo test -p cob-control-protocol -p cob-control-cli --offline --quiet，协议 22 项、CLI 6 项全部通过。git diff --check -- docs 通过。桌面集成结果见 §63，本轮未重跑。H 仅更新 docs/COBDECK-SERVER-PLAN.md 和 docs/SERVER-WORK-SESSIONS.md，未提交。各平台真实 Agent、tmux 适配、安装及远端授权均未实测。下一项建议 V3，其他 V1–V4 验收可独立推进。
+
+## 65. M4 与 V1–V4 验收（2026-12-27）
+
+本轮以 `dc3c25e` 为基线，改动未提交。A–G 和 H 的评估记录已随 `ec609d6`、`3dc6554` 落地。保留 §10 第 9 项和 §64 的后续范围。
+
+### 实现与结果
+
+- **M4**。桌面 `app.rs`、`app/session_tree.rs`、`terminal_pane.rs` 先等待部署，首次获取客户端后先订阅 `tree.attach`，再按布局打开工作区和附着可见终端。部署或握手失败时由 `cob-server-bootstrap` 打开普通 SSH 终端。重试不会替换已有 SSH 窗格。工作区权限错误只显示错误并允许重试。文件、搜索和 Git 仍经 Server。脚本检查桌面不直接调用 SSH 操作。
+- **V1**。启动和探测隔离登录输出，启动标记有 64 KiB 和 15 秒限制。SFTP 关闭完成后检查暂存程序的 SHA-256 和 `--info`，原子安装后复核摘要。两份 Linux musl 发布程序在 Windows 交叉构建，核对 ELF 架构、无 INTERP 和 SHA-256。Linux x86_64 专用 SSH 主机验证了目录不可写、重试、首次部署、兼容复用和不兼容替换。无换行登录输出有模拟 SSH 覆盖。四目标工作流扩展了触发路径和 daemon 测试，打包前检查文件头和摘要。
+- **V2**。真实 SSH 客户端检查旧 revision 冲突、断线期间的有序编号输出、工作区隔离、分离重开和空转退出。两个 GPUI 测试窗口通过独立登录共享同一 PTY，验证输出及标签同步，双方关窗后用空白状态重开仍恢复相同 ID。daemon 重启只保留布局，不保留旧终端 ID。
+- **V3**。`cob-agent` 修正 Windows npm 的命令后缀优先级、批处理路径和引号。Windows 上 Codex 0.180.0 和 Claude Code 2.1.358 均已识别，启动时状态为 Idle，未观察到 OSC。Linux Claude Code 2.1.347 上报 Blocked 和一条 OSC 7501 记录，新客户端读回状态并以 Escape 响应待处理交互，`agent.seen` 后检查未读为假。另用独立脚本在真实 PTY 上逐字节核对 7501 查询应答。空闲观察窗口内 daemon 3 秒消耗 1 个时钟节拍，时钟频率 100 Hz，约占单核 0.33%。这是进程整体短时样本，不足以拆分屏幕采样开销，P2 保持现有频率。
+- **V4**。`cob-fs`、`cob-server-core`、`cob-server-protocol` 与桌面 `server_backend.rs` 传递权限、非目录和版本冲突详情。Linux 实测回收站不可用时保留原件，可用时删除、同名恢复拒绝和撤销均通过。修复 daemon 的短空转 TTL 误删仍有效的传输记录，重启后按原 ID 完成上传和下载并核对内容。工作区显式关闭或分离过期仍清理记录。
+
+### 复验
+
+在 Windows GNU 项目环境中加载 `scripts/env.ps1`，将临时目录和 `COBDECK_STATE_DIR` 指向 `target` 下独立目录。全工作区 `cargo test --workspace --offline --locked --no-fail-fast -- --test-threads=3` 通过 1587 项，失败 0 项，按配置忽略 12 项。实机用例单独运行。`cargo fmt --all -- --check`、`scripts/check-layers.ps1`、`scripts/test-server-assets.ps1` 和 `git diff --check` 均通过。
+
+实机用例默认忽略。SSH 测试通过运行环境传入 `COBDECK_REAL_SSH_HOST`、`COBDECK_REAL_SSH_USER`、`COBDECK_REAL_SSH_PASSWORD`、`COBDECK_REAL_SSH_KNOWN_HOSTS` 和 `COBDECK_REAL_SSH_BINARY`。端口变量为 `COBDECK_REAL_SSH_PORT`，默认 22。使用专用 Linux 非 root 账户、已验证的主机密钥文件和本地匹配的 Server 二进制。需要 `mktemp` 和 `flock`。只在新建的隔离目录部署，等待测试 daemon 释放锁后清理该目录。设置 `COBDECK_REAL_SSH_CLAUDE=1` 才启动远端 Claude，测试只对当前交互发送 Escape。单独设置 `COBDECK_TEST_AGENT` 为已安装的本机 CLI 名称以运行本地用例。
+
+```sh
+cargo test --locked -p cobdeck-server --test ssh_attach -- --ignored --exact isolated_ssh_acceptance --nocapture
+cargo test --locked -p cobdeck --bin cobdeck -- --ignored --exact app::ssh_acceptance::isolated_ssh_windows --nocapture
+cargo test --locked -p cobdeck-server --test session -- --ignored --exact installed_agent_discovery_and_attribution --nocapture
+```
+
+未验证 Linux aarch64 原生运行、macOS 两个目标、Windows 四目标发布包及原生桌面进程完整重启。OpenCode 未安装。未向真实 Agent 提交任务，完成后由未读转已读仍由状态机和终端测试覆盖。

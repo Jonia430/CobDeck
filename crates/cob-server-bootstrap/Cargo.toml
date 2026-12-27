@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 cob-brand.workspace = true
 cob-server-protocol.workspace = true
@@ -13,5 +16,4 @@ cob-ssh.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
-russh-sftp = "2.4"
 uuid.workspace = true

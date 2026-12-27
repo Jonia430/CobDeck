@@ -8,10 +8,20 @@ on:
       - '.github/workflows/server-assets.yml'
       - 'scripts/build-server.sh'
       - 'scripts/verify-server-assets.ps1'
+      - 'scripts/test-server-assets.ps1'
       - 'scripts/build.ps1'
       - 'scripts/installer.ps1'
       - 'installer/cobdeck.iss'
-      - 'crates/cob-term-core/build.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'apps/server/**'
+      - 'crates/cob-server-*/**'
+      - 'crates/cob-agent/**'
+      - 'crates/cob-fs/**'
+      - 'crates/cob-git/**'
+      - 'crates/cob-session/**'
+      - 'crates/cob-ssh/**'
+      - 'crates/cob-term-core/**'
 
 permissions:
   contents: read
@@ -57,6 +67,7 @@ jobs:
           pattern: server-*
           merge-multiple: true
           path: target/server-assets
+      - run: ./scripts/test-server-assets.ps1
       - run: ./scripts/verify-server-assets.ps1 target/server-assets
       - uses: actions/upload-artifact@v4
         with:

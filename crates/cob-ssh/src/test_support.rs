@@ -29,6 +29,29 @@ use crate::{
     connect_session,
 };
 
+/// Dedicated SSH credentials for opt-in acceptance tests only.
+/// A verified host-key file is mandatory and unknown keys are always rejected.
+pub fn real_config() -> anyhow::Result<crate::SshConfig> {
+    use std::env::var;
+    Ok(crate::SshConfig {
+        host: var("COBDECK_REAL_SSH_HOST")?,
+        port: var("COBDECK_REAL_SSH_PORT")
+            .unwrap_or_else(|_| "22".into())
+            .parse()?,
+        user: var("COBDECK_REAL_SSH_USER")?,
+        auth: crate::SshAuth::Password(var("COBDECK_REAL_SSH_PASSWORD")?.into()),
+        cols: 120,
+        rows: 32,
+        scrollback: 10000,
+        accept_unknown_host_key: false,
+        known_hosts_path: Some(var("COBDECK_REAL_SSH_KNOWN_HOSTS")?.into()),
+        known_hosts_fallback_path: None,
+        inactivity_timeout: None,
+        max_transports: crate::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: crate::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
+    })
+}
+
 struct TestRng(u64);
 
 impl TryRng for TestRng {
@@ -77,6 +100,7 @@ struct Counters {
 struct ExecProgram {
     program: PathBuf,
     args: Vec<String>,
+    preamble: Vec<u8>,
 }
 
 struct TestServer {
@@ -292,6 +316,9 @@ impl ServerHandler for TestHandler {
                 }
             };
             session.channel_success(channel)?;
+            if !spec.preamble.is_empty() {
+                session.data(channel, spec.preamble)?;
+            }
             let stdin = child.stdin.take();
             let stdout = child.stdout.take();
             let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -381,7 +408,11 @@ impl ServerHandler for TestHandler {
     ) -> Result<(), Self::Error> {
         self.exec_inputs.remove(&channel);
         if let Some(script) = self.scripts.remove(&channel) {
-            let home_probe = script == b"pwd -P\n";
+            let framed = script == b"printf %s COBDECK_OUTPUT_V1:\npwd -P\n";
+            if framed {
+                session.data(channel, b"login banner\r\nCOBDECK_OUTPUT_V1:".to_vec())?;
+            }
+            let home_probe = framed || script == b"pwd -P\n";
             if home_probe {
                 session.data(channel, b"/srv/work\n".to_vec())?;
             }
@@ -553,7 +584,18 @@ impl TestSshServer {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ExecProgram {
             program: program.into(),
             args,
+            preamble: Vec::new(),
         });
+    }
+
+    /// Simulate bytes emitted by the SSH login shell before the exec program.
+    pub fn set_exec_preamble(&self, bytes: &[u8]) {
+        self.exec_program
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("set exec program first")
+            .preamble = bytes.to_vec();
     }
 
     /// Stop accepting connections and disconnect every client.

@@ -97,6 +97,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+cob-server-bootstrap = { workspace = true, features = ["test-support"] }
 cob-ssh = { workspace = true, features = ["test-support"] }
 gpui-kit = { version = "1.1", default-features = false, features = [
     "test-support",

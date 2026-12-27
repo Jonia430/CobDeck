@@ -12,9 +12,16 @@ use std::fmt;
 use cob_brand::{HIDDEN_DIR, SLUG};
 use cob_server_protocol::{PROTOCOL_VERSION, ServerInfo};
 use cob_ssh::SshControl;
-use russh_sftp::protocol::FileAttributes;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[cfg(feature = "test-support")]
+pub mod test_support;
+
+// Login startup files can write arbitrary bytes before /bin/sh runs, even
+// without a newline. Frame the *start* of our output, never the protocol.
+const START_MARKER: &str = "COBDECK_OUTPUT_V1:";
+const START_SCRIPT: &str = "printf %s COBDECK_OUTPUT_V1:";
 
 /// Command timeout for server bootstrap probes and installs.
 const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -102,6 +109,30 @@ impl<'a> SshServerTransport<'a> {
         Self { control }
     }
 
+    /// Open a non-resumable terminal after workspace bootstrap fails. Keep
+    /// shell syntax and SSH channel setup out of the desktop pane lifecycle.
+    pub async fn fallback_terminal(
+        &self,
+        config: &cob_ssh::SshConfig,
+        start_dir: Option<&str>,
+    ) -> Result<cob_ssh::SshSession, BootstrapError> {
+        let shell = self
+            .control
+            .open_shell(config)
+            .await
+            .map_err(|error| BootstrapError::Remote(format!("{error:#}")))?;
+        if let Some(dir) = start_dir.filter(|dir| {
+            // A login shell might be csh. Its history expansion is active
+            // inside single quotes, so leave such paths at the login home.
+            dir.starts_with('/') && !dir.contains('!') && !dir.chars().any(char::is_control)
+        }) {
+            shell
+                .terminal
+                .write(format!("cd {}\r", shell_quote(dir)).into_bytes());
+        }
+        Ok(shell)
+    }
+
     /// Resolve the login directory for deployment before host.info is available.
     /// Workspace operations use the connected Server after this step.
     pub async fn deployment_home(&self) -> Result<String, BootstrapError> {
@@ -124,12 +155,17 @@ impl ServerTransport for SshServerTransport<'_> {
             .control
             .exec_with_stdin(
                 &format!("{DEPLOYMENT_SHELL} -s"),
-                format!("{command}\n").as_bytes(),
+                format!("{START_SCRIPT}\n{command}\n").as_bytes(),
                 EXEC_TIMEOUT,
                 EXEC_MAX_OUTPUT,
             )
             .await
             .map_err(|error| BootstrapError::Remote(error.to_string()))?;
+        if output.truncated {
+            return Err(BootstrapError::Remote(
+                "deployment output exceeded limit".into(),
+            ));
+        }
         if output.timed_out {
             return Err(BootstrapError::Remote(format!(
                 "remote command timed out: {command}"
@@ -139,9 +175,19 @@ impl ServerTransport for SshServerTransport<'_> {
             && !output.rejected
             && !output.cancelled
             && !output.timed_out;
+        let stdout = output.stdout_text();
+        let stdout = match stdout.split_once(START_MARKER) {
+            Some((_, body)) => body.to_owned(),
+            None if !success => String::new(),
+            None => {
+                return Err(BootstrapError::Remote(
+                    "deployment output marker missing".into(),
+                ));
+            }
+        };
         Ok(CommandOutput {
             success,
-            stdout: output.stdout_text(),
+            stdout,
             stderr: output.stderr_text(),
         })
     }
@@ -162,19 +208,11 @@ impl ServerTransport for SshServerTransport<'_> {
         file.flush()
             .await
             .map_err(|error| BootstrapError::Remote(format!("flush {path}: {error}")))?;
-        drop(file);
-        // Best effort: the finalize command also chmods before renaming, so a
-        // server that denies SETSTAT does not fail the install.
-        let _ = sftp
-            .set_metadata(
-                path,
-                FileAttributes {
-                    permissions: Some(0o700),
-                    ..FileAttributes::default()
-                },
-            )
-            .await;
-        Ok(())
+        // Wait for CLOSE before trying to execute the staging file. Dropping
+        // the SFTP handle only schedules a close and can race with --info.
+        file.shutdown()
+            .await
+            .map_err(|error| BootstrapError::Remote(format!("close {path}: {error}")))
     }
 }
 
@@ -321,8 +359,9 @@ pub fn remote_hash_command(path: &str) -> String {
 
 pub fn finalize_upload_command(temp_path: &str, final_path: &str) -> String {
     format!(
-        "chmod 700 {} && mv -f {} {}",
+        "chmod 700 {} && [ ! -d {} ] && mv -f {} {}",
         shell_quote(temp_path),
+        shell_quote(final_path),
         shell_quote(temp_path),
         shell_quote(final_path)
     )
@@ -383,11 +422,20 @@ pub fn launch_stdio_command_with_ttl(
     state_root: &str,
     session_idle_ttl_secs: Option<u64>,
 ) -> String {
+    launch_command(binary_path, state_root, session_idle_ttl_secs, "")
+}
+
+fn launch_command(
+    binary_path: &str,
+    state_root: &str,
+    session_idle_ttl_secs: Option<u64>,
+    prefix: &str,
+) -> String {
     let ttl = session_idle_ttl_secs
         .map(|secs| format!(" --session-idle-ttl-seconds {secs}"))
         .unwrap_or_default();
     attach_command(
-        &format!(r#"exec "$1" --attach --state-dir "$2"{ttl}"#),
+        &format!(r#"{prefix}exec "$1" --attach --state-dir "$2"{ttl}"#),
         &[binary_path, state_root],
     )
 }
@@ -424,13 +472,38 @@ pub async fn open_stdio_stream_with_ttl(
     install: &ServerInstall,
     session_idle_ttl_secs: Option<u64>,
 ) -> Result<cob_ssh::ExecStream, BootstrapError> {
-    control
-        .open_exec_stream(
-            &install.launch_stdio_command_with_ttl(session_idle_ttl_secs),
-            LAUNCH_STREAM_TIMEOUT,
-        )
+    let command = launch_command(
+        &install.binary_path,
+        &install.state_root,
+        session_idle_ttl_secs,
+        &format!("{START_SCRIPT}; "),
+    );
+    let mut stream = control
+        .open_exec_stream(&command, LAUNCH_STREAM_TIMEOUT)
         .await
-        .map_err(|error| BootstrapError::Remote(format!("server launch failed: {error:#}")))
+        .map_err(|error| BootstrapError::Remote(format!("server launch failed: {error:#}")))?;
+    tokio::time::timeout(LAUNCH_STREAM_TIMEOUT, skip_login_output(&mut stream))
+        .await
+        .map_err(|_| BootstrapError::Remote("server launch marker timed out".into()))??;
+    Ok(stream)
+}
+
+async fn skip_login_output(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<(), BootstrapError> {
+    // Read exactly through the marker. The caller owns every subsequent byte.
+    let mut bytes = Vec::new();
+    for _ in 0..EXEC_MAX_OUTPUT {
+        let byte = reader
+            .read_u8()
+            .await
+            .map_err(|e| BootstrapError::Remote(format!("server launch marker missing: {e}")))?;
+        bytes.push(byte);
+        if bytes.ends_with(START_MARKER.as_bytes()) {
+            return Ok(());
+        }
+    }
+    Err(BootstrapError::Remote("login output exceeded limit".into()))
 }
 
 /// SHA-256 of `bytes` as lowercase hex.
@@ -646,34 +719,56 @@ async fn upload_server<T: ServerTransport>(
         server_binary_name(version),
         uuid::Uuid::new_v4()
     );
-    if let Err(error) = transport.upload(&temp_path, binary).await {
-        let _ = transport.exec(&cleanup_upload_command(&temp_path)).await;
-        return Err(error);
-    }
-    let finalize = transport
-        .exec(&finalize_upload_command(&temp_path, &binary_path))
-        .await?;
-    if !finalize.success {
-        let _ = transport.exec(&cleanup_upload_command(&temp_path)).await;
-        return Err(BootstrapError::CommandFailed {
-            step: "atomic install",
-            stderr: finalize.stderr,
-        });
-    }
-
-    let actual_hash = remote_hash(transport, &binary_path).await?.ok_or_else(|| {
-        BootstrapError::ChecksumMismatch {
-            expected: local_hash.clone(),
-            actual: "<missing>".to_string(),
+    // Do not replace a working installation with truncated or incompatible
+    // bytes. Clean up only the unique staging file, including transport errors.
+    let staged = async {
+        transport.upload(&temp_path, binary).await?;
+        let chmod = transport
+            .exec(&format!("chmod 700 {}", shell_quote(&temp_path)))
+            .await?;
+        if !chmod.success {
+            return Err(BootstrapError::CommandFailed {
+                step: "prepare executable",
+                stderr: chmod.stderr,
+            });
         }
-    })?;
-    if actual_hash != local_hash {
-        return Err(BootstrapError::ChecksumMismatch {
-            expected: local_hash,
-            actual: actual_hash,
-        });
-    }
-    let info = verify_server(transport, &binary_path, version, target).await?;
+        let actual = remote_hash(transport, &temp_path)
+            .await?
+            .unwrap_or_default();
+        if actual != local_hash {
+            return Err(BootstrapError::ChecksumMismatch {
+                expected: local_hash.clone(),
+                actual,
+            });
+        }
+        let info = verify_server(transport, &temp_path, version, target).await?;
+        let finalize = transport
+            .exec(&finalize_upload_command(&temp_path, &binary_path))
+            .await?;
+        if !finalize.success {
+            return Err(BootstrapError::CommandFailed {
+                step: "atomic install",
+                stderr: finalize.stderr,
+            });
+        }
+        let installed = remote_hash(transport, &binary_path)
+            .await?
+            .unwrap_or_default();
+        if installed != local_hash {
+            return Err(BootstrapError::ChecksumMismatch {
+                expected: local_hash.clone(),
+                actual: installed,
+            });
+        }
+        Ok(info)
+    };
+    let info = match staged.await {
+        Ok(info) => info,
+        Err(error) => {
+            let _ = transport.exec(&cleanup_upload_command(&temp_path)).await;
+            return Err(error);
+        }
+    };
     Ok(ServerInstall {
         target,
         state_root,
@@ -785,8 +880,16 @@ mod tests {
                     stderr: String::new(),
                 });
             }
+            if command.starts_with("chmod 700") && !command.contains("mv -f") {
+                self.executable.borrow_mut().insert(words[0].clone(), true);
+                return Ok(CommandOutput {
+                    success: true,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
             if command.starts_with("chmod 700") && command.contains("mv -f") {
-                let (Some(temp), Some(final_path)) = (words.first(), words.get(2)) else {
+                let (Some(temp), Some(final_path)) = (words.first(), words.last()) else {
                     return Err(BootstrapError::Remote(format!(
                         "fake cannot parse finalize: {command}"
                     )));
@@ -1054,6 +1157,38 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, BootstrapError::ServerInfoMismatch { .. }));
         assert_eq!(*host.uploads.borrow(), 0);
+    }
+
+    #[tokio::test]
+    async fn banner_is_bounded_and_protocol_bytes_are_untouched() {
+        let mut data = &b"\xffcsh welcome\r\nno newlineCOBDECK_OUTPUT_V1:\x00\x01hello"[..];
+        skip_login_output(&mut data).await.unwrap();
+        assert_eq!(data, b"\x00\x01hello");
+        assert!(skip_login_output(&mut &b"missing"[..]).await.is_err());
+        let too_long = vec![b'x'; EXEC_MAX_OUTPUT + 1];
+        assert!(skip_login_output(&mut too_long.as_slice()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_staged_version_keeps_old_install_and_retry_succeeds() {
+        let target = ServerTarget::LinuxX86_64;
+        let host = FakeHost::new(target);
+        let path = remote_binary_path("/home/tester", VERSION).unwrap();
+        host.insert_binary(&path, b"old", true);
+        *host.info_override.borrow_mut() = Some(sample_info(target, "wrong"));
+        let err = ensure_server(&host, "/home/tester", VERSION, BINARY, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BootstrapError::ServerInfoMismatch { .. }));
+        assert_eq!(host.files.borrow().len(), 1);
+        assert_eq!(host.files.borrow()[&path], b"old");
+        host.info_override.borrow_mut().take();
+        assert!(
+            ensure_server(&host, "/home/tester", VERSION, BINARY, None)
+                .await
+                .unwrap()
+                .uploaded
+        );
     }
 
     #[tokio::test]

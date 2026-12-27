@@ -216,6 +216,8 @@ pub struct FindHit {
 #[derive(Clone, Debug)]
 pub enum FsError {
     BadPath(String),
+    PermissionDenied(String),
+    NotADirectory(String),
     NotFound(String),
     Exists(String),
     NotEmpty(String),
@@ -233,6 +235,8 @@ pub enum FsError {
 impl std::fmt::Display for FsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::PermissionDenied(message) => f.write_str(message),
+            Self::NotADirectory(path) => write!(f, "not a directory: {path}"),
             Self::BadPath(path) => write!(f, "invalid path: {path}"),
             Self::NotFound(path) => write!(f, "not found: {path}"),
             Self::Exists(path) => write!(f, "already exists: {path}"),
@@ -255,10 +259,33 @@ impl From<std::io::Error> for FsError {
         match error.kind() {
             std::io::ErrorKind::NotFound => Self::NotFound(error.to_string()),
             std::io::ErrorKind::AlreadyExists => Self::Exists(error.to_string()),
-            std::io::ErrorKind::PermissionDenied => Self::Io(error.to_string()),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+                Self::PermissionDenied(error.to_string())
+            }
+            std::io::ErrorKind::NotADirectory => Self::NotADirectory(error.to_string()),
+            std::io::ErrorKind::IsADirectory => Self::IsDirectory(error.to_string()),
+            std::io::ErrorKind::DirectoryNotEmpty => Self::NotEmpty(error.to_string()),
             _ => Self::Io(error.to_string()),
         }
     }
+}
+
+/// Only an absent entry permits a create. In particular, never treat an
+/// inaccessible destination as an absent file during an optimistic save.
+fn existing_entry(path: &Path) -> Result<Option<fs::Metadata>, FsError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn canonical_entry(path: &Path, display: &str) -> Result<PathBuf, FsError> {
+    fs::canonicalize(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => FsError::NotFound(display.into()),
+        std::io::ErrorKind::NotADirectory => FsError::NotADirectory(display.into()),
+        _ => error.into(),
+    })
 }
 
 /// What a delete actually did. The system trash is not reachable from every
@@ -299,10 +326,9 @@ pub struct LocalFs {
 impl LocalFs {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, FsError> {
         let root = root.into();
-        let root =
-            fs::canonicalize(&root).map_err(|_| FsError::NotFound(root.display().to_string()))?;
-        if !root.is_dir() {
-            return Err(FsError::BadPath(root.display().to_string()));
+        let root = canonical_entry(&root, &root.to_string_lossy())?;
+        if !root.metadata()?.is_dir() {
+            return Err(FsError::NotADirectory(root.display().to_string()));
         }
         Ok(Self {
             root,
@@ -357,8 +383,8 @@ impl LocalFs {
     /// search (`find`) is independent of `.gitignore` as well.
     pub fn list(&self, relative: &str, show_hidden: bool) -> Result<Listing, FsError> {
         let (path, abs) = self.resolve_read(relative)?;
-        if !abs.is_dir() {
-            return Err(FsError::BadPath(path));
+        if !abs.metadata()?.is_dir() {
+            return Err(FsError::NotADirectory(path));
         }
         let mut entries = Vec::new();
         let mut truncated = false;
@@ -601,7 +627,7 @@ impl LocalFs {
         line_count: usize,
     ) -> Result<WriteResult, FsError> {
         let (path, target) = self.resolve_parent(relative)?;
-        let existing = fs::symlink_metadata(&target).ok();
+        let existing = existing_entry(&target)?;
         if let Some(metadata) = existing.as_ref()
             && metadata.is_dir()
         {
@@ -727,7 +753,7 @@ impl LocalFs {
                 if error.kind() == std::io::ErrorKind::AlreadyExists {
                     FsError::Exists(path.clone())
                 } else {
-                    FsError::Io(error.to_string())
+                    FsError::from(error)
                 }
             })?;
         file.write_all(b"")?;
@@ -755,7 +781,7 @@ impl LocalFs {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 FsError::Exists(path.clone())
             } else {
-                FsError::Io(error.to_string())
+                FsError::from(error)
             }
         })?;
         Ok(Entry {
@@ -785,7 +811,7 @@ impl LocalFs {
                 to: &to_path,
                 source_is_dir: source_meta.is_dir(),
                 source_is_symlink: source_meta.file_type().is_symlink(),
-                destination_exists: fs::symlink_metadata(&target).is_ok(),
+                destination_exists: existing_entry(&target)?.is_some(),
                 policy: DestinationPolicy::MustNotExist,
             })
             .map_err(|problem| mutation_error(problem, &to_path))?;
@@ -808,7 +834,7 @@ impl LocalFs {
                 to: &to_path,
                 source_is_dir: source_meta.is_dir(),
                 source_is_symlink: source_meta.file_type().is_symlink(),
-                destination_exists: fs::symlink_metadata(&target).is_ok(),
+                destination_exists: existing_entry(&target)?.is_some(),
                 policy: DestinationPolicy::MustNotExist,
             })
             .map_err(|problem| match problem {
@@ -859,7 +885,10 @@ impl LocalFs {
         relative: &str,
         prompt: TrashPrompt,
     ) -> Result<DeleteOutcome, FsError> {
-        let (_path, target) = self.resolve_parent(relative)?;
+        let (path, target) = self.resolve_parent(relative)?;
+        if existing_entry(&target)?.is_none() {
+            return Err(FsError::NotFound(path));
+        }
         #[cfg(windows)]
         {
             let before = newest_recycle_entry(&target).map(|entry| entry.0);
@@ -886,7 +915,34 @@ impl LocalFs {
         #[cfg(not(windows))]
         {
             let _ = prompt;
-            trash::delete(&target).map_err(|error| FsError::Io(error.to_string()))?;
+            trash::delete(&target).map_err(|error| {
+                // The freedesktop backend reports the failing path. Preserve
+                // source-side failures, but never retry with a hard delete
+                // when it cannot create or write to the trash directory.
+                #[cfg(all(
+                    unix,
+                    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+                ))]
+                if let trash::Error::FileSystem {
+                    path: failed,
+                    source,
+                } = error
+                {
+                    if failed != target
+                        && matches!(
+                            source.kind(),
+                            std::io::ErrorKind::PermissionDenied
+                                | std::io::ErrorKind::ReadOnlyFilesystem
+                                | std::io::ErrorKind::NotADirectory
+                                | std::io::ErrorKind::Unsupported
+                        )
+                    {
+                        return FsError::Unsupported("system trash unavailable".into());
+                    }
+                    return FsError::from(source);
+                }
+                FsError::Io(error.to_string())
+            })?;
             Ok(DeleteOutcome::Recycled)
         }
     }
@@ -910,16 +966,21 @@ impl LocalFs {
     ))]
     pub fn restore_from_trash(&self, relative: &str) -> Result<(), FsError> {
         let (path, target) = self.resolve_parent(relative)?;
-        let items = trash::os_limited::list().map_err(|error| FsError::Io(error.to_string()))?;
+        if existing_entry(&target)?.is_some() {
+            return Err(FsError::Exists(path));
+        }
+        let items = trash::os_limited::list().map_err(|error| match error {
+            trash::Error::FileSystem { source, .. } => FsError::from(source),
+            _ => FsError::Io(error.to_string()),
+        })?;
         let item = items
             .into_iter()
             .filter(|item| item.original_path() == target)
             .max_by_key(|item| item.time_deleted)
             .ok_or_else(|| FsError::NotFound(path.clone()))?;
         trash::os_limited::restore_all([item]).map_err(|error| match error {
-            trash::Error::RestoreCollision { path, .. } => {
-                FsError::Exists(path.display().to_string())
-            }
+            trash::Error::RestoreCollision { .. } => FsError::Exists(path),
+            trash::Error::FileSystem { source, .. } => FsError::from(source),
             other => FsError::Io(other.to_string()),
         })?;
         Ok(())
@@ -1053,13 +1114,14 @@ impl LocalFs {
         } else {
             self.root.join(&normalized)
         };
-        let canonical = fs::canonicalize(&candidate).map_err(|_| {
-            FsError::NotFound(if normalized.is_empty() {
-                ".".to_string()
+        let canonical = canonical_entry(
+            &candidate,
+            if normalized.is_empty() {
+                "."
             } else {
-                normalized.clone()
-            })
-        })?;
+                &normalized
+            },
+        )?;
         if !is_inside(&self.root, &canonical) {
             return Err(FsError::BadPath(normalized));
         }
@@ -1082,11 +1144,15 @@ impl LocalFs {
         let parent = if parent_rel.as_os_str().is_empty() {
             self.root.clone()
         } else {
-            fs::canonicalize(self.root.join(parent_rel))
-                .map_err(|_| FsError::NotFound(parent_rel.display().to_string()))?
+            canonical_entry(&self.root.join(parent_rel), &parent_rel.to_string_lossy())?
         };
         if !is_inside(&self.root, &parent) {
             return Err(FsError::BadPath(normalized));
+        }
+        if !parent.metadata()?.is_dir() {
+            return Err(FsError::NotADirectory(
+                parent_rel.to_string_lossy().into_owned(),
+            ));
         }
         Ok((normalized, parent.join(&name)))
     }
@@ -1507,7 +1573,7 @@ fn restore_windows_trash(target: &Path, relative: &str) -> Result<(), FsError> {
     let Some((_, metadata, payload)) = newest_recycle_entry(target) else {
         return Err(FsError::NotFound(relative.to_string()));
     };
-    if fs::symlink_metadata(target).is_ok() {
+    if existing_entry(target)?.is_some() {
         return Err(FsError::Exists(relative.to_string()));
     }
     if let Some(parent) = target.parent() {
@@ -1759,6 +1825,27 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn non_directory_parent_and_missing_trash_entry_are_distinct() {
+        let root = temp_dir("entry-kind");
+        let fs = LocalFs::new(&root).unwrap();
+        fs.create_file("plain").unwrap();
+        assert!(matches!(
+            fs.list("plain", false),
+            Err(FsError::NotADirectory(_))
+        ));
+        assert!(matches!(
+            fs.create_file("plain/child"),
+            Err(FsError::NotADirectory(_))
+        ));
+        assert!(matches!(
+            fs.delete_to_trash("absent"),
+            Err(FsError::NotFound(_))
+        ));
+        assert!(root.join("plain").is_file());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

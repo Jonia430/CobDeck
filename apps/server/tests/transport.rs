@@ -202,16 +202,22 @@ async fn second_daemon_same_state_dir_fails_without_disturbing_first() {
 }
 
 #[tokio::test]
-async fn attach_auto_spawns_detached_daemon_and_only_lock_pid_is_terminated() {
+async fn attach_auto_spawns_daemon_and_exits_only_after_last_client_ttl() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path().join(".cobdeck");
 
-    let connection = connect_attach(&state_dir, 120).await;
+    let mut command = attach_command(&state_dir, 120);
+    command.args(["--session-idle-ttl-seconds", "2"]);
+    let connection = cob_server_client::connect_command(
+        &mut command,
+        cob_server_client::ClientIdentity::default(),
+    )
+    .await
+    .unwrap();
     // The attach bridge forwards --heartbeat-ms to the daemon it launched.
     assert_eq!(connection.welcome.heartbeat_interval_ms, 120);
     let attach_pid = connection.child.id().expect("attach child id");
-    let guard = LockPidGuard::watch(&state_dir);
-    let daemon_pid = guard.pid.expect("daemon pid in lock file");
+    let daemon_pid = lock_pid(&state_dir).expect("daemon pid in lock file");
     assert_ne!(daemon_pid, std::process::id());
     assert_ne!(
         daemon_pid, attach_pid,
@@ -226,10 +232,11 @@ async fn attach_auto_spawns_detached_daemon_and_only_lock_pid_is_terminated() {
     let again = connect_attach(&state_dir, 120).await;
     assert_eq!(again.client.health().await.unwrap().status, "ok");
     assert_eq!(lock_pid(&state_dir), Some(daemon_pid));
-    drop(again);
-
-    // Teardown kills only the exact PID recorded in the lock file.
-    guard.terminate();
+    // Keep a second connection alive beyond the TTL. No PID-based cleanup:
+    // the daemon owns its shutdown, even if an assertion fails.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(again.client.health().await.unwrap().status, "ok");
+    assert!(close_attach(again).await.success());
     wait_pid_exited(daemon_pid).await;
 }
 

@@ -191,6 +191,17 @@ pub(crate) struct RemoteWindow {
 }
 
 impl RemoteWindow {
+    /// All workspaces sharing this login must reuse one successful deployment.
+    pub(crate) async fn deploy_server(&self) -> anyhow::Result<Arc<cob_server_client::Client>> {
+        let mut shared = self.server_connect.lock().await;
+        if let Some(client) = shared.as_ref().filter(|client| !client.is_closed()) {
+            return Ok(client.clone());
+        }
+        let client = crate::remote_server::connect_server_client(&self.control, &self.home).await?;
+        *shared = Some(client.clone());
+        Ok(client)
+    }
+
     pub(crate) fn label(&self) -> String {
         if self.port == 22 {
             format!("{}@{}", self.user, self.host)
@@ -200,8 +211,8 @@ impl RemoteWindow {
     }
 }
 
-/// Expand a leading `~` in a remote workspace path to the login directory the
-/// Server reported. Only a bare `~` and `~/...` are expanded; `~user`
+/// Expand a leading `~` in a remote workspace path to the login directory.
+/// Only a bare `~` and `~/...` are expanded; `~user`
 /// is left to the server, as it would be in a shell.
 pub(crate) fn expand_remote_tilde(raw: &str, home: &str) -> String {
     let raw = raw.trim();
@@ -260,13 +271,12 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
-        let shell = start
-            .session
-            .control
-            .open_shell(&start.config)
-            .await
-            .unwrap();
-        shell.terminal.kill();
+        assert_eq!(
+            server
+                .shell_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
         start.session.control.shutdown().await;
     }
 

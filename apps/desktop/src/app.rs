@@ -5262,6 +5262,26 @@ enum RemotePaneBackend {
     Server(Arc<Client>),
 }
 
+enum RemoteConnection {
+    Deployed(Arc<Client>),
+    Opened(ServerFs),
+}
+
+#[derive(Clone)]
+enum RemoteBackendError {
+    Deployment(SharedString),
+    Workspace(SharedString),
+}
+
+impl RemoteBackendError {
+    fn show(&self, pane: &mut TerminalPane, cx: &mut Context<TerminalPane>) {
+        match self {
+            Self::Deployment(error) => pane.deployment_failed(error, cx),
+            Self::Workspace(error) => pane.workspace_failed(error.clone(), cx),
+        }
+    }
+}
+
 /// Everything a remote terminal needs to choose and drive its transport.
 #[derive(Clone)]
 struct RemotePaneContext {
@@ -5296,7 +5316,7 @@ struct Space {
     /// A Server connect is in flight; a second activation must not open one.
     backend_connecting: bool,
     /// Last failure of a server-selected backend plan, shown on pending panes.
-    remote_backend_error: Option<String>,
+    remote_backend_error: Option<RemoteBackendError>,
     layout: Layout,
     panes: HashMap<String, PaneItem>,
     /// The single, replaceable file preview tab for this workspace.
@@ -6322,6 +6342,8 @@ impl DeleteDialogMode {
 pub(crate) mod collaboration;
 mod control;
 mod session_tree;
+#[cfg(test)]
+mod ssh_acceptance;
 
 pub struct DeckApp {
     collaboration: collaboration::Collaboration,
@@ -8772,8 +8794,23 @@ impl DeckApp {
         self.spaces.insert(id.to_string(), space);
     }
 
-    /// Resolve the workspace's Server backend and load the FILES root. Results
-    /// are dropped when another workspace took over while the channel opened.
+    fn remote_backend_failed(
+        &mut self,
+        id: &str,
+        failure: RemoteBackendError,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(space) = self.spaces.get_mut(id) {
+            space.backend_connecting = false;
+            for pane in pending_remote_terminals(space) {
+                pane.update(cx, |pane, cx| failure.show(pane, cx));
+            }
+            space.remote_backend_error = Some(failure);
+            cx.notify();
+        }
+    }
+
+    /// Resolve the workspace's Server backend and load the FILES root.
     fn connect_remote_backend(
         &mut self,
         ws_id: String,
@@ -8788,6 +8825,9 @@ impl DeckApp {
             return;
         }
         let client = remote.client.clone().filter(|client| !client.is_closed());
+        if client.is_some() && self.tree.as_ref().is_some_and(|tree| tree.awaiting(&ws_id)) {
+            return;
+        }
         let Some(space) = self.spaces.get_mut(&ws_id) else {
             return;
         };
@@ -8801,39 +8841,25 @@ impl DeckApp {
             space.backend = None;
         }
         space.backend_connecting = true;
+        space.remote_backend_error = None;
+        let bootstrap = client.is_none();
         let host_generation = self.host_generation;
         // Run the RPC on Tokio and share the authenticated host connection.
         let connect_root = root.clone();
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
-            let client = match client {
-                Some(client) => Ok(client),
-                None => {
-                    let mut shared = remote.server_connect.lock().await;
-                    if let Some(client) = shared.as_ref().filter(|client| !client.is_closed()) {
-                        Ok(client.clone())
-                    } else {
-                        match crate::remote_server::connect_server_client(
-                            &remote.control,
-                            &remote.home,
-                        )
-                        .await
-                        {
-                            Ok(client) => {
-                                *shared = Some(client.clone());
-                                Ok(client)
-                            }
-                            Err(error) => Err(format!("{error:#}")),
-                        }
-                    }
-                }
-            };
             let connected = match client {
-                Ok(client) => crate::server_backend::ServerFs::open(client, &connect_root)
+                // Read the tree before workspace.open can revive a detached
+                // entry from the desktop cache.
+                None => remote
+                    .deploy_server()
                     .await
-                    .map(Backend::Server)
+                    .map(RemoteConnection::Deployed)
+                    .map_err(|error| format!("{error:#}")),
+                Some(client) => ServerFs::open(client, &connect_root)
+                    .await
+                    .map(RemoteConnection::Opened)
                     .map_err(|error| error.to_string()),
-                Err(error) => Err(error),
             };
             let _ = tx.send(connected).await;
         });
@@ -8841,39 +8867,29 @@ impl DeckApp {
             let Ok(connected) = rx.recv().await else {
                 return;
             };
-            let backend = match connected {
-                Ok(backend) => backend,
+            let connected = match connected {
+                Ok(result) => result,
                 Err(error) => {
-                    let message = format!("{error}");
-                    log::warn!(
-                        "remote workspace {root}: optional Server backend unavailable: {message}"
-                    );
+                    log::warn!("remote workspace {root}: Server backend unavailable: {error}");
                     let _ = this.update_in(cx, |this, window, cx| {
-                        if this.host_generation != host_generation {
+                        if this.host_generation != host_generation || !this.spaces.contains_key(&ws_id) {
                             return;
                         }
-                        let pending = {
-                            let Some(space) = this.spaces.get_mut(&ws_id) else {
-                                return;
-                            };
-                            space.backend_connecting = false;
-                            space.remote_backend_error = Some(message.clone());
-                            pending_remote_terminals(space)
-                        };
                         let pane_error: SharedString =
-                            tr_args("连接失败：{error}", &[("error", message.clone())]).into();
-                        for pane in pending {
-                            pane.update(cx, |pane, cx| {
-                                pane.backend_failed(pane_error.clone(), cx);
-                            });
-                        }
-                        window.push_notification(
-                            Notification::warning(tr_args(
+                            tr_args("连接失败：{error}", &[("error", error.clone())]).into();
+                        let (failure, message) = if bootstrap {
+                            (RemoteBackendError::Deployment(pane_error), tr_args(
                                 "远程工作区 {root} 的文件服务暂不可用，SSH 终端仍可使用：{error}",
-                                &[("root", root.to_string()), ("error", message)],
-                            )),
-                            cx,
-                        );
+                                &[("root", root), ("error", error)],
+                            ))
+                        } else {
+                            (RemoteBackendError::Workspace(pane_error), tr_args(
+                                "无法打开远程工作区 {root}：{error}",
+                                &[("root", root), ("error", error)],
+                            ))
+                        };
+                        this.remote_backend_failed(&ws_id, failure, cx);
+                        window.push_notification(Notification::warning(message), cx);
                     });
                     return;
                 }
@@ -8882,29 +8898,29 @@ impl DeckApp {
                 if this.host_generation != host_generation {
                     return;
                 }
-                let (pending, server_client) = {
-                    let Some(space) = this.spaces.get_mut(&ws_id) else {
-                        return;
-                    };
-                    space.backend_connecting = false;
-                    space.remote_backend_error = None;
-                    space.backend = Some(backend);
-                    let server_client = space
-                        .backend
-                        .as_ref()
-                        .and_then(Backend::server)
-                        .map(ServerFs::client);
-                    (pending_remote_terminals(space), server_client)
+                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                    return;
                 };
-                if let Some(client) = server_client {
-                    if let Some(remote) = this.remote.as_mut() {
-                        remote.client = Some(client.clone());
+                space.backend_connecting = false;
+                let backend = match connected {
+                    RemoteConnection::Opened(fs) => fs,
+                    RemoteConnection::Deployed(client) => {
+                        if let Some(remote) = this.remote.as_mut() {
+                            remote.client = Some(client);
+                        }
+                        let active = this.active_ws.clone();
+                        if active.is_empty() || !this.await_tree(&active, window, cx) {
+                            this.connect_remote_backend(ws_id, root, window, cx);
+                        }
+                        return;
                     }
-                    for pane in pending {
-                        pane.update(cx, |pane, cx| {
-                            pane.attach_server_backend(client.clone(), cx)
-                        });
-                    }
+                };
+                let client = backend.client();
+                space.backend = Some(Backend::Server(backend));
+                for pane in pending_remote_terminals(space) {
+                    pane.update(cx, |pane, cx| {
+                        pane.attach_server_backend(client.clone(), cx)
+                    });
                 }
                 this.restore_pending_remote_panes(&ws_id, window, cx);
                 this.restart_files_watcher(window, cx);
@@ -10313,7 +10329,7 @@ impl DeckApp {
         });
         Self::add_terminal_item(space, pane_id, pane.clone(), window, cx);
         if is_pending && let Some(error) = backend_error {
-            pane.update(cx, |pane, cx| pane.backend_failed(error.into(), cx));
+            pane.update(cx, |pane, cx| error.show(pane, cx));
         }
         pane
     }
@@ -10396,7 +10412,9 @@ impl DeckApp {
                             space.backend_connecting = false;
                             space.remote_backend_error = None;
                         }
-                        this.connect_remote_backend(workspace_id, root, window, cx);
+                        if !this.await_tree(&workspace_id, window, cx) {
+                            this.connect_remote_backend(workspace_id, root, window, cx);
+                        }
                     });
                 }
                 PaneEvent::ServerSessionChanged => {
@@ -18192,7 +18210,7 @@ mod deferred_restore_tests {
         );
     }
 
-    fn init_gpui(cx: &mut TestAppContext) {
+    pub(super) fn init_gpui(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             prefs::install(cx);
@@ -18281,12 +18299,34 @@ mod deferred_restore_tests {
         initial: cob_ssh::SshConnection,
         count: usize,
     ) -> (Entity<DeckApp>, String, &'a mut gpui_kit::VisualTestContext) {
+        open_remote_app_with_client(cx, server, initial, count, None)
+    }
+
+    fn open_remote_app_with_client<'a>(
+        cx: &'a mut TestAppContext,
+        server: &TestSshServer,
+        initial: cob_ssh::SshConnection,
+        count: usize,
+        client: Option<cob_server_client::Client>,
+    ) -> (Entity<DeckApp>, String, &'a mut gpui_kit::VisualTestContext) {
         let (workspaces, layouts, workspace_id) = remote_fixture(server, count);
+        let remote = remote_window(server, &initial);
+        // A new login has no client until the shared deployment finishes.
+        *remote.server_connect.try_lock().unwrap() = client.map(std::sync::Arc::new);
+        let (app, cx) = open_remote_window(cx, remote, workspaces, layouts);
+        (app, workspace_id, cx)
+    }
+
+    pub(super) fn open_remote_window(
+        cx: &mut TestAppContext,
+        remote: RemoteWindow,
+        workspaces: WorkspaceSet,
+        layouts: LayoutStore,
+    ) -> (Entity<DeckApp>, &mut gpui_kit::VisualTestContext) {
         let state_dir = tempfile::tempdir().expect("temp app state");
         let workspaces_path = state_dir.path().join("workspaces.json");
         let layouts_path = state_dir.path().join("layouts.json");
         let last_session_path = state_dir.path().join("last-session.json");
-        let remote = remote_window(server, &initial);
         let mut state_dir = Some(state_dir);
         let app_slot = Rc::new(RefCell::new(None));
         let slot = app_slot.clone();
@@ -18313,7 +18353,7 @@ mod deferred_restore_tests {
             gpui_kit::base::Root::new(app, window, cx)
         });
         let app = app_slot.borrow_mut().take().expect("DeckApp entity");
-        (app, workspace_id, cx)
+        (app, cx)
     }
 
     fn wait_until_down(control: &SshControl) {
@@ -18455,6 +18495,175 @@ mod deferred_restore_tests {
     }
 
     #[gpui_kit::test]
+    fn first_server_connection_restores_the_tree_before_starting_a_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::server_session::test_support::{
+            session_frame, snapshot_attach_result, start_server_with_responses,
+        };
+        use cob_server_protocol::{
+            METHOD_SESSION_ATTACH, METHOD_SESSION_CREATE, METHOD_TREE_ATTACH, METHOD_TREE_UPDATE,
+            METHOD_WORKSPACE_OPEN, ServerSessionIdentity,
+        };
+        use serde_json::json;
+
+        init_gpui(cx);
+        let (mut ssh, initial) = start_server_and_session();
+        let (_, mut layouts, id) = remote_fixture(&ssh, 1);
+        let mut saved = layouts.workspaces.remove(&id).unwrap();
+        saved.panes.get_mut("p0").unwrap().server_session =
+            Some(ServerSessionIdentity::new("existing", "saved"));
+        let responses = HashMap::from([
+            (
+                METHOD_TREE_ATTACH.to_owned(),
+                json!({
+                    "session_id":"default", "revision":7, "idle_days":30,
+                    "workspaces":[{"id":"ws", "root":"/srv/work", "name":"remote",
+                        "attached":true, "last_active_at":1, "revision":2, "layout":saved}]
+                }),
+            ),
+            (METHOD_TREE_UPDATE.to_owned(), json!(3)),
+            (
+                METHOD_WORKSPACE_OPEN.to_owned(),
+                json!({
+                    "id":"ws", "root":"/srv/work", "name":"remote", "generation":1
+                }),
+            ),
+        ]);
+        let attach = snapshot_attach_result("existing", session_frame(&[], 1), 1, 1);
+        let (client, mut rpc) = crate::runtime::runtime().block_on(start_server_with_responses(
+            attach,
+            responses,
+            HashMap::new(),
+        ));
+        let (app, _, cx) = open_remote_app_with_client(cx, &ssh, initial, 100, Some(client));
+        let mut calls = Vec::new();
+        assert!(
+            wait_for_app(cx, &app, |_| {
+                while let Ok((method, params)) = rpc.try_next_request() {
+                    if method == METHOD_SESSION_ATTACH {
+                        assert_eq!(params["session_id"], "existing");
+                    }
+                    calls.push(method);
+                }
+                calls.iter().any(|m| m == METHOD_SESSION_ATTACH)
+            }),
+            "expected a resume, got {calls:?}"
+        );
+        let startup = calls
+            .iter()
+            .map(String::as_str)
+            .filter(|m| {
+                matches!(
+                    *m,
+                    METHOD_TREE_ATTACH
+                        | METHOD_WORKSPACE_OPEN
+                        | METHOD_SESSION_CREATE
+                        | METHOD_SESSION_ATTACH
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            startup,
+            [
+                METHOD_TREE_ATTACH,
+                METHOD_WORKSPACE_OPEN,
+                METHOD_SESSION_ATTACH
+            ]
+        );
+        assert_eq!(ssh.shell_requests.load(Ordering::SeqCst), 0);
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                let space = app.current_space().unwrap();
+                assert_eq!(space.layout.tabs.len(), 1);
+                assert!(space.deferred_remote_terminals.is_empty());
+                assert!(
+                    space.panes["p0"]
+                        .terminal()
+                        .unwrap()
+                        .read(cx)
+                        .is_server_session()
+                );
+                app.kill_all_sessions(cx);
+            })
+        });
+        rpc.disconnect();
+        ssh.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn denied_workspace_is_retryable_without_falling_back_to_ssh(cx: &mut TestAppContext) {
+        use crate::server_session::test_support::{
+            session_frame, snapshot_attach_result, start_server_with_responses,
+        };
+        use cob_server_protocol::{
+            ErrorCode, METHOD_TREE_ATTACH, METHOD_WORKSPACE_OPEN, ProtocolError,
+        };
+
+        init_gpui(cx);
+        let (mut ssh, initial) = start_server_and_session();
+        let responses = HashMap::from([(
+            METHOD_TREE_ATTACH.to_owned(),
+            serde_json::json!({
+                "session_id":"default", "revision":0, "idle_days":30, "workspaces":[]
+            }),
+        )]);
+        let errors = HashMap::from([(
+            METHOD_WORKSPACE_OPEN.to_owned(),
+            ProtocolError::new(ErrorCode::PermissionDenied, "access denied"),
+        )]);
+        let attach = snapshot_attach_result("unused", session_frame(&[], 1), 1, 1);
+        let (client, mut rpc) = crate::runtime::runtime()
+            .block_on(start_server_with_responses(attach, responses, errors));
+        let (app, _, cx) = open_remote_app_with_client(cx, &ssh, initial, 0, Some(client));
+        let mut attempts = 0;
+        for expected in 1..=2 {
+            assert!(wait_for_app(cx, &app, |app| {
+                while let Ok((method, _)) = rpc.try_next_request() {
+                    if method == METHOD_WORKSPACE_OPEN {
+                        attempts += 1;
+                    }
+                }
+                attempts == expected
+                    && app.current_space().is_some_and(|s| {
+                        matches!(
+                            s.remote_backend_error,
+                            Some(super::RemoteBackendError::Workspace(_))
+                        )
+                    })
+            }));
+            cx.update(|_, cx| {
+                app.update(cx, |app, cx| {
+                    let terminal = app
+                        .current_space()
+                        .unwrap()
+                        .active_pane()
+                        .unwrap()
+                        .terminal()
+                        .unwrap();
+                    assert!(
+                        terminal
+                            .read(cx)
+                            .connect_error_message()
+                            .unwrap()
+                            .contains("access denied")
+                    );
+                    assert!(!terminal.read(cx).is_plain_ssh());
+                    if expected == 1 {
+                        terminal
+                            .update(cx, |_, cx| cx.emit(super::PaneEvent::BackendRetryRequested));
+                    } else {
+                        app.kill_all_sessions(cx);
+                    }
+                })
+            });
+        }
+        assert_eq!(ssh.shell_requests.load(Ordering::SeqCst), 0);
+        rpc.disconnect();
+        ssh.disconnect_all();
+    }
+
+    #[gpui_kit::test]
     fn remote_restore_opens_plain_ssh_only_for_activated_panes(cx: &mut TestAppContext) {
         init_gpui(cx);
         let (mut server, initial) = start_server_and_session();
@@ -18482,9 +18691,12 @@ mod deferred_restore_tests {
             });
         });
         assert!(
-            wait_for_app(cx, &app, |_| server.shell_requests.load(Ordering::SeqCst)
-                == 1),
-            "activation must open SSH without waiting for Server"
+            wait_for_app(cx, &app, |app| server.shell_requests.load(Ordering::SeqCst)
+                == 1
+                && app
+                    .current_space()
+                    .is_some_and(|s| s.remote_backend_error.is_some())),
+            "activation must open SSH after deployment fails"
         );
 
         click_deferred_pane(&app, cx, "t43", "p43");

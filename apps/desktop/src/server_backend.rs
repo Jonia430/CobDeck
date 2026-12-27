@@ -1506,10 +1506,20 @@ pub(crate) fn map_protocol_error(error: ProtocolError, fallback_path: &str) -> F
         ErrorCode::NotFound => FsError::NotFound(path),
         ErrorCode::AlreadyExists => FsError::Exists(path),
         ErrorCode::IsDirectory => FsError::IsDirectory(path),
-        ErrorCode::NotADirectory | ErrorCode::InvalidParams => FsError::BadPath(path),
+        ErrorCode::NotADirectory => FsError::NotADirectory(path),
+        ErrorCode::PermissionDenied => FsError::PermissionDenied(error.message),
+        ErrorCode::InvalidParams => FsError::BadPath(path),
         ErrorCode::NotEmpty => FsError::NotEmpty(path),
         ErrorCode::TooLarge => FsError::TooLarge(path),
-        ErrorCode::Conflict => conflict_from_message(&error.message),
+        ErrorCode::Conflict => match error.file_revision {
+            Some(revision) => FsError::Conflict {
+                current_etag: revision.current_etag,
+                mtime: revision.mtime,
+                size: revision.size,
+            },
+            // Protocol v1 servers predating structured file revisions.
+            None => conflict_from_message(&error.message),
+        },
         ErrorCode::Unsupported => FsError::Unsupported(
             error
                 .message
@@ -1799,8 +1809,17 @@ mod tests {
             matches!(unsupported, FsError::Unsupported(op) if op == "copying symlink link.txt")
         );
 
+        let denied = map_protocol_error(
+            ProtocolError::new(ErrorCode::PermissionDenied, "拒绝访问"),
+            "file",
+        );
+        assert!(matches!(denied, FsError::PermissionDenied(text) if text == "拒绝访问"));
+        let not_dir = map_protocol_error(
+            ProtocolError::new(ErrorCode::NotADirectory, "not a directory: file"),
+            "fallback",
+        );
+        assert!(matches!(not_dir, FsError::NotADirectory(path) if path == "file"));
         for code in [
-            ErrorCode::PermissionDenied,
             ErrorCode::Cancelled,
             ErrorCode::Internal,
             ErrorCode::NotARepository,
@@ -1817,6 +1836,14 @@ mod tests {
 
     #[test]
     fn conflict_errors_recover_the_current_revision() {
+        let mut error = ProtocolError::new(ErrorCode::Conflict, "写入冲突");
+        error.file_revision = Some(cob_server_protocol::FileRevision {
+            current_etag: "new".into(),
+            mtime: 42,
+            size: 17,
+        });
+        assert!(matches!(map_protocol_error(error, "file"),
+            FsError::Conflict { current_etag, mtime: 42, size: 17 } if current_etag == "new"));
         let conflict = map_protocol_error(
             ProtocolError::new(
                 ErrorCode::Conflict,
@@ -3817,7 +3844,9 @@ mod tests {
         let log = fs.git_log(0).resolve().await.unwrap_err();
         assert!(matches!(log, FsError::BadPath(path) if path == WORKSPACE_ROOT));
         let show = fs.git_show("abc1234").resolve().await.unwrap_err();
-        assert!(matches!(show, FsError::Io(message) if message == "permission denied"));
+        assert!(
+            matches!(show, FsError::PermissionDenied(message) if message == "permission denied")
+        );
         let branches = fs.git_branches().resolve().await.unwrap_err();
         assert!(matches!(branches, FsError::Io(message) if message == "boom"));
     }

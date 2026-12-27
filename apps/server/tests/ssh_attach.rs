@@ -13,31 +13,18 @@ use serde_json::json;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use cob_ssh::test_support::real_config;
+
+#[path = "ssh_attach/isolated.rs"]
+mod isolated;
+
 #[tokio::test]
 #[ignore = "requires COBDECK_REAL_SSH_* and an installed remote Server"]
 async fn real_ssh_workspace() -> anyhow::Result<()> {
     use cob_server_bootstrap::{SshServerTransport, ensure_compatible_server};
-    use std::env::var;
-    let config = cob_ssh::SshConfig {
-        host: var("COBDECK_REAL_SSH_HOST")?,
-        port: 22,
-        user: var("COBDECK_REAL_SSH_USER")?,
-        auth: cob_ssh::SshAuth::Password(var("COBDECK_REAL_SSH_PASSWORD")?.into()),
-        cols: 120,
-        rows: 32,
-        scrollback: 10000,
-        accept_unknown_host_key: false,
-        known_hosts_path: Some(var("COBDECK_REAL_SSH_KNOWN_HOSTS")?.into()),
-        known_hosts_fallback_path: None,
-        inactivity_timeout: None,
-        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
-        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-    };
-    let control = cob_ssh::connect_control(config.clone()).await?.control;
+    let control = cob_ssh::connect_control(real_config()?).await?.control;
     let transport = SshServerTransport::new(&control);
     let home = transport.deployment_home().await?;
-    let shell = control.open_shell(&config).await?;
-    eprintln!("SSH shell opened");
     let version = env!("CARGO_PKG_VERSION");
     let install = if let Some(path) = std::env::var_os("COBDECK_REAL_SSH_INSTALL_X64") {
         cob_server_bootstrap::ensure_server(
@@ -67,9 +54,16 @@ async fn real_ssh_workspace() -> anyhow::Result<()> {
         .request(METHOD_FILES_LIST, json!({"workspace_id":ws.id,"path":""}))
         .await?;
     client.health().await?;
-    shell.terminal.kill();
     client.close().await;
     Ok(())
+}
+
+// Opt-in only. Use a fresh private directory, a short daemon TTL and no
+// interactive SSH shell. Neither a user's installed server nor its lock is used.
+#[tokio::test]
+#[ignore = "requires a dedicated Linux SSH host and COBDECK_REAL_SSH_BINARY"]
+async fn isolated_ssh_acceptance() -> anyhow::Result<()> {
+    isolated::run().await
 }
 
 #[tokio::test]
@@ -90,6 +84,7 @@ async fn attaches_remote_server_over_ssh_exec_stream() {
             state_dir.path().display().to_string(),
         ],
     );
+    ssh.set_exec_preamble(b"csh startup output\r\nCOBDECK_OUTPUT_V1:");
     let session = ssh.connect().await.unwrap();
     let control = session.control.clone();
 

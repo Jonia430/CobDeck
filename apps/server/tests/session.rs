@@ -125,3 +125,143 @@ async fn stdio_session_rpcs_and_delta_push() {
         .expect("wait for server");
     assert!(status.success(), "server exited with {status:?}");
 }
+
+/// Launch the installed CLI in a temporary project with isolated configuration.
+#[tokio::test]
+#[ignore = "set COBDECK_TEST_AGENT to codex, claude or opencode to launch its TUI"]
+async fn installed_agent_discovery_and_attribution() -> anyhow::Result<()> {
+    let name = std::env::var("COBDECK_TEST_AGENT")?;
+    anyhow::ensure!(matches!(name.as_str(), "codex" | "claude" | "opencode"));
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir(dir.path().join("codex"))?;
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cobdeck-server"));
+    command
+        .arg("--stdio")
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .env("CODEX_HOME", dir.path().join("codex"))
+        .env("CLAUDE_CONFIG_DIR", dir.path().join("claude"))
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_DATA_HOME", dir.path().join("data"));
+    let mut conn = connect_command(&mut command, ClientIdentity::default()).await?;
+    let client = &conn.client;
+    let registry = client.agent_discover().await?;
+    for a in registry
+        .agents
+        .iter()
+        .filter(|a| matches!(a.id.as_str(), "codex" | "claude" | "opencode"))
+    {
+        eprintln!("{} {:?} {:?}", a.id, a.health, a.version);
+    }
+    anyhow::ensure!(
+        registry.agents.iter().any(|a| a.id == name
+            && a.installed
+            && a.health == cob_server_protocol::AgentHealthDto::Ok),
+        "CLI absent or version probe failed"
+    );
+    let shell = client
+        .session_create(&SessionCreateParams {
+            cwd: Some(dir.path().display().to_string()),
+            label: Some("test".into()),
+            cols: 100,
+            rows: 32,
+            scrollback: None,
+        })
+        .await?
+        .session;
+    eprintln!("test shell pid {:?}", shell.shell_pid);
+    let id = &shell.session_id;
+    // Wait for the shell prompt so PSReadLine initialization cannot discard
+    // input sent immediately after session.create.
+    let mut terminal = client
+        .attach_session(
+            &SessionAttachParams {
+                session_id: id.clone(),
+                last_acked_seq: None,
+                generation: None,
+            },
+            None,
+        )
+        .await?;
+    timeout(Duration::from_secs(10), async {
+        while terminal.frame().visible_text().trim().is_empty() {
+            terminal.recv().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    // Keep draining the projection during startup as a desktop client does.
+    let until = tokio::time::Instant::now() + Duration::from_millis(700);
+    while let Ok(event) = tokio::time::timeout_at(until, terminal.recv()).await {
+        event?;
+    }
+    let executable = if cfg!(windows)
+        && registry.agents.iter().any(|a| {
+            a.id == name
+                && a.path
+                    .as_ref()
+                    .is_some_and(|p| p.to_ascii_lowercase().ends_with(".cmd"))
+        }) {
+        format!("{name}.cmd")
+    } else {
+        name.clone()
+    };
+    client
+        .session_input(
+            id,
+            SessionInput::bytes(format!("{executable}\r").as_bytes()),
+        )
+        .await?;
+    let mut detected = false;
+    for _ in 0..32 {
+        let until = tokio::time::Instant::now() + Duration::from_millis(500);
+        while let Ok(event) = tokio::time::timeout_at(until, terminal.recv()).await {
+            event?;
+        }
+        let snapshot = client.agent_snapshot(id).await?;
+        if snapshot.agent.is_some_and(|a| a.id == name) {
+            if !detected || !snapshot.program_status.is_empty() {
+                eprintln!(
+                    "{name} detected, status {:?}, OSC records {}",
+                    snapshot.status,
+                    snapshot.program_status.len()
+                );
+            }
+            detected = true;
+            if !snapshot.program_status.is_empty() {
+                break;
+            }
+        }
+    }
+    if !detected {
+        let screen = terminal.frame().visible_text().to_lowercase();
+        for marker in [
+            "error",
+            "permission",
+            "not recognized",
+            "failed",
+            "codex",
+            "welcome",
+            "login",
+            "sign in",
+            "update",
+            "ps ",
+            "cmd",
+            "trust",
+        ] {
+            if screen.contains(marker) {
+                eprintln!("terminal marker: {marker}");
+            }
+        }
+    }
+    drop(terminal);
+    client.session_close(id).await?;
+    conn.client.close().await;
+    anyhow::ensure!(
+        timeout(Duration::from_secs(5), conn.child.wait())
+            .await??
+            .success()
+    );
+    anyhow::ensure!(detected, "agent not attributed");
+    Ok(())
+}

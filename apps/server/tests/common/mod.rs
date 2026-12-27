@@ -117,56 +117,6 @@ impl Drop for DaemonProcess {
     }
 }
 
-/// Kills the exact PID recorded in `state/server.lock` on drop. Used only for
-/// a daemon that `--attach` started on our behalf, where this process has no
-/// child handle; never kills by image name.
-pub(crate) struct LockPidGuard {
-    pub(crate) pid: Option<u32>,
-}
-
-impl LockPidGuard {
-    pub(crate) fn watch(state_dir: &Path) -> Self {
-        Self {
-            pid: lock_pid(state_dir),
-        }
-    }
-
-    pub(crate) fn terminate(mut self) {
-        if let Some(pid) = self.pid.take() {
-            terminate_pid(pid);
-        }
-    }
-}
-
-impl Drop for LockPidGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            terminate_pid(pid);
-        }
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn terminate_pid(pid: u32) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-
-    unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !handle.is_null() {
-            TerminateProcess(handle, 1);
-            CloseHandle(handle);
-        }
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn terminate_pid(pid: u32) {
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
-}
-
 #[cfg(windows)]
 pub(crate) fn pid_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -197,7 +147,7 @@ pub(crate) async fn wait_pid_exited(pid: u32) {
     while pid_alive(pid) {
         assert!(
             Instant::now() < deadline,
-            "daemon pid {pid} did not exit after termination"
+            "daemon pid {pid} did not exit in time"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

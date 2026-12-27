@@ -202,7 +202,7 @@ fn open_locked(path: &Path) -> Result<(fs::File, fs::File), LockError> {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::io::AsRawFd;
 
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)

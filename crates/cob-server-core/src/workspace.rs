@@ -613,10 +613,13 @@ impl Core {
             return false;
         }
         let expired = manager.clients == 0 && time.saturating_sub(manager.idle_since) >= ttl;
+        if expired {
+            self.cleanup_expired_transfers();
+        }
         let mut changed = false;
         for ws in &mut manager.session.workspaces {
             if expired || (!ws.attached && time.saturating_sub(ws.last_active_at) >= ttl) {
-                if self.release_workspace(&ws.id) {
+                if self.release_workspace(&ws.id, expired && ws.attached) {
                     for id in terminal_ids(ws) {
                         let _ = self.manager.default.terminals.close(id);
                     }
@@ -837,10 +840,10 @@ impl Core {
         {
             return true;
         }
-        self.release_workspace(workspace_id)
+        self.release_workspace(workspace_id, false)
     }
 
-    fn release_workspace(&self, workspace_id: &str) -> bool {
+    fn release_workspace(&self, workspace_id: &str, restarting: bool) -> bool {
         let removed = {
             let mut inner = self.lock_inner();
             let Some(index) = inner
@@ -852,10 +855,13 @@ impl Core {
             };
             inner.workspaces.remove(index)
         };
-        // Drop the watcher and any transfer sessions outside the registry
-        // lock; dropping upload sessions removes their staged temp files.
+        // An attached workspace will reopen on the next daemon launch. Its
+        // transfer TTL is independent of the daemon's (possibly shorter) TTL.
+        // Explicit close and detached workspace expiry still discard uploads.
         drop(removed);
-        self.lock_transfers().remove_workspace(workspace_id);
+        if !restarting {
+            self.lock_transfers().remove_workspace(workspace_id);
+        }
         true
     }
 
@@ -3262,6 +3268,44 @@ mod tests {
             ErrorCode::NotFound
         );
         assert_eq!(std::fs::read_dir(store).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn daemon_idle_exit_keeps_only_attached_workspace_checkpoints() {
+        use serde_json::json;
+        let state = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let open = || Core::new().with_session_store(state.path().into()).unwrap();
+        let core = open();
+        let begin = |dir: &std::path::Path| {
+            let ws = core.open_workspace(&dir.to_string_lossy()).unwrap();
+            let upload = core
+                .call(
+                    METHOD_FILES_UPLOAD_BEGIN,
+                    &json!({"workspace_id":ws.id,"path":"target","size":4}),
+                )
+                .unwrap();
+            (ws.id, upload)
+        };
+        let (_, live) = begin(a.path());
+        let (id, detached) = begin(b.path());
+        core.call(METHOD_TREE_DETACH, &json!({"workspace_id":id}))
+            .unwrap();
+        assert!(core.reap_sessions(u64::MAX, 1));
+        drop(core);
+        let restarted = open();
+        assert_eq!(
+            restarted.call(METHOD_FILES_UPLOAD_STATUS, &live).unwrap()["received"],
+            0
+        );
+        assert_eq!(
+            restarted
+                .call(METHOD_FILES_UPLOAD_STATUS, &detached)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
     }
 
     #[test]

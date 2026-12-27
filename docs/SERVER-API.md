@@ -12,8 +12,8 @@
 ## 建立连接
 
 1. 用 SSH 用户身份打开控制连接。通过 SSH 执行 `pwd -P` 确定部署 home，`probe_target` 识别 Linux musl 或 macOS 的 x86_64 / aarch64。桌面通过 `ensure_compatible_server` 检查版本路径上的可执行文件。版本、协议和平台匹配时直接复用，无需读取本地资产。
-2. 远端缺失或不兼容时读取 `server/<target>/cobdeck-server`，通过 SFTP 上传临时文件并原子安装，校验 SHA-256，`verify_server` 检查服务信息。`open_stdio_stream` / `open_stdio_stream_with_ttl` 经 SSH 执行 `--attach`，连接该用户的 daemon，缺失时按需拉起。直接 `--stdio` 可用于独立进程测试。远端文件和命令使用登录用户权限，信任边界为 SSH 和该用户的本地端点。工作区限制文件路径，不能用它隔离有权启动 shell 的调用方。
-3. [Client::connect](../crates/cob-server-client/src/lib.rs) 接收异步流，命令子进程可用 `connect_command`。协议为 UTF-8 NDJSON，每行一帧，最大 16 MiB。以下请求需依次等待 welcome 和 response，连接内请求 id 用 u64，不能重复使用尚未完成的 id。
+2. 远端缺失或不兼容时读取 `server/<target>/cobdeck-server`，通过 SFTP 上传唯一的临时文件并等待关闭。先检查 SHA-256 和 `--info`，通过后原子替换，再核对安装文件的 SHA-256。探测命令和启动通道会跳过起始标记前的登录输出，启动流在 15 秒或 64 KiB 内未找到标记时失败。`open_stdio_stream` / `open_stdio_stream_with_ttl` 经 SSH 执行 `--attach`，连接该用户的 daemon，缺失时按需拉起。直接 `--stdio` 可用于独立进程测试。远端文件和命令使用登录用户权限，信任边界为 SSH 和该用户的本地端点。工作区限制文件路径，不能用它隔离有权启动 shell 的调用方。
+3. [Client::connect](../crates/cob-server-client/src/lib.rs) 接收异步流，命令子进程可用 `connect_command`。协议为 UTF-8 NDJSON，每行一帧，最大 16 MiB。桌面首次接入先用 `tree.attach` 同步布局，再按需 `workspace.open`，避免本地缓存重新打开服务端已分离的工作区。以下请求需依次等待 welcome 和 response，连接内请求 id 用 u64，不能重复使用尚未完成的 id。
 
 ```jsonl
 {"type":"hello","protocol_version":1,"client_version":"ui-dev","capabilities":[]}
@@ -26,6 +26,7 @@
 - 通用入口为 `request`、`request_typed<P,R>`、`request_with_timeout`。cancel 携带原请求 id，仅针对已登记任务。搜索和只读 Git 查询支持协作取消。Agent 探测可能继续执行并丢弃迟到结果。超时或断线后先查询状态，尤其避免重放终端输入、提交、推送和删除。具体分发见 [Connection](../apps/server/src/lib.rs)。
 - 对仍在等待的 `git.status`、`git.diff`、`git.log`、`git.show`、`git.branches`，连接收到取消后立即回复一次 `cancelled`，丢弃迟到结果。断连也通知后台任务停止。gix 状态扫描使用中断标志，历史、引用和领先落后计数在遍历中检查取消，diff 在读取两侧和构建补丁之间检查，取消后跳过后续回退。已进入的系统 Git 调用（包括 show 和回退路径）、仓库发现、单次文件或对象读取、差异计算、补丁生成及序列化不能强制打断。收到回复时后台可能仍在完成当前步骤。
 - 失败按 ProtocolError.code 分支。格式、握手和能力错误检查客户端版本与字段。权限或路径错误提示用户。冲突先读最新 etag 或 revision。心跳失败后重新握手，重建订阅，重新附着会话。完整错误码见字段表。
+- 无权访问或只读文件系统返回 `permission_denied`，要求目录却遇到普通文件返回 `not_a_directory`。文件版本冲突返回 `conflict`，可携带 `file_revision` 表示磁盘当前版本。旧版 v1 响应可缺少该字段。客户端应重新读取并比较内容，不能按 `retryable` 自动强制覆盖。
 
 远端 Git 写入（暂存、取消暂存、丢弃、提交、推送、创建/切换/删除分支）按进入同一 Core 队列的顺序串行执行，跨连接、跨仓库共享一个工作线程，最多另有 32 条等待。队列已满时新请求立即返回 `conflict`，本次请求未执行。排队中收到 cancel 会移除请求并返回 `cancelled`。连接销毁时清理其排队请求。工作线程接手后，取消不会中止写入，连接仍在时返回实际结果。超时或断线后应先核实仓库和远端状态。
 
@@ -76,7 +77,7 @@ tree.update 提交完整工作区布局和该工作区 expected_revision，返�
 | files.search | FilesSearchParams | FilesSearchResult |
 | files.find | FilesFindParams | FilesFindResult |
 
-使用工作区相对路径。files.read_bytes 内联上限 8 MiB，文本预览须检查 truncated。文本编辑保留 encoding、eol 和读入时 etag，保存传 expected_etag，仅在用户确认覆盖后用 force。回收不可用会返回 unsupported，不能静默改成永久删除。确认 recycled 为真后，撤销时传原 workspace_id 和 path。search 搜内容，find 找文件。options.limit 为 0 时不限匹配数量，另受文件数与时间预算约束，默认遵守 gitignore。
+使用工作区相对路径。files.read_bytes 内联上限 8 MiB，文本预览须检查 truncated。文本编辑保留 encoding、eol 和读入时 etag，保存传 expected_etag，仅在用户确认覆盖后用 force。回收不可用会返回 unsupported，不能静默改成永久删除。确认 recycled 为真后，撤销时传原 workspace_id 和 path。恢复遇到同名目标返回 `already_exists`，不覆盖现有文件。macOS 当前不支持通过 RPC 恢复。search 搜内容，find 找文件。options.limit 为 0 时不限匹配数量，另受文件数与时间预算约束，默认遵守 gitignore。
 
 ### 分块传输
 
@@ -97,7 +98,7 @@ Client 使用 upload_begin 等同名后缀方法，也有 upload_bytes、resume_
 
 使用同一状态目录重启服务后，客户端保留原传输 ID 并先查 status。上传从 received 继续。files.upload.status 的可选 prefix_sha1 是已接收前缀的 SHA-1 小写十六进制摘要。Client.resume_upload 收到该字段时校验前缀和声明长度，变化时返回 Conflict。旧服务端缺少该字段时沿用原有偏移检查。客户端需自行确认尚未上传的内容仍属于原文件。
 
-下载保留 begin 返回的版本和本地连续前缀，从前缀长度继续。transferred 累计所有返回字节，可能包含重复范围，不能当作续传偏移。默认空闲 10 分钟（含停机时间）后过期。工作区关闭、过期、上传暂存损坏或重启时下载版本变化会使旧 ID 失效，收到 NotFound 后应重新 begin，丢弃旧下载前缀。
+下载保留 begin 返回的版本和本地连续前缀，从前缀长度继续。transferred 累计所有返回字节，可能包含重复范围，不能当作续传偏移。默认空闲 10 分钟（含停机时间）后过期。daemon 因会话空转而退出时，已附着工作区的未过期传输仍可在同一状态目录恢复。工作区关闭、过期、上传暂存损坏或重启时下载版本变化会使旧 ID 失效，收到 NotFound 后应重新 begin，丢弃旧下载前缀。
 
 files.download.finish 保留范围下载语义，允许空范围、跳读和重复读取。服务端重新校验源文件版本，变化时返回 Conflict，可用 cancel 释放会话。成功只确认版本一致并结束会话，完整下载仍由客户端校验偏移和总长度。RPC 参数不变。
 
@@ -198,7 +199,8 @@ Client 使用 subscribe_events、unsubscribe_events 或带 _topics 后缀的方�
 | --- | --- |
 | `PlatformInfo` | `os: String`, `arch: String` |
 | `ServerInfo` | `server_version: String`, `protocol_version: u32`, `platform: PlatformInfo`, `capabilities: Vec<String>` |
-| `ProtocolError` | `code: ErrorCode`, `message: String`, `retryable: Option<bool>` |
+| `ProtocolError` | `code: ErrorCode`, `message: String`, `retryable: Option<bool>`, `file_revision: Option<FileRevision>` |
+| `FileRevision` | `current_etag: String`, `mtime: u64`, `size: u64` |
 | `ErrorCode` | `malformed_frame`, `frame_too_large`, `unsupported_protocol`, `handshake_required`, `already_initialized`, `unknown_method`, `invalid_params`, `cancelled`, `already_running`, `heartbeat_timeout`, `not_found`, `already_exists`, `conflict`, `is_directory`, `not_a_directory`, `not_empty`, `too_large`, `permission_denied`, `unsupported`, `not_a_repository`, `internal` |
 | `HealthResult` | `status: String`, `server_version: String`, `protocol_version: u32`, `platform: PlatformInfo`, `uptime_ms: u64` |
 | `OpenWorkspaceParams` | `root: String` |

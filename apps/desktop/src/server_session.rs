@@ -1179,7 +1179,15 @@ pub(crate) mod test_support {
         attach_result: SessionAttachResult,
         errors: HashMap<String, ProtocolError>,
     ) -> (Client, TestServer) {
-        start_server_scripted(create_session, Vec::new(), attach_result, errors, None).await
+        start_server_scripted(
+            create_session,
+            Vec::new(),
+            attach_result,
+            errors,
+            None,
+            HashMap::new(),
+        )
+        .await
     }
 
     /// Like [`start_server_with_create`], but consumes `attach_script` for
@@ -1190,7 +1198,15 @@ pub(crate) mod test_support {
         attach_result: SessionAttachResult,
         errors: HashMap<String, ProtocolError>,
     ) -> (Client, TestServer) {
-        start_server_scripted(create_session, attach_script, attach_result, errors, None).await
+        start_server_scripted(
+            create_session,
+            attach_script,
+            attach_result,
+            errors,
+            None,
+            HashMap::new(),
+        )
+        .await
     }
 
     /// Start a scripted server that advertises the `agent` capability and
@@ -1200,7 +1216,24 @@ pub(crate) mod test_support {
         errors: HashMap<String, ProtocolError>,
         agent_script: AgentScript,
     ) -> (Client, TestServer) {
-        start_server_scripted(None, Vec::new(), attach_result, errors, Some(agent_script)).await
+        start_server_scripted(
+            None,
+            Vec::new(),
+            attach_result,
+            errors,
+            Some(agent_script),
+            HashMap::new(),
+        )
+        .await
+    }
+
+    /// Serve fixed workspace and tree replies alongside the terminal script.
+    pub(crate) async fn start_server_with_responses(
+        attach_result: SessionAttachResult,
+        responses: HashMap<String, Value>,
+        errors: HashMap<String, ProtocolError>,
+    ) -> (Client, TestServer) {
+        start_server_scripted(None, Vec::new(), attach_result, errors, None, responses).await
     }
 
     async fn start_server_scripted(
@@ -1209,6 +1242,7 @@ pub(crate) mod test_support {
         attach_result: SessionAttachResult,
         errors: HashMap<String, ProtocolError>,
         agent_script: Option<AgentScript>,
+        responses: HashMap<String, Value>,
     ) -> (Client, TestServer) {
         let create_session = create_session.unwrap_or_else(|| attach_result.session.clone());
         let (client_side, server_side) = duplex(256 * 1024);
@@ -1264,6 +1298,8 @@ pub(crate) mod test_support {
                         };
                         let reply = if let Some(error) = errors.get(&method) {
                             ServerMessage::response_err(id, error.clone())
+                        } else if let Some(value) = responses.get(&method) {
+                            ServerMessage::response_ok(id, value.clone())
                         } else {
                             match method.as_str() {
                                 METHOD_SESSION_CREATE => ServerMessage::response_ok(

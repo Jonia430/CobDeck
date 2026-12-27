@@ -1,6 +1,8 @@
 # OSC 7501：对齐 Program Status Protocol rev 0.4
 
-状态：**未实现，2026-11-25 记录**。实现时按本文的 P0→P2 顺序做，验收用文末的测试清单。
+2026-12-27 核对结果见 [Server 计划 §65](COBDECK-SERVER-PLAN.md#65-m4-与-v1v4-验收2026-12-27)。[记录解析](../crates/cob-agent/src/program_status.rs)、[状态归属与已读](../crates/cob-agent/src/status.rs) 和 [PTY 查询应答](../crates/cob-session/src/actor.rs) 已接入。真实 Claude Code 有上报，Codex 本次只观察到进程归属。P2 采样频率保持现状。
+
+以下为 2026-11-25 形成的设计和当时的实现对比。
 
 本文来自一次与 ELYTerminal（<https://github.com/ELY-Open-Source/ELYTerminal>，同机也可参考 `elyterminal` 仓库）的 Agent 状态方案对比。结论先行：
 
@@ -8,7 +10,7 @@
 - CobDeck 目前把 OSC 7501 解析成 **JSON 方言**（`{"state":"working","task":"..."}`），与规范不兼容；真实生态里的 Claude Code 2.1.295+、Codex 0.163+、OpenCode 2 发的是 `state=working:id=...:kind=...:progress=...:app=...:title=<base64>:msg=<base64>`。我们现在读不懂，状态实际只靠进程归属 + 屏幕清单。
 - 目标不是照搬 ELYTerminal，而是**保留 CobDeck 的覆盖与防伪造，换掉 7501 的协议层**：规范 7501 作为权威状态源，进程树继续做身份/版本/防伪造，屏幕清单只留给不报 7501 的 Agent（Gemini/Cursor/Amp）和可见审批 UI。
 
-## 1. 现状（代码锚点）
+## 1. 设计时的现状（代码锚点）
 
 | 位置 | 现在做什么 |
 | --- | --- |

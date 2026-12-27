@@ -590,11 +590,8 @@ mod tests {
         );
 
         let error = ProtocolError::new(ErrorCode::NotFound, "interaction not found: p-1");
-        let wire = json_round_trip(&ProtocolError {
-            code: ErrorCode::NotFound,
-            message: error.message.clone(),
-            retryable: None,
-        });
+        let wire = json_round_trip(&error);
+        assert!(wire.get("file_revision").is_none());
         assert_eq!(wire["code"], "not_found");
         assert!(!wire.as_object().unwrap().contains_key("retryable"));
         assert_eq!(ErrorCode::InvalidParams.as_str(), "invalid_params");
