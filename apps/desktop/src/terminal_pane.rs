@@ -565,6 +565,20 @@ impl TerminalPane {
         self.plain_ssh
     }
 
+    pub(crate) fn transport_label(&self) -> String {
+        if self.connecting {
+            return tr("连接中");
+        }
+        if self.session.is_none() || self.exit.is_some() {
+            return tr("未连接");
+        }
+        match self.transport {
+            Transport::Local { .. } => tr("本地终端"),
+            Transport::PendingRemote { .. } => "SSH (PTY)".into(),
+            Transport::Server { .. } => "Server (PTY)".into(),
+        }
+    }
+
     fn lookup_server_record(&self) -> Option<ServerSessionRecord> {
         self.server_scope.as_ref().and_then(ServerSessionScope::get)
     }

@@ -6469,6 +6469,8 @@ pub struct DeckApp {
     /// generation remounts it on the requested page.
     settings_page: usize,
     settings_generation: u64,
+    connection_rows: Vec<(String, String)>,
+    status_request: u64,
     /// Page row selected by arrow navigation in Settings. `None` means focus
     /// is owned by GPUI in the search box or the active page.
     settings_nav: Option<usize>,
@@ -8212,6 +8214,8 @@ impl DeckApp {
             settings_open: false,
             settings_page: 0,
             settings_generation: 0,
+            connection_rows: Vec::new(),
+            status_request: 0,
             settings_nav: None,
             settings_search_focus: None,
             settings_sidebar_focus: None,
@@ -15819,6 +15823,7 @@ impl DeckApp {
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
         self.settings_page = 0;
+        self.refresh_connection_status(cx);
         self.settings_generation = self.settings_generation.wrapping_add(1);
         self.reset_settings_keyboard_state();
         self.recording_shortcut = None;
@@ -17445,6 +17450,118 @@ impl DeckApp {
                 }
             }
         }
+    }
+
+    fn refresh_connection_status(&mut self, cx: &mut Context<Self>) {
+        self.status_request = self.status_request.wrapping_add(1);
+        let request = self.status_request;
+        cx.notify();
+        let space = self.current_space();
+        let terminal = space
+            .and_then(Space::active_pane)
+            .and_then(PaneItem::terminal)
+            .map(|pane| pane.read(cx).transport_label())
+            .unwrap_or_else(|| tr("当前面板不是终端"));
+        let mut rows = vec![
+            (
+                "CobDeck".to_string(),
+                format!(
+                    "{} · {} / {}",
+                    cob_brand::VERSION,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+            ),
+            (tr("当前终端"), terminal),
+        ];
+        let Some(remote) = &self.remote else {
+            rows.push((
+                tr("工作区服务"),
+                if self.is_remote() {
+                    tr("未连接")
+                } else {
+                    tr("本地工作区")
+                },
+            ));
+            self.connection_rows = rows;
+            return;
+        };
+        rows.push((
+            "SSH".into(),
+            if remote.control.is_connected_now() {
+                remote.label()
+            } else {
+                tr("未连接")
+            },
+        ));
+        let Some(client) = space
+            .and_then(|s| s.backend.as_ref())
+            .and_then(Backend::server)
+            .map(ServerFs::client)
+        else {
+            rows.push((
+                tr("工作区服务"),
+                if space.is_some_and(|s| s.backend_connecting) {
+                    tr("正在准备")
+                } else {
+                    tr("服务不可用")
+                },
+            ));
+            self.connection_rows = rows;
+            return;
+        };
+        self.connection_rows = rows.clone();
+        self.connection_rows
+            .push(("Server RPC".into(), tr("连接中")));
+        let generation = self.host_generation;
+        let ws = self.active_ws.clone();
+        let probe = crate::runtime::runtime().spawn(async move {
+            let started = std::time::Instant::now();
+            // Only limit the UI wait. Let the client clean up its pending RPC on timeout.
+            let health = tokio::spawn(async move { client.health().await });
+            let result = tokio::time::timeout(Duration::from_secs(3), health).await;
+            (result, started.elapsed().as_millis())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = probe.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.host_generation != generation
+                    || app.active_ws != ws
+                    || app.status_request != request
+                    || !app.settings_open
+                {
+                    return;
+                }
+                match result {
+                    Ok((Ok(Ok(Ok(info))), ms)) => {
+                        rows.push((
+                            "Server RPC".into(),
+                            format!("{} · {} · {ms} ms", tr("已响应"), info.status),
+                        ));
+                        rows.push((
+                            "Server".into(),
+                            format!(
+                                "{} · {} / {}",
+                                info.server_version, info.platform.os, info.platform.arch
+                            ),
+                        ));
+                        rows.push((tr("协议版本"), info.protocol_version.to_string()));
+                        rows.push((tr("运行时间（秒）"), (info.uptime_ms / 1000).to_string()));
+                    }
+                    Ok((Err(_), _)) => rows.push(("Server RPC".into(), tr("健康检查超时"))),
+                    Ok((Ok(Ok(Err(error))), _)) => rows.push((
+                        "Server RPC".into(),
+                        format!("{} · {error}", tr("健康检查失败")),
+                    )),
+                    Ok((Ok(Err(_)), _)) | Err(_) => {
+                        rows.push(("Server RPC".into(), tr("健康检查失败")))
+                    }
+                }
+                app.connection_rows = rows;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn run_command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
@@ -20258,6 +20375,34 @@ mod session_pane_zoom_tests {
                 );
             });
         });
+    }
+
+    #[gpui_kit::test]
+    fn settings_connection_card_refresh(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.agents_scanning = true;
+                app.open_settings(window, cx);
+                app.connection_rows.extend([
+                    ("SSH".into(), "test@example".into()),
+                    ("Server RPC".into(), "ok".into()),
+                    ("Server".into(), "linux / x86_64".into()),
+                ]);
+            });
+        });
+        draw_settings(&mut shell);
+        shell.cx.simulate_keystrokes("ctrl-4");
+        draw_settings(&mut shell);
+        let bounds = shell.cx.debug_bounds("connection-status-card").unwrap();
+        assert!(bounds.size.height > gpui_kit::px(0.));
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.refresh_connection_status(cx);
+                assert!(!app.connection_rows.iter().any(|(k, _)| k == "Server RPC"));
+            });
+        });
+        draw_settings(&mut shell);
     }
 
     #[gpui_kit::test]
@@ -23078,6 +23223,7 @@ impl DeckApp {
             .child(settings_view(
                 cx.entity().downgrade(),
                 self.settings_page,
+                self.connection_rows.clone(),
                 self.settings_generation,
                 self.recording_shortcut.clone(),
                 self.agent_views.clone(),
@@ -24179,9 +24325,54 @@ fn settings_page_shortcut(keystroke: &gpui_kit::Keystroke) -> Option<usize> {
     Some(digit - 1)
 }
 
+fn connection_card(app: WeakEntity<DeckApp>, rows: Vec<(String, String)>) -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        let app = app.clone();
+        v_flex()
+            .id("connection-status-card")
+            .debug_selector(|| "connection-status-card".into())
+            .w_full()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(tr("CobDeck 连接状态"))
+                    .child(
+                        Button::new("refresh-connection-status")
+                            .ghost()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .tooltip(tr("刷新"))
+                            .on_click(move |_, _, cx| {
+                                let _ =
+                                    app.update(cx, |this, cx| this.refresh_connection_status(cx));
+                            }),
+                    ),
+            )
+            .children(rows.iter().enumerate().map(|(ix, (key, value))| {
+                h_flex()
+                    .id(("connection-status-row", ix))
+                    .gap_3()
+                    .text_sm()
+                    .child(
+                        div()
+                            .w(px(135.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(key.clone()),
+                    )
+                    .child(div().flex_1().min_w_0().child(value.clone()))
+            }))
+    })
+}
+
 fn settings_view(
     app: WeakEntity<DeckApp>,
     page: usize,
+    connection_rows: Vec<(String, String)>,
     generation: u64,
     recording: Option<String>,
     agent_views: Vec<AgentView>,
@@ -24566,6 +24757,7 @@ fn settings_view(
             SettingPage::new(tr("连接"))
                 .icon(IconName::Globe)
                 .description(tr("SSH 会话、连接与恢复"))
+                .group(SettingGroup::new().items([connection_card(app.clone(), connection_rows)]))
                 .group(
                     SettingGroup::new().title("SSH").items([
                         SettingItem::new(

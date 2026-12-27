@@ -1,4 +1,49 @@
 _version: 2
+"CobDeck 连接状态":
+  en: "CobDeck connection status"
+  zh-CN: "CobDeck 连接状态"
+"连接中":
+  en: "Connecting"
+  zh-CN: "连接中"
+"未连接":
+  en: "Disconnected"
+  zh-CN: "未连接"
+"本地终端":
+  en: "Local terminal"
+  zh-CN: "本地终端"
+"当前终端":
+  en: "Current terminal"
+  zh-CN: "当前终端"
+"当前面板不是终端":
+  en: "No active terminal"
+  zh-CN: "当前面板不是终端"
+"工作区服务":
+  en: "Workspace service"
+  zh-CN: "工作区服务"
+"正在准备":
+  en: "Starting"
+  zh-CN: "正在准备"
+"服务不可用":
+  en: "Unavailable"
+  zh-CN: "服务不可用"
+"健康检查超时":
+  en: "Health check timed out"
+  zh-CN: "健康检查超时"
+"健康检查失败":
+  en: "Health check failed"
+  zh-CN: "健康检查失败"
+"本地工作区":
+  en: "Local workspace"
+  zh-CN: "本地工作区"
+"已响应":
+  en: "Responded"
+  zh-CN: "已响应"
+"协议版本":
+  en: "Protocol version"
+  zh-CN: "协议版本"
+"运行时间（秒）":
+  en: "Uptime (seconds)"
+  zh-CN: "运行时间（秒）"
 "远程工作区 {root} 的文件服务暂不可用，SSH 终端仍可使用：{error}":
   en: "File services for remote workspace {root} are unavailable. SSH terminals remain usable: {error}"
   zh-CN: "远程工作区 {root} 的文件服务暂不可用，SSH 终端仍可使用：{error}"
