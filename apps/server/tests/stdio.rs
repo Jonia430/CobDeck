@@ -1643,6 +1643,7 @@ async fn workspace_files_git_and_events_over_stdio() {
         .request_typed(
             METHOD_GIT_LOG,
             &cob_server_protocol::GitLogParams {
+                offset: 0,
                 workspace_id: info.id.clone(),
                 limit: 5,
             },
@@ -2328,6 +2329,7 @@ done
         .request_typed(
             METHOD_GIT_LOG,
             &cob_server_protocol::GitLogParams {
+                offset: 0,
                 workspace_id: info.id.clone(),
                 limit: 5,
             },
@@ -2645,6 +2647,7 @@ async fn long_git_status_cancel_and_followup_over_stdio() {
         id: 12,
         method: METHOD_GIT_LOG.into(),
         params: serde_json::to_value(cob_server_protocol::GitLogParams {
+            offset: 0,
             workspace_id: info.id.clone(),
             limit: 5,
         })

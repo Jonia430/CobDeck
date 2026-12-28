@@ -1139,6 +1139,8 @@ fn default_git_log_limit() -> u32 {
 /// Parameters of `git.log`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitLogParams {
+    #[serde(default)]
+    pub offset: u32,
     pub workspace_id: String,
     #[serde(default = "default_git_log_limit")]
     pub limit: u32,

@@ -98,9 +98,18 @@ _version: 2
 "Split":
   en: "Split"
   zh-CN: "分栏"
-"提交图":
-  en: "Commit graph"
-  zh-CN: "提交图"
+"提交历史":
+  en: "Commit history"
+  zh-CN: "提交历史"
+"复制提交哈希":
+  en: "Copy commit hash"
+  zh-CN: "复制提交哈希"
+"加载更多提交":
+  en: "Load more commits"
+  zh-CN: "加载更多提交"
+"提交历史已变化或服务端不支持分页，请刷新或升级服务端":
+  en: "History changed or pagination is unavailable. Refresh or update the server."
+  zh-CN: "提交历史已变化或服务端不支持分页，请刷新或升级服务端"
 "没有提交":
   en: "No commits"
   zh-CN: "没有提交"
@@ -2314,3 +2323,9 @@ _version: 2
 "关闭窗口会中断 {count} 个正在处理任务的 Agent 对话。":
   en: "Closing this window will interrupt {count} active Agent chats."
   zh-CN: "关闭窗口会中断 {count} 个正在处理任务的 Agent 对话。"
+"全部折叠":
+  en: "Collapse all"
+  zh-CN: "全部折叠"
+"关闭搜索":
+  en: "Close search"
+  zh-CN: "关闭搜索"

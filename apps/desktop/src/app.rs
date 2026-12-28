@@ -3211,7 +3211,7 @@ const SIDEBAR_GROUP_HEADER_HEIGHT: f32 = 32.0;
 /// border inside the box (the tab bar's wrapper adds its border on top of the
 /// strip), so it is one pixel taller to end on the same line.
 const TOOL_HEADER_HEIGHT: f32 = TAB_STRIP_HEIGHT + 1.0;
-const GIT_LOG_LIMIT: usize = 15;
+const GIT_LOG_LIMIT: usize = 50;
 /// Refresh the session actor's 2s drag-hold timeout well before it expires.
 const PTY_DRAG_HOLD_REFRESH: Duration = Duration::from_millis(500);
 /// Quiet time after a workspace switch before its Git status is reloaded.
@@ -3378,6 +3378,8 @@ struct GitInfo {
     ahead: u32,
     behind: u32,
     commits: Vec<GitCommit>,
+    more_history: bool,
+    loading_history: bool,
     files: Vec<GitFileRow>,
     /// Paths Git reports as ignored. Directories keep Git's trailing slash.
     ignored: Vec<String>,
@@ -3394,6 +3396,8 @@ impl Default for GitInfo {
             ahead: 0,
             behind: 0,
             commits: Vec::new(),
+            more_history: false,
+            loading_history: false,
             files: Vec::new(),
             ignored: Vec::new(),
             error: None,
@@ -3416,7 +3420,9 @@ impl GitInfo {
             },
             ahead: status.ahead,
             behind: status.behind,
-            commits,
+            more_history: commits.len() > GIT_LOG_LIMIT,
+            loading_history: false,
+            commits: commits.into_iter().take(GIT_LOG_LIMIT).collect(),
             files: status
                 .files
                 .iter()
@@ -3934,7 +3940,7 @@ mod file_shortcut_tests {
     }
 
     #[gpui_kit::test]
-    fn root_click_collapses_and_reopens_the_tree(cx: &mut TestAppContext) {
+    fn tree_starts_with_root_children_and_only_folders_collapse(cx: &mut TestAppContext) {
         let mut tree = cx.update(|cx| {
             gpui_kit::init(cx);
             FileTree::new(cx, "root".into(), "/workspace", false)
@@ -3942,28 +3948,16 @@ mod file_shortcut_tests {
         tree.insert_children("", vec![dir_entry("src")]);
         tree.rebuild_rows();
 
-        assert_eq!(tree.rows.len(), 2);
-        assert_eq!(tree.rows[0].path, "/workspace");
-        assert!(tree.rows[0].relative_path.is_empty());
-        assert!(tree.rows[0].expanded);
-        assert_eq!(
-            tree.apply_click("", true, false, false, 1),
-            FileRowActivation::ToggleDirectory
-        );
-        assert_eq!(tree.toggle_directory(""), Some(false));
         assert_eq!(tree.rows.len(), 1);
-        assert!(!tree.rows[0].expanded);
-
-        tree.rebuild_rows();
+        assert_eq!(tree.rows[0].relative_path, "src");
+        assert_eq!(tree.rows[0].depth, 0);
+        assert_eq!(tree.toggle_directory(""), None);
+        tree.insert_children("src", vec![file_entry("src/main.rs")]);
+        assert_eq!(tree.toggle_directory("src"), Some(true));
+        assert_eq!(tree.rows[1].relative_path, "src/main.rs");
+        assert_eq!(tree.rows[1].depth, 1);
+        assert_eq!(tree.toggle_directory("src"), Some(false));
         assert_eq!(tree.rows.len(), 1);
-
-        assert_eq!(
-            tree.apply_click("", true, false, false, 1),
-            FileRowActivation::ToggleDirectory
-        );
-        assert_eq!(tree.toggle_directory(""), Some(true));
-        assert_eq!(tree.rows.len(), 2);
-        assert!(tree.rows[0].expanded);
     }
 
     #[test]
@@ -4657,18 +4651,7 @@ impl FileTree {
 
     fn rebuild_rows(&mut self) {
         let mut rows = Vec::new();
-        let root_expanded = self.expanded.contains("");
-        rows.push(FileTreeRow {
-            path: self.workspace_root.clone(),
-            relative_path: String::new(),
-            label: self.root_label.clone(),
-            depth: 0,
-            is_dir: true,
-            expanded: root_expanded,
-        });
-        if root_expanded {
-            self.push_rows("", 1, &mut rows);
-        }
+        self.push_rows("", 0, &mut rows);
         self.selection.retain_visible(&rows);
         self.rows = Arc::new(rows);
     }
@@ -4708,7 +4691,7 @@ impl FileTree {
     }
 
     fn toggle_directory(&mut self, path: &str) -> Option<bool> {
-        if !path.is_empty() && !self.dirs.contains(path) {
+        if path.is_empty() || !self.dirs.contains(path) {
             return None;
         }
         let expanded = if self.expanded.remove(path) {
@@ -13366,27 +13349,16 @@ impl DeckApp {
         let Some(space) = self.spaces.get_mut(&ws_id) else {
             return;
         };
-        if space.files.rows.len() <= 1 {
+        let len = space.files.rows.len();
+        if len == 0 {
             return;
         }
-        let current = space
-            .files
-            .active_path()
-            .and_then(|path| space.files.row_index(path));
+        let current = space.files.active_path().and_then(|path| space.files.row_index(path));
         let next = match current {
-            Some(ix) if forward => (ix + 1..space.files.rows.len())
-                .find(|candidate| !space.files.rows[*candidate].relative_path.is_empty()),
-            Some(ix) => (0..ix)
-                .rev()
-                .find(|candidate| !space.files.rows[*candidate].relative_path.is_empty()),
-            None if forward => (0..space.files.rows.len())
-                .find(|candidate| !space.files.rows[*candidate].relative_path.is_empty()),
-            None => (0..space.files.rows.len())
-                .rev()
-                .find(|candidate| !space.files.rows[*candidate].relative_path.is_empty()),
-        };
-        let Some(next) = next.or(current) else {
-            return;
+            Some(ix) if forward => (ix + 1).min(len - 1),
+            Some(ix) => ix.saturating_sub(1),
+            None if forward => 0,
+            None => len - 1,
         };
         let path = space.files.rows[next].relative_path.clone();
         space.files.selection.select_only(&path);
@@ -13436,18 +13408,9 @@ impl DeckApp {
         let Some(space) = self.spaces.get_mut(&ws_id) else {
             return;
         };
-        if space.files.row_index(&parent).is_some() {
-            if parent.is_empty() {
-                space.files.selection.clear();
-            } else {
-                space.files.selection.select_only(&parent);
-                if let Some(ix) = space.files.row_index(&parent) {
-                    space
-                        .files
-                        .scroll_handle
-                        .scroll_to_item(ix, gpui_kit::ScrollStrategy::Nearest);
-                }
-            }
+        if let Some(ix) = space.files.row_index(&parent) {
+            space.files.selection.select_only(&parent);
+            space.files.scroll_handle.scroll_to_item(ix, gpui_kit::ScrollStrategy::Nearest);
         }
         space.files.focus_handle.focus(window, cx);
         self.refresh_files_panel(cx);
@@ -13759,7 +13722,7 @@ impl DeckApp {
         cx.notify();
     }
 
-    fn run_search(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn run_search(&mut self, cx: &mut Context<Self>) {
         if !self.tool_visible || self.tool_tab != ToolKind::Search {
             self.cancel_search();
             return;
@@ -15046,6 +15009,42 @@ impl DeckApp {
             .cloned()
     }
 
+    pub(crate) fn load_more_history(&mut self, cx: &mut Context<Self>) {
+        let ws_id = self.active_ws.clone();
+        let Some(space) = self.spaces.get_mut(&ws_id) else { return };
+        let Some(backend) = space.backend().cloned() else { return };
+        let git = &mut space.git;
+        if !git.more_history || git.loading_history { return }
+        let count = git.commits.len();
+        // Repeat the boundary commit to detect a moving HEAD or an older server ignoring offset.
+        let log = backend.git_log(GIT_LOG_LIMIT as u32 + 2, (count - 1) as u32);
+        git.loading_history = true;
+        self.refresh_tool_panels(cx);
+        cx.spawn(async move |this, cx| {
+            let result = log.resolve().await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(space) = this.spaces.get_mut(&ws_id) else { return };
+                let git = &mut space.git;
+                if !git.loading_history || git.commits.len() != count { return }
+                git.loading_history = false;
+                match result {
+                    Ok(log) => {
+                        let page = commits_from_protocol(log);
+                        if page.first().map(|c| &c.hash) == git.commits.last().map(|c| &c.hash) {
+                            git.more_history = page.len() > GIT_LOG_LIMIT + 1;
+                            git.commits.extend(page.into_iter().skip(1).take(GIT_LOG_LIMIT));
+                        } else {
+                            git.error = Some(tr("提交历史已变化或服务端不支持分页，请刷新或升级服务端").into());
+                        }
+                    }
+                    Err(error) => git.error = Some(error.to_string().into()),
+                }
+                this.refresh_tool_panels(cx);
+                cx.notify();
+            });
+        }).detach();
+    }
+
     /// Both hosts deliver typed status and log results off the UI thread.
     fn load_git_info(&mut self, require_visible: bool, cx: &mut Context<Self>) {
         let Some(backend) = self.current_space().and_then(Space::backend).cloned() else {
@@ -15056,7 +15055,7 @@ impl DeckApp {
         self.git_generation = self.git_generation.wrapping_add(1);
         let generation = self.git_generation;
         let status = backend.git_status();
-        let log = backend.git_log(GIT_LOG_LIMIT as u32);
+        let log = backend.git_log(GIT_LOG_LIMIT as u32 + 1, 0);
         cx.spawn(async move |this, cx| {
             let status = status.resolve().await;
             let log = log.resolve().await;
@@ -15071,7 +15070,14 @@ impl DeckApp {
                 let Some(space) = this.spaces.get_mut(&ws_id) else {
                     return;
                 };
-                space.git = server_git_info(status, log);
+                let mut git = server_git_info(status, log);
+                if git.more_history && space.git.commits.len() > git.commits.len()
+                    && git.commits.iter().zip(&space.git.commits).all(|(a, b)| a.hash == b.hash)
+                {
+                    git.commits = std::mem::take(&mut space.git.commits);
+                    git.more_history = space.git.more_history;
+                }
+                space.git = git;
                 Self::update_chat_git(space,cx);
                 this.refresh_tool_panels(cx);
                 cx.notify();
@@ -18156,6 +18162,29 @@ impl DeckApp {
         }
         self.persist_layouts(cx);
         cx.notify();
+    }
+
+    pub(crate) fn toggle_files_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tool_tab == ToolKind::Search {
+            self.set_tool_tab(ToolKind::Files, cx);
+            if let Some(space) = self.current_space() {
+                space.files.focus_handle.focus(window, cx);
+            }
+        } else {
+            self.set_tool_tab(ToolKind::Search, cx);
+            if let Some(space) = self.current_space() {
+                space.search_input.update(cx, |input, cx| input.focus(window, cx));
+            }
+            self.run_search(cx);
+        }
+    }
+
+    pub(crate) fn collapse_files(&mut self, cx: &mut Context<Self>) {
+        if let Some(space) = self.spaces.get_mut(&self.active_ws) {
+            space.files.expanded.retain(String::is_empty);
+            space.files.rebuild_rows();
+            self.refresh_files_panel(cx);
+        }
     }
 
     fn set_tool_tab(&mut self, kind: ToolKind, cx: &mut Context<Self>) {
@@ -23599,17 +23628,12 @@ impl DeckApp {
                     cx.notify();
                 }),
             );
-        let tool_tabs = [ToolKind::Files, ToolKind::Search, ToolKind::Git]
+        let tool_tabs = [("FILES", tr("文件")), ("GIT", "Git".to_string())]
             .into_iter()
-            .map(|kind| {
-                let tooltip = match kind {
-                    ToolKind::Files => tr("文件"),
-                    ToolKind::Search => tr("搜索"),
-                    ToolKind::Git => "Git".to_string(),
-                };
+            .map(|(title, tooltip)| {
                 Tab::new()
                     .flex_1()
-                    .label(kind.title())
+                    .label(title)
                     .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             });
 
@@ -23634,14 +23658,9 @@ impl DeckApp {
                         TabBar::new("v1-tool-tabs")
                             .segmented()
                             .w_full()
-                            .selected_index(self.tool_tab.index())
+                            .selected_index(usize::from(self.tool_tab == ToolKind::Git))
                             .on_click(cx.listener(|this, index: &usize, _window, cx| {
-                                let kind = match index {
-                                    0 => ToolKind::Files,
-                                    1 => ToolKind::Search,
-                                    _ => ToolKind::Git,
-                                };
-                                this.set_tool_tab(kind, cx);
+                                this.set_tool_tab(if *index == 0 { ToolKind::Files } else { ToolKind::Git }, cx);
                             }))
                             .children(tool_tabs),
                     ),
@@ -23728,6 +23747,7 @@ impl DeckApp {
         FilesToolData {
             ws_id: self.active_ws.clone(),
             root: space.root_display(),
+            root_label: space.files.root_label.clone(),
             rows: space.files.rows.clone(),
             selected_paths: Arc::new(space.files.selected_paths()),
             comparison_paths: space.files.comparison_paths(),
@@ -23752,18 +23772,16 @@ impl DeckApp {
         }
     }
 
-    /// Selection changes only affect the FILES snapshot. Avoid rebuilding and
-    /// repainting the SEARCH / GIT panels for every Ctrl/Shift click.
+    // Both file views can display the tree when the search query is empty.
     fn refresh_files_panel(&mut self, cx: &mut Context<Self>) {
-        let files = self
-            .current_space()
-            .map(|space| self.files_tool_data(space, cx));
-        let Some(panel) = self.tool_panels.first() else {
-            return;
-        };
-        match files {
-            Some(files) => panel.update(cx, |panel, cx| panel.set_files(files, cx)),
-            None => panel.update(cx, |panel, cx| panel.clear(cx)),
+        let files = self.current_space().map(|space| self.files_tool_data(space, cx));
+        for kind in [ToolKind::Files, ToolKind::Search] {
+            if let Some(panel) = self.tool_panels.get(kind.index()) {
+                panel.update(cx, |panel, cx| match &files {
+                    Some(data) => panel.set_files(data.clone(), cx),
+                    None => panel.clear(cx),
+                });
+            }
         }
     }
 
@@ -23790,6 +23808,8 @@ impl DeckApp {
             files: space.search.content.clone(),
         };
         let git = GitToolData {
+            more_history: space.git.more_history,
+            loading_history: space.git.loading_history,
             operation: space.git.operation.clone(),
             running: space.git_operation.clone(),
             upstream: space.git.upstream.clone(),
@@ -23831,7 +23851,10 @@ impl DeckApp {
         {
             panel.update(cx, |panel, cx| match kind {
                 ToolKind::Files => panel.set_files(files.clone(), cx),
-                ToolKind::Search => panel.set_search(search.clone(), cx),
+                ToolKind::Search => {
+                    panel.set_files(files.clone(), cx);
+                    panel.set_search(search.clone(), cx);
+                }
                 ToolKind::Git => panel.set_git(git.clone(), cx),
             });
         }

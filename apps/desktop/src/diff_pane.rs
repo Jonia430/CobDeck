@@ -1051,6 +1051,7 @@ impl DiffPane {
         let mut lines = header.message.lines();
         let subject = lines.next().unwrap_or("").to_string();
         let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+        let full_hash = header.hash.clone();
         let mut banner = v_flex()
             .id("v1-commit-detail-header")
             .w_full()
@@ -1066,40 +1067,63 @@ impl DiffPane {
                     .gap_2()
                     .items_center()
                     .child(
-                        Label::new(hash)
-                            .id("v1-commit-detail-hash")
-                            .text_xs()
-                            .font_semibold(),
+                        Label::new(subject)
+                            .id("v1-commit-detail-subject")
+                            .min_w_0()
+                            .flex_1()
+                            .text_sm()
+                            .font_semibold()
+                            .whitespace_normal(),
                     )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .rounded_md()
+                            .bg(cx.theme().muted)
+                            .pl_2()
+                            .gap_1()
+                            .child(
+                                Label::new(hash)
+                                    .id("v1-commit-detail-hash")
+                                    .text_xs()
+                                    .font_semibold(),
+                            )
+                            .child(
+                                Button::new("commit-copy-hash")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(gpui_kit::assets::IconName::Copy)
+                                    .tooltip(tr("复制提交哈希"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(full_hash.clone()));
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(muted)
                     .child(
                         Label::new(header.author.clone())
                             .id("v1-commit-detail-author")
                             .min_w_0()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(muted)
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis(),
                     )
+                    .child("·")
                     .child(
                         Label::new(header.date.clone())
                             .id("v1-commit-detail-date")
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(muted),
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis(),
                     ),
             );
-        if !subject.is_empty() {
-            banner = banner.child(
-                Label::new(subject)
-                    .id("v1-commit-detail-subject")
-                    .w_full()
-                    .text_xs()
-                    .font_semibold()
-                    .whitespace_normal(),
-            );
-        }
         if !body.is_empty() {
             banner = banner.child(
                 v_flex()

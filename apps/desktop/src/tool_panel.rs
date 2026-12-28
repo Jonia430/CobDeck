@@ -18,7 +18,7 @@ use gpui_kit::component::{
     input::{Input, InputState},
     label::Label,
     list::{List, ListDelegate, ListItem, ListState},
-    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     v_flex,
 };
@@ -47,6 +47,7 @@ const GIT_GRAPH_HEIGHT: f32 = 180.0;
 pub(crate) struct FilesToolData {
     pub ws_id: String,
     pub root: String,
+    pub root_label: SharedString,
     pub rows: Arc<Vec<FileTreeRow>>,
     /// Visible non-root paths in tree order, for batch operations and drags.
     pub selected_paths: Arc<Vec<String>>,
@@ -430,6 +431,8 @@ pub(crate) struct GitToolData {
     pub ahead: u32,
     pub behind: u32,
     pub commits: Vec<GitToolCommit>,
+    pub more_history: bool,
+    pub loading_history: bool,
     pub files: Vec<GitToolFile>,
     pub error: Option<SharedString>,
     /// The commit-message input; Enter in it commits.
@@ -1126,6 +1129,114 @@ impl ToolPanel {
         cx.notify();
     }
 
+    fn files_menu_context(&self, data: &FilesToolData) -> Rc<FilesMenuContext> {
+        Rc::new(FilesMenuContext {
+            weak: self.owner.clone(),
+            ws_id: data.ws_id.clone(),
+            workspace_root: data.root.clone(),
+            remote: data.remote,
+            clipboard: data.clipboard.clone(),
+            show_hidden: data.show_hidden,
+            comparison_paths: data.comparison_paths.clone(),
+        })
+    }
+
+    fn files_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::assets::IconName;
+
+        let Some(data) = &self.files else {
+            return div().size_full().into_any_element();
+        };
+        let searching = self.kind == ToolKind::Search;
+        let showing_results = searching && self.search.as_ref()
+            .is_some_and(|search| !search.input.read(cx).value().trim().is_empty());
+        let menu = self.files_menu_context(data);
+        let context = menu.clone();
+        let search = self.owner.clone();
+        let collapse = self.owner.clone();
+        let refresh = self.owner.clone();
+        let toolbar = h_flex()
+            .id("files-workspace-header")
+            .w_full()
+            .h(px(36.0))
+            .flex_shrink_0()
+            .items_center()
+            .pl_3()
+            .pr_1()
+            .gap_1()
+            .child(
+                Label::new(data.root_label.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .font_semibold()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis(),
+            )
+            .child(
+                Button::new("files-search-toggle")
+                    .ghost()
+                    .small()
+                    .icon(if searching { IconName::Close } else { IconName::Search })
+                    .tooltip(if searching { tr("关闭搜索") } else { tr("搜索") })
+                    .on_click(move |_, window, cx| {
+                        let search = search.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = search.update(cx, |app, cx| app.toggle_files_search(window, cx));
+                        });
+                    }),
+            )
+            .child(
+                Button::new("files-collapse")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ListCollapse)
+                    .tooltip(tr("全部折叠"))
+                    .disabled(showing_results || !data.rows.iter().any(|row| row.expanded))
+                    .on_click(move |_, window, cx| {
+                        let collapse = collapse.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = collapse.update(cx, |app, cx| app.collapse_files(cx));
+                        });
+                    }),
+            )
+            .child(
+                Button::new("files-refresh")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .tooltip(tr("刷新"))
+                    .on_click(move |_, window, cx| {
+                        let refresh = refresh.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = refresh.update(cx, |app, cx| {
+                                app.reload_files(window, cx);
+                                if showing_results {
+                                    app.run_search(cx);
+                                }
+                            });
+                        });
+                    }),
+            )
+            .child(
+                Button::new("files-more")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Ellipsis)
+                    .tooltip(tr("更多"))
+                    .dropdown_menu(move |popup, _, _| menu.menu(popup, FilesMenuTarget::workspace())),
+            )
+            .context_menu(move |popup, _, _| context.menu(popup, FilesMenuTarget::workspace()));
+
+        let content = if searching { self.search_panel(cx) } else { self.files_panel(cx) };
+        v_flex()
+            .size_full()
+            .child(toolbar)
+            .child(div().flex_1().min_h_0().overflow_hidden().child(content))
+            .into_any_element()
+    }
+
     fn files_panel(&self, _cx: &mut Context<Self>) -> AnyElement {
         let Some(data) = &self.files else {
             return div().size_full().into_any_element();
@@ -1139,15 +1250,7 @@ impl ToolPanel {
         let focus_handle = data.focus_handle.clone();
         let remote = data.remote;
         let git = FilesGitIndex::new(&data.git);
-        let menu_context = Rc::new(FilesMenuContext {
-            weak: weak.clone(),
-            ws_id: ws_id.clone(),
-            workspace_root: data.root.clone(),
-            remote,
-            clipboard: data.clipboard.clone(),
-            show_hidden: data.show_hidden,
-            comparison_paths: data.comparison_paths.clone(),
-        });
+        let menu_context = self.files_menu_context(data);
 
         let list_rows = rows.clone();
         let row_weak = weak.clone();
@@ -1741,7 +1844,11 @@ impl ToolPanel {
                     .as_ref()
                     .map(|error| Label::new(error.clone()).text_xs().text_color(danger)),
             )
-            .child(results)
+            .child(if data.input.read(cx).value().trim().is_empty() {
+                div().flex_1().min_h_0().child(self.files_panel(cx)).into_any_element()
+            } else {
+                results.into_any_element()
+            })
             .into_any_element()
     }
 
@@ -1806,6 +1913,7 @@ impl ToolPanel {
         let ahead = data.ahead;
         let behind = data.behind;
         let commit_count = data.commits.len();
+        let history_owner = self.owner.clone();
         let message = data.message.clone();
         let committing = data.committing;
         let graph_open = self.git_graph_open;
@@ -2409,7 +2517,7 @@ impl ToolPanel {
                             .text_color(muted),
                     )
                     .child(
-                        Label::new(tr("提交图"))
+                        Label::new(tr("提交历史"))
                             .id("v1-git-graph-title")
                             .text_xs()
                             .font_bold()
@@ -2417,7 +2525,7 @@ impl ToolPanel {
                     )
                     .child(div().flex_1())
                     .child(
-                        Label::new(commit_count.to_string())
+                        Label::new(if data.more_history { format!("{commit_count}+") } else { commit_count.to_string() })
                             .id("v1-git-graph-count")
                             .text_xs()
                             .text_color(muted),
@@ -2429,6 +2537,18 @@ impl ToolPanel {
                     .flex_shrink_0()
                     .child(List::new(list).size_full())
             }))
+            .when(graph_open && data.more_history, |panel| {
+                panel.child(
+                    Button::new("git-more-history")
+                        .small()
+                        .ghost()
+                        .label(tr("加载更多提交"))
+                        .disabled(data.loading_history)
+                        .on_click(move |_, _, cx| {
+                            let _ = history_owner.update(cx, |app, cx| app.load_more_history(cx));
+                        }),
+                )
+            })
             .into_any_element()
     }
 }
@@ -2479,8 +2599,7 @@ impl Focusable for ToolPanel {
 impl Render for ToolPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.kind {
-            ToolKind::Files => self.files_panel(cx),
-            ToolKind::Search => self.search_panel(cx),
+            ToolKind::Files | ToolKind::Search => self.files_view(cx),
             ToolKind::Git => self.git_panel(cx),
         }
     }

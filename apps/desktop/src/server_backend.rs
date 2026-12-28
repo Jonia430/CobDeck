@@ -517,13 +517,14 @@ impl ServerFs {
     }
 
     /// `git.log` limited to `limit` commits.
-    pub(crate) fn git_log(&self, limit: u32) -> FsReply<GitLogResult> {
+    pub(crate) fn git_log(&self, limit: u32, offset: u32) -> FsReply<GitLogResult> {
         let backend = self.clone();
         pending(async move {
             backend
                 .request(
                     METHOD_GIT_LOG,
                     &GitLogParams {
+                        offset,
                         workspace_id: backend.workspace.id.clone(),
                         limit,
                     },
@@ -3798,7 +3799,7 @@ mod tests {
         assert_eq!(params.orig_path.as_deref(), Some("src/old.rs"));
         assert!(params.staged);
 
-        let log = fs.git_log(7).resolve().await.unwrap();
+        let log = fs.git_log(7, 0).resolve().await.unwrap();
         assert_eq!(log.workspace_id, WORKSPACE_ID);
         assert_eq!(log.generation, 9);
         assert_eq!(log.commits.len(), 1);
@@ -3879,7 +3880,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(diff, FsError::NotFound(path) if path == "src/lib.rs"));
-        let log = fs.git_log(0).resolve().await.unwrap_err();
+        let log = fs.git_log(0, 0).resolve().await.unwrap_err();
         assert!(matches!(log, FsError::BadPath(path) if path == WORKSPACE_ROOT));
         let show = fs.git_show("abc1234").resolve().await.unwrap_err();
         assert!(

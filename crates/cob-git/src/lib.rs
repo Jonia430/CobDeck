@@ -2599,8 +2599,16 @@ impl GitRepo {
     }
 
     pub fn log(&self, limit: usize) -> Result<Vec<GitCommit>, GitError> {
+        self.log_page(limit, 0)
+    }
+
+    pub fn log_page(&self, limit: usize, offset: u32) -> Result<Vec<GitCommit>, GitError> {
         let root = self.root.to_string_lossy();
-        let output = self.run_command(&cob_gitcmd::log(&root, limit.clamp(1, 100)))?;
+        let mut command = cob_gitcmd::log(&root, limit.clamp(1, 100));
+        if offset > 0 {
+            command = command.literal("--skip").data(offset.to_string());
+        }
+        let output = self.run_command(&command)?;
         Ok(parse_log(&output))
     }
 

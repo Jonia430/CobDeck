@@ -229,7 +229,7 @@ fn log_with_git(
     let repo = open_repo(root)?;
     query.check()?;
     let commits = repo
-        .log(params.limit as usize)
+        .log_page(params.limit as usize, params.offset)
         .map_err(CoreError::from_git)?
         .into_iter()
         .map(|commit| GitCommitEntry {
@@ -1154,7 +1154,7 @@ fn gix_log(
     }
     let head_id = head.into_peeled_id().map_err(gix_error)?;
     let limit = (params.limit as usize).clamp(1, GIX_LOG_LIMIT);
-    let commits = gix_log_entries(query, &repo, head_id.detach(), limit)?;
+    let commits = gix_log_entries(query, &repo, head_id.detach(), params.offset, limit)?;
     Ok(Some(GitLogResult {
         workspace_id: workspace_id.to_string(),
         generation,
@@ -1171,6 +1171,7 @@ fn gix_log_entries(
     query: &Query<'_>,
     repo: &gix::Repository,
     head: gix::ObjectId,
+    mut skip: u32,
     limit: usize,
 ) -> Result<Vec<GitCommitEntry>, CoreError> {
     query.check()?;
@@ -1194,20 +1195,24 @@ fn gix_log_entries(
             break;
         }
         let commit = repo.find_commit(id).map_err(gix_error)?;
-        let author = commit.author().map_err(gix_error)?;
-        let date = author
-            .time()
-            .map_err(gix_error)?
-            .format(gix::date::time::format::SHORT)
-            .map_err(gix_error)?;
-        let summary = commit.message().map_err(gix_error)?.summary();
-        let subject = String::from_utf8_lossy(summary.as_ref()).into_owned();
-        commits.push(GitCommitEntry {
-            hash: id.attach(repo).shorten_or_id().to_string(),
-            author: String::from_utf8_lossy(author.name).into_owned(),
-            date,
-            subject,
-        });
+        if skip > 0 {
+            skip -= 1;
+        } else {
+            let author = commit.author().map_err(gix_error)?;
+            let date = author
+                .time()
+                .map_err(gix_error)?
+                .format(gix::date::time::format::SHORT)
+                .map_err(gix_error)?;
+            let summary = commit.message().map_err(gix_error)?.summary();
+            let subject = String::from_utf8_lossy(summary.as_ref()).into_owned();
+            commits.push(GitCommitEntry {
+                hash: id.attach(repo).shorten_or_id().to_string(),
+                author: String::from_utf8_lossy(author.name).into_owned(),
+                date,
+                subject,
+            });
+        }
         for parent in commit.parent_ids() {
             query.check()?;
             let parent_id = parent.detach();
@@ -1707,6 +1712,7 @@ mod tests {
                     &path,
                     0,
                     GitLogParams {
+                        offset: 0,
                         workspace_id: "ws".into(),
                         limit: 10,
                     },
@@ -1830,6 +1836,7 @@ mod tests {
             &path,
             4,
             GitLogParams {
+                offset: 0,
                 workspace_id: "ws-1".into(),
                 limit: 5,
             },
@@ -1846,6 +1853,7 @@ mod tests {
             &path,
             4,
             GitLogParams {
+                offset: 0,
                 workspace_id: "ws-1".into(),
                 limit: 0,
             },
@@ -1959,6 +1967,7 @@ mod tests {
             &path,
             0,
             GitLogParams {
+                offset: 0,
                 workspace_id: "ws-1".into(),
                 limit: 5,
             },
@@ -2284,6 +2293,7 @@ mod tests {
         );
 
         let params = GitLogParams {
+            offset: 0,
             workspace_id: "ws-1".into(),
             limit: 10,
         };
@@ -2310,6 +2320,7 @@ mod tests {
             &path,
             6,
             &GitLogParams {
+                offset: 0,
                 workspace_id: "ws-1".into(),
                 limit: 1,
             },
@@ -2467,6 +2478,7 @@ mod tests {
             dir.path(),
             0,
             GitLogParams {
+                offset: 0,
                 workspace_id: "ws-1".into(),
                 limit: 5,
             },
@@ -2911,6 +2923,7 @@ mod tests {
         );
 
         let log_params = GitLogParams {
+            offset: 0,
             workspace_id: "ws-1".into(),
             limit: 5,
         };
@@ -2964,6 +2977,7 @@ mod tests {
         );
 
         let detached_log_params = GitLogParams {
+            offset: 0,
             workspace_id: "ws-1".into(),
             limit: 5,
         };
@@ -3048,6 +3062,7 @@ mod tests {
         );
 
         let log_params = GitLogParams {
+            offset: 0,
             workspace_id: "ws-1".into(),
             limit: 5,
         };
@@ -3234,6 +3249,7 @@ mod tests {
         );
 
         let params = GitLogParams {
+            offset: 0,
             workspace_id: "ws-1".into(),
             limit: 10,
         };
@@ -3266,6 +3282,7 @@ mod tests {
             &["update-ref", &format!("refs/heads/{branch}"), &merge2],
         );
         let params = GitLogParams {
+            offset: 0,
             workspace_id: "ws-1".into(),
             limit: 10,
         };
@@ -3288,6 +3305,19 @@ mod tests {
         create_linear_history(&path, 105);
         let canon = canonical(&path);
 
+        let page = GitLogParams {
+            workspace_id: "ws-1".into(),
+            offset: 100,
+            limit: 50,
+        };
+        let tail = log_with_git(&Query::default(), "ws-1", &canon, 9, page.clone()).unwrap();
+        assert_eq!(tail.commits.len(), 5);
+        assert_eq!(tail.commits[0].subject, "commit 4");
+        assert_eq!(
+            gix_log(&Query::default(), "ws-1", &canon, 9, &page).unwrap().unwrap(),
+            tail
+        );
+
         for (limit, expected) in [
             (1u32, 1usize),
             (5, 5),
@@ -3298,6 +3328,7 @@ mod tests {
             (u32::MAX, 100),
         ] {
             let params = GitLogParams {
+                offset: 0,
                 workspace_id: "ws-1".into(),
                 limit,
             };
@@ -3325,6 +3356,7 @@ mod tests {
             &canon,
             9,
             GitLogParams {
+                offset: 0,
                 workspace_id: "ws-1".into(),
                 limit: 0,
             },
@@ -3354,6 +3386,7 @@ mod tests {
             staged: false,
         };
         let log_params = GitLogParams {
+            offset: 0,
             workspace_id: "ws-1".into(),
             limit: 5,
         };
@@ -3422,6 +3455,7 @@ mod tests {
                 .code
         );
         let broken_log = GitLogParams {
+            offset: 0,
             workspace_id: "ws-1".into(),
             limit: 5,
         };

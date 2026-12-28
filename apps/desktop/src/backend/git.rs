@@ -113,15 +113,16 @@ impl Backend {
             Self::Local(w) => native(w, false, |root| git::status(LOCAL, root, 0)),
         }
     }
-    pub(crate) fn git_log(&self, limit: u32) -> FsReply<GitLogResult> {
+    pub(crate) fn git_log(&self, limit: u32, offset: u32) -> FsReply<GitLogResult> {
         match self {
-            Self::Server(s) => s.git_log(limit),
+            Self::Server(s) => s.git_log(limit, offset),
             Self::Local(w) => native(w, false, move |root| {
                 git::log(
                     LOCAL,
                     root,
                     0,
                     GitLogParams {
+                        offset,
                         workspace_id: LOCAL.into(),
                         limit,
                     },
