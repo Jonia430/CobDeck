@@ -32,7 +32,8 @@ pub(crate) fn search(
 ) -> Result<FilesSearchResult, CoreError> {
     run_cancellable(cancel, |token| {
         let options = search_options(params.options);
-        let response = index.search(&params.query, &options, token)
+        let response = index
+            .search(&params.query, &options, token)
             .map_err(search_error)?;
         if token.is_some_and(Cancellation::is_cancelled) {
             return Err(cancelled_error());
@@ -72,13 +73,16 @@ pub(crate) fn find(
 ) -> Result<FilesFindResult, CoreError> {
     run_cancellable(cancel, |token| {
         let options = search_options(params.options);
-        let response = index.find(&params.query, &options, token).map_err(search_error)?;
+        let response = index
+            .find(&params.query, &options, token)
+            .map_err(search_error)?;
         if token.is_some_and(Cancellation::is_cancelled) {
             return Err(cancelled_error());
         }
         Ok(FilesFindResult {
             workspace_id: workspace_id.to_string(),
-            hits: response.hits
+            hits: response
+                .hits
                 .into_iter()
                 .map(|hit| FileFindHit {
                     path: hit.path,

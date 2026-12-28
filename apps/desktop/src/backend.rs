@@ -211,14 +211,10 @@ impl Backend {
         force: bool,
     ) -> FsReply<WriteResult> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.write_file_encoded(
-                path,
-                text,
-                encoding,
-                eol,
-                expected_etag,
-                force,
-            ).inspect(|_| fs.invalidate_search(&[path.to_owned()]))),
+            Self::Local(fs) => FsReply::Ready(
+                fs.write_file_encoded(path, text, encoding, eol, expected_etag, force)
+                    .inspect(|_| fs.invalidate_search(&[path.to_owned()])),
+            ),
             Self::Server(fs) => {
                 fs.write_file_encoded(path, text, encoding, eol, expected_etag, force)
             }
@@ -261,7 +257,8 @@ impl Backend {
                 options.timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
                 let query = query.to_owned();
                 blocking(move || {
-                    index.find(&query, &options, cancel.as_ref())
+                    index
+                        .find(&query, &options, cancel.as_ref())
                         .map(|result| NameSearchResult {
                             hits: result.hits,
                             truncated: result.truncated,
@@ -285,28 +282,42 @@ impl Backend {
 
     pub(crate) fn create_file(&self, path: &str) -> FsReply<()> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.create_file(path).map(|_| ()).inspect(|_| fs.invalidate_search(&[path.to_owned()]))),
+            Self::Local(fs) => FsReply::Ready(
+                fs.create_file(path)
+                    .map(|_| ())
+                    .inspect(|_| fs.invalidate_search(&[path.to_owned()])),
+            ),
             Self::Server(fs) => fs.create_file(path),
         }
     }
 
     pub(crate) fn create_dir(&self, path: &str) -> FsReply<()> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.create_dir(path).map(|_| ()).inspect(|_| fs.invalidate_search(&[path.to_owned()]))),
+            Self::Local(fs) => FsReply::Ready(
+                fs.create_dir(path)
+                    .map(|_| ())
+                    .inspect(|_| fs.invalidate_search(&[path.to_owned()])),
+            ),
             Self::Server(fs) => fs.create_dir(path),
         }
     }
 
     pub(crate) fn rename(&self, from: &str, to: &str) -> FsReply<()> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.rename(from, to).inspect(|_| fs.invalidate_search(&[from.to_owned(), to.to_owned()]))),
+            Self::Local(fs) => FsReply::Ready(
+                fs.rename(from, to)
+                    .inspect(|_| fs.invalidate_search(&[from.to_owned(), to.to_owned()])),
+            ),
             Self::Server(fs) => fs.rename(from, to),
         }
     }
 
     pub(crate) fn copy(&self, from: &str, to: &str) -> FsReply<()> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.copy(from, to).inspect(|_| fs.invalidate_search(&[to.to_owned()]))),
+            Self::Local(fs) => FsReply::Ready(
+                fs.copy(from, to)
+                    .inspect(|_| fs.invalidate_search(&[to.to_owned()])),
+            ),
             Self::Server(fs) => fs.copy(from, to),
         }
     }
@@ -324,7 +335,10 @@ impl Backend {
                 let path = path.to_string();
                 if trash {
                     if fs.can_recycle() {
-                        FsReply::Ready(fs.delete_to_trash(&path).inspect(|_| fs.invalidate_search(&[path.clone()])))
+                        FsReply::Ready(
+                            fs.delete_to_trash(&path)
+                                .inspect(|_| fs.invalidate_search(&[path.clone()])),
+                        )
                     } else {
                         // Never turn a requested recycle into a silent
                         // permanent delete; the caller asks again.
@@ -348,7 +362,10 @@ impl Backend {
     /// server host's system trash.
     pub(crate) fn restore_trash(&self, path: &str) -> FsReply<()> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.restore_from_trash(path).inspect(|_| fs.invalidate_search(&[path.to_owned()]))),
+            Self::Local(fs) => FsReply::Ready(
+                fs.restore_from_trash(path)
+                    .inspect(|_| fs.invalidate_search(&[path.to_owned()])),
+            ),
             Self::Server(fs) => fs.restore_trash(path),
         }
     }
@@ -368,9 +385,9 @@ impl Backend {
                 let mut options = options;
                 options.timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
                 blocking(move || {
-                    let result =
-                        index.search(&query, &options, cancel.as_ref())
-                            .map_err(|e| FsError::Io(e.to_string()))?;
+                    let result = index
+                        .search(&query, &options, cancel.as_ref())
+                        .map_err(|e| FsError::Io(e.to_string()))?;
                     Ok(RemoteContentResult {
                         files: crate::search_model::group_search_hits(result.hits),
                         truncated: result.truncated,

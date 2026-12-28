@@ -26,7 +26,12 @@ pub(crate) enum SearchToggle {
 
 impl Default for SearchQueryOptions {
     fn default() -> Self {
-        Self { fuzzy: true, case_sensitive: false, whole_word: false, regex: false }
+        Self {
+            fuzzy: true,
+            case_sensitive: false,
+            whole_word: false,
+            regex: false,
+        }
     }
 }
 
@@ -87,9 +92,19 @@ pub(crate) struct SearchLocation {
 
 impl ContentHitRow {
     fn new(line: usize, preview: String, start: usize, len: usize, range: Range<usize>) -> Self {
-        let offset = |n| preview.char_indices().nth(n).map_or(preview.len(), |(i, _)| i);
+        let offset = |n| {
+            preview
+                .char_indices()
+                .nth(n)
+                .map_or(preview.len(), |(i, _)| i)
+        };
         let highlight = offset(start)..offset(start.saturating_add(len));
-        Self { line, preview, highlight, range }
+        Self {
+            line,
+            preview,
+            highlight,
+            range,
+        }
     }
 
     pub fn location(&self) -> SearchLocation {
@@ -107,15 +122,25 @@ impl ContentHitRow {
         // character consumes roughly two Latin cells in the result font.
         let units = |c: char| if c.is_ascii() { 1 } else { 2 };
         let width = ((panel_width - 76.) / 7.).max(10.) as usize;
-        let visible_match = self.preview[self.highlight.clone()].chars().take(12).map(units).sum::<usize>();
+        let visible_match = self.preview[self.highlight.clone()]
+            .chars()
+            .take(12)
+            .map(units)
+            .sum::<usize>();
         let mut budget = width.saturating_sub(visible_match.min(width / 2));
         let mut skip = prefix.len();
         for (i, c) in prefix.char_indices().rev() {
-            if units(c) > budget { break; }
+            if units(c) > budget {
+                break;
+            }
             skip = i;
             budget -= units(c);
         }
-        let mut text = if skip > 0 { String::from("…") } else { String::new() };
+        let mut text = if skip > 0 {
+            String::from("…")
+        } else {
+            String::new()
+        };
         text.push_str(&prefix[skip..]);
         let offset = text.len();
         text.push_str(&self.preview[self.highlight.start..]);
@@ -148,7 +173,10 @@ fn group_hits(hits: impl Iterator<Item = (String, ContentHitRow)>) -> Vec<Conten
     let mut positions = HashMap::new();
     for (path, row) in hits {
         let index = *positions.entry(path.clone()).or_insert_with(|| {
-            grouped.push(ContentFileRow { path, hits: Vec::new() });
+            grouped.push(ContentFileRow {
+                path,
+                hits: Vec::new(),
+            });
             grouped.len() - 1
         });
         grouped[index].hits.push(row);
@@ -158,13 +186,31 @@ fn group_hits(hits: impl Iterator<Item = (String, ContentHitRow)>) -> Vec<Conten
 
 pub(crate) fn group_search_hits(hits: Vec<SearchHit>) -> Vec<ContentFileRow> {
     group_hits(hits.into_iter().map(|hit| {
-        (hit.path, ContentHitRow::new(hit.line, hit.preview, hit.match_start, hit.match_len, hit.start..hit.end))
+        (
+            hit.path,
+            ContentHitRow::new(
+                hit.line,
+                hit.preview,
+                hit.match_start,
+                hit.match_len,
+                hit.start..hit.end,
+            ),
+        )
     }))
 }
 
 pub(crate) fn group_remote_hits(hits: Vec<FileSearchHit>) -> Vec<ContentFileRow> {
     group_hits(hits.into_iter().map(|hit| {
-        (hit.path, ContentHitRow::new(hit.line, hit.preview, hit.match_start, hit.match_len, hit.start..hit.end))
+        (
+            hit.path,
+            ContentHitRow::new(
+                hit.line,
+                hit.preview,
+                hit.match_start,
+                hit.match_len,
+                hit.start..hit.end,
+            ),
+        )
     }))
 }
 
@@ -212,7 +258,10 @@ mod tests {
         let hits = [
             FileSearchHit {
                 column: 1,
-                start: 0, end: 5, match_start: 0, match_len: 5,
+                start: 0,
+                end: 5,
+                match_start: 0,
+                match_len: 5,
                 path: "notes/a.txt".into(),
                 line: 1,
                 preview: "alpha".into(),
@@ -221,7 +270,10 @@ mod tests {
             },
             FileSearchHit {
                 column: 1,
-                start: 0, end: 5, match_start: 0, match_len: 5,
+                start: 0,
+                end: 5,
+                match_start: 0,
+                match_len: 5,
                 path: "notes/a.txt".into(),
                 line: 4,
                 preview: "alpha again".into(),

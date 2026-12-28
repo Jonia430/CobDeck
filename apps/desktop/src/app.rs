@@ -5002,10 +5002,8 @@ impl SearchState {
         }
         match mode {
             SearchMode::Names => {
-                let mut text = tr_args(
-                    "{count} 个文件",
-                    &[("count", self.names.len().to_string())],
-                );
+                let mut text =
+                    tr_args("{count} 个文件", &[("count", self.names.len().to_string())]);
                 if self.truncated {
                     text.push_str(&tr("（已截断）"));
                 }
@@ -5290,19 +5288,26 @@ fn subscribe_search_input(
     window: &mut Window,
     cx: &mut Context<DeckApp>,
 ) -> Subscription {
-    cx.subscribe_in(input, window, |this, input, event: &InputEvent, window, cx| {
-        if !this.tool_visible || this.tool_tab != ToolKind::Search
-            || !this.current_space().is_some_and(|space| &space.search_input == input)
-            || input.read(cx).is_composing()
-        {
-            return;
-        }
-        match event {
-            InputEvent::Change => this.start_search(SearchTrigger::Typing, cx),
-            InputEvent::PressEnter { .. } => this.confirm_search(window, cx),
-            _ => {}
-        }
-    })
+    cx.subscribe_in(
+        input,
+        window,
+        |this, input, event: &InputEvent, window, cx| {
+            if !this.tool_visible
+                || this.tool_tab != ToolKind::Search
+                || !this
+                    .current_space()
+                    .is_some_and(|space| &space.search_input == input)
+                || input.read(cx).is_composing()
+            {
+                return;
+            }
+            match event {
+                InputEvent::Change => this.start_search(SearchTrigger::Typing, cx),
+                InputEvent::PressEnter { .. } => this.confirm_search(window, cx),
+                _ => {}
+            }
+        },
+    )
 }
 
 fn new_search_input(
@@ -12563,7 +12568,13 @@ impl DeckApp {
             ServerEventAction::Files(batch) => self.handle_watch_batch(batch, window, cx),
             ServerEventAction::Git => self.refresh_git_async(cx),
             ServerEventAction::ReloadAll => {
-                self.refresh_search_after_changes(&WatchBatch { overflow: true, ..Default::default() }, cx);
+                self.refresh_search_after_changes(
+                    &WatchBatch {
+                        overflow: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
                 self.reload_files(window, cx);
                 self.refresh_git_async(cx);
             }
@@ -13676,8 +13687,14 @@ impl DeckApp {
     }
 
     fn confirm_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(space) = self.current_space() else { return };
-        if space.search.searched && space.search.query == space.search_mode.query(&space.search_input.read(cx).value())
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        if space.search.searched
+            && space.search.query
+                == space
+                    .search_mode
+                    .query(&space.search_input.read(cx).value())
             && let Some(panel) = self.tool_panels.get(ToolKind::Search.index())
             && let Some((path, location)) = panel.read(cx).selected_search_target()
         {
@@ -13694,15 +13711,29 @@ impl DeckApp {
     }
 
     fn refresh_search_after_changes(&mut self, batch: &WatchBatch, cx: &mut Context<Self>) {
-        if !self.tool_visible || self.tool_tab != ToolKind::Search { return; }
+        if !self.tool_visible || self.tool_tab != ToolKind::Search {
+            return;
+        }
         let running = self.search_cancel.is_some();
-        let Some(space) = self.current_space_mut() else { return };
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
         let search = &mut space.search;
-        if search.query.is_empty() || search.cancelled || search.error.is_some() { return; }
-        let relevant = batch.overflow || batch.tree_paths.iter().any(|p| cob_search::affects_search(p))
-            || batch.paths.iter().any(|p| cob_search::affects_search(p)
-                && (space.search_mode == SearchMode::Content || cob_search::is_ignore_rule(p)));
-        if !relevant { return; }
+        if search.query.is_empty() || search.cancelled || search.error.is_some() {
+            return;
+        }
+        let relevant = batch.overflow
+            || batch
+                .tree_paths
+                .iter()
+                .any(|p| cob_search::affects_search(p))
+            || batch.paths.iter().any(|p| {
+                cob_search::affects_search(p)
+                    && (space.search_mode == SearchMode::Content || cob_search::is_ignore_rule(p))
+            });
+        if !relevant {
+            return;
+        }
         // Do not interrupt typing or repeatedly cancel slow SSH requests. The
         // watcher already batches changes, and the host invalidates on arrival.
         if running {
@@ -13717,11 +13748,15 @@ impl DeckApp {
             return;
         }
         let ws_id = self.active_ws.clone();
-        let Some(space) = self.current_space() else { return };
+        let Some(space) = self.current_space() else {
+            return;
+        };
         let mode = space.search_mode;
         let query = mode.query(&space.search_input.read(cx).value()).to_owned();
-        if trigger == SearchTrigger::Typing && space.search.mode == Some(mode)
-            && space.search.query == query && (space.search.searching || space.search.searched)
+        if trigger == SearchTrigger::Typing
+            && space.search.mode == Some(mode)
+            && space.search.query == query
+            && (space.search.searching || space.search.searched)
         {
             return;
         }
@@ -13729,13 +13764,18 @@ impl DeckApp {
         let toggles = space.search_options;
         self.cancel_search();
         let generation = self.search_generation;
-        let Some(space) = self.spaces.get_mut(&ws_id) else { return };
+        let Some(space) = self.spaces.get_mut(&ws_id) else {
+            return;
+        };
         if query.is_empty() {
             space.search.clear();
             self.refresh_search_panel(cx);
             return;
         }
-        if trigger == SearchTrigger::FileChange && space.search.query == query && space.search.mode == Some(mode) {
+        if trigger == SearchTrigger::FileChange
+            && space.search.query == query
+            && space.search.mode == Some(mode)
+        {
             // Keep the current list usable during a background refresh.
             space.search.searching = true;
             space.search.refresh_pending = false;
@@ -13756,13 +13796,16 @@ impl DeckApp {
                 (false, SearchMode::Names) => 75,
             };
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(delay)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.search_generation == generation && this.active_ws == ws_id {
                         this.start_search(SearchTrigger::Immediate, cx);
                     }
                 });
-            }).detach();
+            })
+            .detach();
             return;
         }
 
@@ -13775,7 +13818,11 @@ impl DeckApp {
             space.search.searching = false;
             let message = match error {
                 cob_search::SearchError::BadRegex(reason) => {
-                    let cause = reason.lines().last().unwrap_or(&reason).trim_start_matches("error: ");
+                    let cause = reason
+                        .lines()
+                        .last()
+                        .unwrap_or(&reason)
+                        .trim_start_matches("error: ");
                     tr_args("正则表达式无效 · {reason}", &[("reason", cause.to_owned())])
                 }
                 error => error.to_string(),
@@ -13794,17 +13841,27 @@ impl DeckApp {
         self.refresh_search_panel(cx);
         let started = Instant::now();
         cx.spawn(async move |this, cx| {
-            if cancel.is_cancelled() { return }
+            if cancel.is_cancelled() {
+                return;
+            }
             let outcome = match mode {
-                SearchMode::Names => backend.find_names(&query, options, timeout, Some(cancel))
-                    .resolve().await.map(|r| SearchOutcome::Names(r.hits, r.truncated, r.timed_out)),
-                SearchMode::Content => backend.search_content(&query, options, timeout, Some(cancel))
-                    .resolve().await.map(|r| SearchOutcome::Content(r.files, r.truncated, r.timed_out)),
-            }.unwrap_or_else(|error| SearchOutcome::Failed(error.to_string()));
+                SearchMode::Names => backend
+                    .find_names(&query, options, timeout, Some(cancel))
+                    .resolve()
+                    .await
+                    .map(|r| SearchOutcome::Names(r.hits, r.truncated, r.timed_out)),
+                SearchMode::Content => backend
+                    .search_content(&query, options, timeout, Some(cancel))
+                    .resolve()
+                    .await
+                    .map(|r| SearchOutcome::Content(r.files, r.truncated, r.timed_out)),
+            }
+            .unwrap_or_else(|error| SearchOutcome::Failed(error.to_string()));
             let _ = this.update(cx, |this, cx| {
                 this.apply_search_result(&ws_id, generation, outcome, started.elapsed(), cx);
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn apply_search_result(
@@ -13819,7 +13876,9 @@ impl DeckApp {
             return;
         }
         self.search_cancel = None;
-        let Some(space) = self.spaces.get_mut(ws_id) else { return };
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
         space.search.searching = false;
         space.search.searched = true;
         space.search.elapsed = Some(elapsed);
@@ -13868,13 +13927,20 @@ impl DeckApp {
         cx.notify();
     }
 
-    pub(crate) fn toggle_search_option(&mut self, option: SearchToggle, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_search_option(
+        &mut self,
+        option: SearchToggle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ws_id = self.active_ws.clone();
         let Some(space) = self.spaces.get_mut(&ws_id) else {
             return;
         };
         space.search_options.toggle(option);
-        space.search_input.update(cx, |input, cx| input.focus(window, cx));
+        space
+            .search_input
+            .update(cx, |input, cx| input.focus(window, cx));
         self.start_search(SearchTrigger::Immediate, cx);
         cx.notify();
     }
@@ -17721,7 +17787,9 @@ impl DeckApp {
         self.close_overlays(window, cx);
         match cmd {
             Cmd::NewTab => self.new_tab(window, cx),
-            Cmd::NewChat => {self.new_chat(None,None,window,cx);}
+            Cmd::NewChat => {
+                self.new_chat(None, None, window, cx);
+            }
             Cmd::CloseTab => {
                 let index = self
                     .current_space()
@@ -17844,11 +17912,17 @@ impl DeckApp {
             return self.settings_key_navigation(keystroke, window, cx);
         }
 
-        if self.tool_visible && self.tool_tab == ToolKind::Search
-            && !self.any_overlay_open() && !window.has_active_dialog(cx)
+        if self.tool_visible
+            && self.tool_tab == ToolKind::Search
+            && !self.any_overlay_open()
+            && !window.has_active_dialog(cx)
             && keystroke.modifiers == Default::default()
             && let Some(space) = self.current_space()
-            && space.search_input.read(cx).focus_handle(cx).is_focused(window)
+            && space
+                .search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
             && !space.search_input.read(cx).is_composing()
         {
             match keystroke.key.as_str() {
@@ -17856,13 +17930,17 @@ impl DeckApp {
                     if space.search_input.read(cx).value().is_empty() {
                         self.toggle_files_search(window, cx);
                     } else {
-                        space.search_input.update(cx, |state, cx| state.clean(window, cx));
+                        space
+                            .search_input
+                            .update(cx, |state, cx| state.clean(window, cx));
                     }
                     return true;
                 }
                 "up" | "down" => {
                     if let Some(panel) = self.tool_panels.get(ToolKind::Search.index()) {
-                        return panel.update(cx, |panel, cx| panel.move_search_selection(keystroke.key == "down", cx));
+                        return panel.update(cx, |panel, cx| {
+                            panel.move_search_selection(keystroke.key == "down", cx)
+                        });
                     }
                 }
                 _ => {}
@@ -18195,7 +18273,10 @@ impl DeckApp {
 
     fn open_search(&mut self, mode: SearchMode, window: &mut Window, cx: &mut Context<Self>) {
         self.set_tool_tab(ToolKind::Search, cx);
-        if self.current_space().is_some_and(|space| space.search_mode != mode) {
+        if self
+            .current_space()
+            .is_some_and(|space| space.search_mode != mode)
+        {
             self.set_search_mode(mode, window, cx);
         } else if self.tool_visible {
             self.start_search(SearchTrigger::Immediate, cx);
@@ -21416,12 +21497,7 @@ mod session_pane_zoom_tests {
                 .expect("the default agent dropdown is visible")
         };
         shell.cx.update(|window, cx| {
-            assert!(
-                picker(window)
-                    .label()
-                    .unwrap()
-                    .ends_with(&tr("默认"))
-            );
+            assert!(picker(window).label().unwrap().ends_with(&tr("默认")));
             shell.app.update(cx, |app, cx| {
                 app.agent_views = super::resolve_registry(&[], &[])
                     .into_iter()
@@ -21460,13 +21536,9 @@ mod session_pane_zoom_tests {
         draw_settings(&mut shell);
         shell.cx.update(|window, _| {
             let menu = find(window, &[], &"popup-menu".into()).expect("agent dropdown menu");
-            for (index, label) in [
-                tr("默认"),
-                "Codex".into(),
-                "Gemini CLI".into(),
-            ]
-            .into_iter()
-            .enumerate()
+            for (index, label) in [tr("默认"), "Codex".into(), "Gemini CLI".into()]
+                .into_iter()
+                .enumerate()
             {
                 let item = find(window, menu.path(), &index.into()).unwrap();
                 assert_eq!(item.label(), Some(label.as_str()));
@@ -21482,8 +21554,14 @@ mod session_pane_zoom_tests {
         use std::time::{Duration, Instant};
         cx.executor().allow_parking();
         let mut shell = open_shell(cx);
-        std::fs::write(shell._dirs[0].path().join("SearchModel.txt"), "first\n你好 needle needle").unwrap();
-        shell.cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(800.)));
+        std::fs::write(
+            shell._dirs[0].path().join("SearchModel.txt"),
+            "first\n你好 needle needle",
+        )
+        .unwrap();
+        shell
+            .cx
+            .simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(800.)));
         shell.cx.update(|window, cx| {
             shell.app.update(cx, |app, cx| {
                 app.init_tool_dock(window, cx);
@@ -21493,7 +21571,10 @@ mod session_pane_zoom_tests {
         draw_settings(&mut shell);
         shell.cx.simulate_keystrokes("ctrl-shift-f");
         draw_settings(&mut shell);
-        shell.cx.background_executor.advance_clock(super::TOOL_DOCK_TRANSITION_DURATION + Duration::from_millis(50));
+        shell
+            .cx
+            .background_executor
+            .advance_clock(super::TOOL_DOCK_TRANSITION_DURATION + Duration::from_millis(50));
         draw_settings(&mut shell);
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
@@ -21501,29 +21582,47 @@ mod session_pane_zoom_tests {
             assert_eq!(app.tool_tab, ToolKind::Search);
             let space = app.current_space().unwrap();
             assert_eq!(space.search_mode, SearchMode::Content);
-            assert!(gpui_kit::Focusable::focus_handle(space.search_input.read(cx), cx).is_focused(window));
+            assert!(
+                gpui_kit::Focusable::focus_handle(space.search_input.read(cx), cx)
+                    .is_focused(window)
+            );
         });
         shell.cx.simulate_input("need");
         draw_settings(&mut shell);
-        let old = shell.cx.update(|_, cx| shell.app.read(cx).search_generation);
+        let old = shell
+            .cx
+            .update(|_, cx| shell.app.read(cx).search_generation);
         shell.cx.simulate_input("le");
         draw_settings(&mut shell);
         shell.cx.update(|_, cx| {
             shell.app.update(cx, |app, cx| {
                 assert_ne!(old, app.search_generation);
                 assert!(app.search_cancel.is_none(), "no RPC while typing");
-                app.apply_search_result(&shell.workspace_a, old,
-                    super::SearchOutcome::Failed("obsolete".into()), Duration::ZERO, cx);
+                app.apply_search_result(
+                    &shell.workspace_a,
+                    old,
+                    super::SearchOutcome::Failed("obsolete".into()),
+                    Duration::ZERO,
+                    cx,
+                );
                 let state = &app.current_space().unwrap().search;
                 assert!(state.searching && state.error.is_none());
                 assert_eq!(state.query, "needle");
             });
         });
-        shell.cx.background_executor.advance_clock(Duration::from_millis(200));
+        shell
+            .cx
+            .background_executor
+            .advance_clock(Duration::from_millis(200));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             draw_settings(&mut shell);
-            if shell.cx.update(|_, cx| shell.app.read(cx).current_space().unwrap().search.searched) { break }
+            if shell
+                .cx
+                .update(|_, cx| shell.app.read(cx).current_space().unwrap().search.searched)
+            {
+                break;
+            }
             assert!(Instant::now() < deadline, "live search never completed");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -21535,9 +21634,14 @@ mod session_pane_zoom_tests {
         });
         for folded in [true, false] {
             let center = shell.cx.update(|window, _| {
-                gpui_kit::base::test_support::find(window, &[], &"files-collapse".into()).unwrap().bounds().center()
+                gpui_kit::base::test_support::find(window, &[], &"files-collapse".into())
+                    .unwrap()
+                    .bounds()
+                    .center()
             });
-            shell.cx.simulate_click(center, gpui_kit::Modifiers::default());
+            shell
+                .cx
+                .simulate_click(center, gpui_kit::Modifiers::default());
             draw_settings(&mut shell);
             shell.cx.update(|_, cx| {
                 let app = shell.app.read(cx);
@@ -21549,7 +21653,11 @@ mod session_pane_zoom_tests {
         draw_settings(&mut shell);
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            let pane = app.current_space().unwrap().active_pane().expect("opened editor");
+            let pane = app
+                .current_space()
+                .unwrap()
+                .active_pane()
+                .expect("opened editor");
             let editor = pane.editor(cx).unwrap().read(cx);
             assert_eq!(editor.path().as_ref(), "SearchModel.txt");
             assert_eq!(editor.diff_state().read(cx).selected_range(), 20..26);
@@ -21564,9 +21672,18 @@ mod session_pane_zoom_tests {
             if shell.cx.update(|_, cx| {
                 let space = shell.app.read(cx).current_space().unwrap();
                 assert_eq!(space.search_mode, SearchMode::Names);
-                space.search.names.iter().any(|hit| hit.path == "SearchModel.txt")
-            }) { break }
-            assert!(Instant::now() < deadline, "fuzzy file search never completed");
+                space
+                    .search
+                    .names
+                    .iter()
+                    .any(|hit| hit.path == "SearchModel.txt")
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fuzzy file search never completed"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         shell.cx.simulate_keystrokes("escape");
@@ -21584,13 +21701,20 @@ mod session_pane_zoom_tests {
             if shell.cx.update(|_, cx| {
                 let state = &shell.app.read(cx).current_space().unwrap().search;
                 state.searched && state.names.is_empty() && state.error.is_none()
-            }) { break }
-            assert!(Instant::now() < deadline, "no-result search never completed");
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no-result search never completed"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         shell.cx.simulate_keystrokes("escape escape");
         draw_settings(&mut shell);
-        shell.cx.update(|_, cx| assert_eq!(shell.app.read(cx).tool_tab, ToolKind::Files));
+        shell
+            .cx
+            .update(|_, cx| assert_eq!(shell.app.read(cx).tool_tab, ToolKind::Files));
     }
 
     #[gpui_kit::test]
@@ -21622,7 +21746,9 @@ mod session_pane_zoom_tests {
                 if shell.cx.update(|_, cx| {
                     let state = &shell.app.read(cx).current_space().unwrap().search;
                     state.searched && !state.searching && state.content.len() == count
-                }) { break }
+                }) {
+                    break;
+                }
                 assert!(Instant::now() < deadline, "expected {count} matching files");
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -21634,11 +21760,18 @@ mod session_pane_zoom_tests {
         shell.cx.update(|window, cx| {
             shell.app.update(cx, |app, cx| {
                 let before = app.search_generation;
-                app.refresh_search_after_changes(&WatchBatch {
-                    paths: vec!["target/out".into(), ".git/index.lock".into()], ..Default::default()
-                }, cx);
+                app.refresh_search_after_changes(
+                    &WatchBatch {
+                        paths: vec!["target/out".into(), ".git/index.lock".into()],
+                        ..Default::default()
+                    },
+                    cx,
+                );
                 assert_eq!(before, app.search_generation);
-                let batch = WatchBatch { paths: vec!["A.rs".into()], ..Default::default() };
+                let batch = WatchBatch {
+                    paths: vec!["A.rs".into()],
+                    ..Default::default()
+                };
                 app.apply_server_event_action(ServerEventAction::Files(batch.clone()), window, cx);
                 assert!(app.current_space().unwrap().search.searching);
                 let generation = app.search_generation;
@@ -21656,7 +21789,14 @@ mod session_pane_zoom_tests {
         std::fs::write(root.join("C.rs"), "changed").unwrap();
         shell.cx.update(|window, cx| {
             shell.app.update(cx, |app, cx| {
-                app.handle_watch_batch(WatchBatch { paths: vec!["C.rs".into()], ..Default::default() }, window, cx);
+                app.handle_watch_batch(
+                    WatchBatch {
+                        paths: vec!["C.rs".into()],
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                );
             })
         });
         wait_for_files(&mut shell, 2);
@@ -21772,8 +21912,7 @@ mod session_pane_zoom_tests {
             let terminal =
                 find(window, &[], &"v1-new-tab-kind-terminal".into()).expect("terminal option");
             assert_eq!(terminal.checked(), Some(true));
-            let chat =
-                find(window, &[], &"v1-new-tab-kind-chat".into()).expect("chat option");
+            let chat = find(window, &[], &"v1-new-tab-kind-chat".into()).expect("chat option");
             assert_eq!(chat.checked(), Some(false));
         });
         shell.cx.update(|_, cx| {
@@ -21782,12 +21921,9 @@ mod session_pane_zoom_tests {
         });
         click(&mut shell, "v1-new-tab-kind-chat", 1);
         shell.cx.update(|window, _| {
-            let chat = gpui_kit::base::test_support::find(
-                window,
-                &[],
-                &"v1-new-tab-kind-chat".into(),
-            )
-            .expect("chat option");
+            let chat =
+                gpui_kit::base::test_support::find(window, &[], &"v1-new-tab-kind-chat".into())
+                    .expect("chat option");
             assert_eq!(chat.checked(), Some(true));
         });
         click(&mut shell, "v1-prompt-confirm", 1);
@@ -25502,10 +25638,7 @@ fn settings_view(
             })
             .collect();
     }
-    let mut chat_options = vec![(
-        SharedString::from("auto"),
-        SharedString::from(tr("默认")),
-    )];
+    let mut chat_options = vec![(SharedString::from("auto"), SharedString::from(tr("默认")))];
     chat_options.extend(agent_views.iter().filter_map(|entry| {
         let definition = &entry.view.agent.definition;
         (entry.chat_available && entry.view.agent.enabled).then(|| {
@@ -26742,6 +26875,3 @@ fn terminal_font_options() -> Vec<(SharedString, SharedString)> {
         })
         .collect()
 }
-
-#[cfg(test)]
-include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/search-capture.rs"));

@@ -38,8 +38,8 @@ use crate::i18n::{tr, tr_args};
 use crate::prefs::Prefs;
 use crate::app::repository::{Intent, Section};
 use crate::backend::RepoCommand;
-use cob_server_protocol::{ConflictResolution, GitAction, GitIntegrationAction};
 use crate::search_model::{ContentFileRow, SearchMode, SearchQueryOptions};
+use cob_server_protocol::{ConflictResolution, GitAction, GitIntegrationAction};
 
 mod search;
 
@@ -1145,10 +1145,14 @@ impl ToolPanel {
             return div().size_full().into_any_element();
         };
         let searching = self.kind == ToolKind::Search;
-        let showing_results = searching && self.search.as_ref()
-            .is_some_and(|search| !search.input.read(cx).value().trim().is_empty());
+        let showing_results = searching
+            && self
+                .search
+                .as_ref()
+                .is_some_and(|search| !search.input.read(cx).value().trim().is_empty());
         let groups_folded = self.search_groups_folded();
-        let has_groups = showing_results && self.search.as_ref().is_some_and(|s| !s.files.is_empty());
+        let has_groups =
+            showing_results && self.search.as_ref().is_some_and(|s| !s.files.is_empty());
         let panel = cx.entity().downgrade();
         let menu = self.files_menu_context(data);
         let context = menu.clone();
@@ -1191,12 +1195,25 @@ impl ToolPanel {
                 Button::new("files-collapse")
                     .ghost()
                     .small()
-                    .icon(if groups_folded { IconName::ListTree } else { IconName::ListCollapse })
-                    .tooltip(if groups_folded { tr("全部展开") } else { tr("全部折叠") })
-                    .disabled(if showing_results { !has_groups } else { !data.rows.iter().any(|row| row.expanded) })
+                    .icon(if groups_folded {
+                        IconName::ListTree
+                    } else {
+                        IconName::ListCollapse
+                    })
+                    .tooltip(if groups_folded {
+                        tr("全部展开")
+                    } else {
+                        tr("全部折叠")
+                    })
+                    .disabled(if showing_results {
+                        !has_groups
+                    } else {
+                        !data.rows.iter().any(|row| row.expanded)
+                    })
                     .on_click(move |_, window, cx| {
                         if has_groups {
-                            let _ = panel.update(cx, |panel, cx| panel.toggle_search_groups(window, cx));
+                            let _ = panel
+                                .update(cx, |panel, cx| panel.toggle_search_groups(window, cx));
                             return;
                         }
                         let collapse = collapse.clone();

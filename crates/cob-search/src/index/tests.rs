@@ -1,5 +1,5 @@
 use super::*;
-use crate::{search, find_files_cancellable};
+use crate::{find_files_cancellable, search};
 
 fn write(dir: &Path, name: &str, contents: impl AsRef<[u8]>) {
     let path = dir.join(name);
@@ -8,7 +8,10 @@ fn write(dir: &Path, name: &str, contents: impl AsRef<[u8]>) {
 }
 
 fn options() -> SearchOptions {
-    SearchOptions { timeout_ms: 10_000, ..SearchOptions::default() }
+    SearchOptions {
+        timeout_ms: 10_000,
+        ..SearchOptions::default()
+    }
 }
 
 #[test]
@@ -18,7 +21,11 @@ fn name_and_content_search_share_paths_but_only_content_reads_files() {
     write(dir.path(), "src/alpha_beta.rs", "pear");
     write(dir.path(), "src/AlphaBeta.java", "mango");
     let index = SearchIndex::new(dir.path());
-    let mut opts = SearchOptions { fuzzy: true, limit: 2, ..options() };
+    let mut opts = SearchOptions {
+        fuzzy: true,
+        limit: 2,
+        ..options()
+    };
     let names = index.find("ab", &opts, None).unwrap();
     assert_eq!(names.hits.len(), 2);
     assert!(names.truncated);
@@ -61,7 +68,11 @@ fn invalidation_reuses_clean_documents_and_drops_deleted_subtrees() {
     index.invalidate(&["new".into()], true, false);
     assert_eq!(count("third"), 1);
     assert_eq!(index.memory.reads.load(Relaxed), 5);
-    index.invalidate(&["target/build/out".into(), ".git/index".into()], true, false);
+    index.invalidate(
+        &["target/build/out".into(), ".git/index".into()],
+        true,
+        false,
+    );
     assert_eq!(count("third"), 1);
     assert_eq!(index.memory.walks.load(Relaxed), 3);
     write(dir.path(), ".gitignore", "test/\n");
@@ -71,15 +82,27 @@ fn invalidation_reuses_clean_documents_and_drops_deleted_subtrees() {
     index.invalidate(&[], false, true);
     assert_eq!(count("third"), 1);
     write(dir.path(), "b", "fourth");
-    let refresh = SearchOptions { refresh_index: true, ..opts };
-    assert_eq!(index.search("fourth", &refresh, None).unwrap().hits.len(), 1);
+    let refresh = SearchOptions {
+        refresh_index: true,
+        ..opts
+    };
+    assert_eq!(
+        index.search("fourth", &refresh, None).unwrap().hits.len(),
+        1
+    );
 }
 
 #[test]
 fn filters_are_scoped_and_never_bypass_limits_or_cancellation() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    for path in [".hidden", "src/a.rs", "src/b.js", ".git/ignored", "target/output"] {
+    for path in [
+        ".hidden",
+        "src/a.rs",
+        "src/b.js",
+        ".git/ignored",
+        "target/output",
+    ] {
         write(root, path, "needle needle");
     }
     let index = SearchIndex::new(root);
@@ -98,9 +121,32 @@ fn filters_are_scoped_and_never_bypass_limits_or_cancellation() {
     assert_eq!(limited.files_scanned, 1);
     let token = Cancellation::new();
     token.cancel();
-    assert!(index.find("a", &opts, Some(&token)).unwrap().hits.is_empty());
-    assert_eq!(index.search("needle", &opts, Some(&token)).unwrap().files_scanned, 0);
-    assert!(index.find("[", &SearchOptions {regex: true, ..opts}, None).is_err());
+    assert!(
+        index
+            .find("a", &opts, Some(&token))
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    assert_eq!(
+        index
+            .search("needle", &opts, Some(&token))
+            .unwrap()
+            .files_scanned,
+        0
+    );
+    assert!(
+        index
+            .find(
+                "[",
+                &SearchOptions {
+                    regex: true,
+                    ..opts
+                },
+                None
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -109,29 +155,80 @@ fn verified_hits_match_fresh_walk_for_regex_folds_unicode_and_utf16() {
     let root = dir.path();
     let text = "Σσς Straße\r\nKeyſtone 中文 😀\r\nfn Target() {\r\n   démo();\r\n}\r\n";
     write(root, "a", text);
-    write(root, "b", cob_fs::encode_text(text, cob_fs::TextEncoding::Utf16Le, cob_fs::LineEnding::Lf));
+    write(
+        root,
+        "b",
+        cob_fs::encode_text(text, cob_fs::TextEncoding::Utf16Le, cob_fs::LineEnding::Lf),
+    );
     write(root, "binary", b"\0\0\0target");
     write(root, "c", "another line\n");
     let index = SearchIndex::new(root);
     index.search("warm", &options(), None).unwrap();
     let canonical = |response: SearchResponse| {
-        let mut result = response.hits.into_iter().map(|h| {
-            (h.path, h.line, h.column, h.preview, h.match_start, h.match_len, h.start, h.end, h.context_before, h.context_after)
-        }).collect::<Vec<_>>();
+        let mut result = response
+            .hits
+            .into_iter()
+            .map(|h| {
+                (
+                    h.path,
+                    h.line,
+                    h.column,
+                    h.preview,
+                    h.match_start,
+                    h.match_len,
+                    h.start,
+                    h.end,
+                    h.context_before,
+                    h.context_after,
+                )
+            })
+            .collect::<Vec<_>>();
         result.sort();
         result
     };
-    for query in ["keystone", "ΣΣΣ", "中文", "😀", "target", "Target", "démo", "fn", "a", "abc|中文", r"^fn\s+\w+", "fn.*démo", ".*", "(?i:target)", r"\w{1,4}"] {
+    for query in [
+        "keystone",
+        "ΣΣΣ",
+        "中文",
+        "😀",
+        "target",
+        "Target",
+        "démo",
+        "fn",
+        "a",
+        "abc|中文",
+        r"^fn\s+\w+",
+        "fn.*démo",
+        ".*",
+        "(?i:target)",
+        r"\w{1,4}",
+    ] {
         for (regex, case_sensitive, whole_word, multiline) in [
-            (false, false, false, false), (false, true, true, false),
-            (true, false, false, false), (true, true, false, true)
+            (false, false, false, false),
+            (false, true, true, false),
+            (true, false, false, false),
+            (true, true, false, true),
         ] {
-            let opts = SearchOptions { regex, case_sensitive, whole_word, multiline, context_lines: 1, limit: 500, ..options() };
-            assert_eq!(canonical(index.search(query, &opts, None).unwrap()),
-                canonical(search(root, query, &opts).unwrap()), "query {query}, {opts:?}");
+            let opts = SearchOptions {
+                regex,
+                case_sensitive,
+                whole_word,
+                multiline,
+                context_lines: 1,
+                limit: 500,
+                ..options()
+            };
+            assert_eq!(
+                canonical(index.search(query, &opts, None).unwrap()),
+                canonical(search(root, query, &opts).unwrap()),
+                "query {query}, {opts:?}"
+            );
         }
     }
-    let opts = SearchOptions { multiline: true, ..options() };
+    let opts = SearchOptions {
+        multiline: true,
+        ..options()
+    };
     assert_eq!(index.search("中文", &opts, None).unwrap().hits.len(), 2);
 }
 
@@ -143,7 +240,13 @@ fn signature_rejects_absent_literals_without_a_text_cache() {
     index.memory.text.store(MAX_TEXT_BYTES, Relaxed);
     let opts = options();
     index.search("warm", &opts, None).unwrap();
-    assert!(index.search("missing", &opts, None).unwrap().hits.is_empty());
+    assert!(
+        index
+            .search("missing", &opts, None)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
     assert_eq!(index.memory.reads.load(Relaxed), 1);
     assert_eq!(index.search("phrase", &opts, None).unwrap().hits.len(), 1);
     assert_eq!(index.memory.reads.load(Relaxed), 2);
@@ -161,7 +264,10 @@ fn long_unicode_match_has_bounded_preview_and_full_offsets() {
     let text = "界".repeat(10_000);
     write(dir.path(), "file", &text);
     let index = SearchIndex::new(dir.path());
-    let opts = SearchOptions { regex: true, ..options() };
+    let opts = SearchOptions {
+        regex: true,
+        ..options()
+    };
     let response = index.search(".+", &opts, None).unwrap();
     let hit = &response.hits[0];
     assert_eq!(hit.preview.chars().count(), crate::PREVIEW_CHARS);
@@ -171,18 +277,31 @@ fn long_unicode_match_has_bounded_preview_and_full_offsets() {
 
 #[test]
 fn fuzzy_highlights_and_path_regexes_use_the_ranked_match() {
-    let opts = SearchOptions { fuzzy: true, ..options() };
+    let opts = SearchOptions {
+        fuzzy: true,
+        ..options()
+    };
     let highlight = |q: &str, path: &str, options: &SearchOptions| {
         let matcher = crate::NameMatcher::new(q, options).unwrap();
         assert!(matcher.score(path).is_some());
-        matcher.highlights(path).into_iter().map(|r| &path[r]).collect::<String>()
+        matcher
+            .highlights(path)
+            .into_iter()
+            .map(|r| &path[r])
+            .collect::<String>()
     };
     assert_eq!(highlight("smdl", "src/SearchModel.ts", &opts), "SMdl");
     assert_eq!(highlight("s测例", "src/测试用例.rs", &opts), "s测例");
     assert_eq!(highlight("m", "src/ModuleModel.rs", &opts), "MM");
-    let opts = SearchOptions { regex: true, ..opts };
+    let opts = SearchOptions {
+        regex: true,
+        ..opts
+    };
     assert_eq!(highlight("^模块", "项目/模块.rs", &opts), "模块");
-    assert_eq!(highlight(r"^项目/.*\.rs$", "项目/模块.rs", &opts), "项目/模块.rs");
+    assert_eq!(
+        highlight(r"^项目/.*\.rs$", "项目/模块.rs", &opts),
+        "项目/模块.rs"
+    );
     let anchored = crate::NameMatcher::new("^smdl", &opts).unwrap();
     assert!(anchored.score("src/SearchModel.ts").is_none());
 }
@@ -195,36 +314,93 @@ fn content_search_keeps_literal_spaces_for_precise_matches() {
     let hits = index.search(" foo ", &options(), None).unwrap().hits;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].start..hits[0].end, 6..11);
-    assert!(index.search("   ", &options(), None).unwrap().hits.is_empty());
-    assert_eq!(crate::replace_all(dir.path(), " foo ", " ", &options()).unwrap().replacements, 1);
-    assert_eq!(fs::read_to_string(dir.path().join("a")).unwrap(), "foobar barfood\n");
+    assert!(
+        index
+            .search("   ", &options(), None)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    assert_eq!(
+        crate::replace_all(dir.path(), " foo ", " ", &options())
+            .unwrap()
+            .replacements,
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a")).unwrap(),
+        "foobar barfood\n"
+    );
 }
 
 #[test]
 fn stopping_early_drops_readers_and_reuses_the_partial_index() {
     let dir = tempfile::tempdir().unwrap();
     for n in 0..300 {
-        write(dir.path(), &format!("{n:03}.rs"), format!("fn item_{n}() {{}}\n"));
+        write(
+            dir.path(),
+            &format!("{n:03}.rs"),
+            format!("fn item_{n}() {{}}\n"),
+        );
     }
     let index = SearchIndex::new(dir.path());
     let token = Cancellation::new();
     let root = dir.path().canonicalize().unwrap();
     let mut seen = 0;
-    visit_content(&root, &options(), Some(&index), &Filter::default(), || token.is_cancelled(), |_,source| {
-        assert!(matches!(source, Source::Text(_)));
-        seen += 1;
-        token.cancel();
-        true
-    });
+    visit_content(
+        &root,
+        &options(),
+        Some(&index),
+        &Filter::default(),
+        || token.is_cancelled(),
+        |_, source| {
+            assert!(matches!(source, Source::Text(_)));
+            seen += 1;
+            token.cancel();
+            true
+        },
+    );
     assert_eq!(seen, 1);
     assert!(index.memory.reads.load(Relaxed) < 16);
-    let opts = SearchOptions { limit: 2, ..options() };
+    let opts = SearchOptions {
+        limit: 2,
+        ..options()
+    };
     let few = index.search("item", &opts, None).unwrap();
     assert!(few.truncated);
     assert_eq!(few.hits.len(), 2);
     let last = index.search("item_299", &opts, None).unwrap();
     assert_eq!(last.hits[0].path, "299.rs");
     assert_eq!(index.memory.reads.load(Relaxed), 300);
+}
+
+#[test]
+fn oversized_scope_streams_until_refresh_without_retrying_a_partial_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "file.rs", "needle");
+    let index = SearchIndex::new(dir.path());
+    let mut opts = options();
+    index.find("file", &opts, None).unwrap();
+    {
+        let mut state = index.state.lock().unwrap();
+        let catalog = Arc::get_mut(state.snapshot.as_mut().unwrap()).unwrap();
+        catalog.files.clear();
+        catalog.oversized = true;
+    }
+    assert_eq!(index.find("file", &opts, None).unwrap().hits.len(), 1);
+    assert_eq!(index.search("needle", &opts, None).unwrap().hits.len(), 1);
+    assert_eq!(index.memory.walks.load(Relaxed), 1);
+    opts.refresh_index = true;
+    assert_eq!(index.search("needle", &opts, None).unwrap().hits.len(), 1);
+    assert_eq!(index.memory.walks.load(Relaxed), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_paths_cannot_be_reinterpreted_as_workspace_separators() {
+    let root = Path::new("/workspace");
+    assert_eq!(relative_path(root, &root.join(r"..\outside")), None);
+    assert_eq!(relative_path(root, Path::new("/outside")), None);
 }
 
 /// Run explicitly with cargo test -p cob-search profile_workspace -- --ignored --nocapture.
@@ -236,19 +412,42 @@ fn profile_workspace() {
     let root = dir.path();
     let body = "fn read_value() { let text = \"regular content 你好\"; }\n".repeat(32);
     for n in 0..6000 {
-        write(root, &format!("src/{:02}/module_{n:04}.rs", n / 100), format!("{body}end_{n:04}"));
+        write(
+            root,
+            &format!("src/{:02}/module_{n:04}.rs", n / 100),
+            format!("{body}end_{n:04}"),
+        );
     }
     let index = SearchIndex::new(root);
-    let opts = SearchOptions { max_files: 100_000, timeout_ms: 60_000, ..options() };
+    let opts = SearchOptions {
+        max_files: 100_000,
+        timeout_ms: 60_000,
+        ..options()
+    };
     let start = Instant::now();
-    assert_eq!(find_files_cancellable(root, "module_5999", &opts, None).unwrap().len(), 1);
+    assert_eq!(
+        find_files_cancellable(root, "module_5999", &opts, None)
+            .unwrap()
+            .len(),
+        1
+    );
     let walk_names = start.elapsed();
     let start = Instant::now();
-    assert_eq!(index.find("module_5999", &opts, None).unwrap().hits.len(), 1);
+    assert_eq!(
+        index.find("module_5999", &opts, None).unwrap().hits.len(),
+        1
+    );
     let cold_names = start.elapsed();
     let start = Instant::now();
     for n in 0..20 {
-        assert_eq!(index.find(&format!("module_{n:04}"), &opts, None).unwrap().hits.len(), 1);
+        assert_eq!(
+            index
+                .find(&format!("module_{n:04}"), &opts, None)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
     }
     let warm_names = start.elapsed() / 20;
     let start = Instant::now();
@@ -259,10 +458,21 @@ fn profile_workspace() {
     let cold_content = start.elapsed();
     let start = Instant::now();
     for n in 0..20 {
-        assert_eq!(index.search(&format!("end_{n:04}"), &opts, None).unwrap().hits.len(), 1);
+        assert_eq!(
+            index
+                .search(&format!("end_{n:04}"), &opts, None)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
     }
     let warm_content = start.elapsed() / 20;
-    println!("6000 files, names: walk {walk_names:?}, cold {cold_names:?}, warm {warm_names:?}; content: walk {walk_content:?}, cold {cold_content:?}, warm {warm_content:?}; signatures {} bytes, text {} bytes", index.memory.signatures.load(Relaxed), index.memory.text.load(Relaxed));
+    println!(
+        "6000 files, names: walk {walk_names:?}, cold {cold_names:?}, warm {warm_names:?}; content: walk {walk_content:?}, cold {cold_content:?}, warm {warm_content:?}; signatures {} bytes, text {} bytes",
+        index.memory.signatures.load(Relaxed),
+        index.memory.text.load(Relaxed)
+    );
     assert_eq!(index.memory.walks.load(Relaxed), 1);
     assert_eq!(index.memory.reads.load(Relaxed), 6000);
 }

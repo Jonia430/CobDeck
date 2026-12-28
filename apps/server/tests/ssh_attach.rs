@@ -154,41 +154,88 @@ async fn attaches_remote_server_over_ssh_exec_stream() {
 
 #[tokio::test]
 async fn indexed_search_over_ssh_handles_cancellation_edits_and_utf8_offsets() {
-    use cob_server_protocol::{FilesSearchResult, FilesFindResult, METHOD_FILES_SEARCH, METHOD_FILES_FIND, METHOD_FILES_WRITE};
+    use cob_server_protocol::{
+        FilesFindResult, FilesSearchResult, METHOD_FILES_FIND, METHOD_FILES_SEARCH,
+        METHOD_FILES_WRITE,
+    };
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let root = workspace.path();
     std::fs::create_dir(root.join("src")).unwrap();
     for i in 0..300 {
-        std::fs::write(root.join(format!("src/mod_{i}.rs")), format!("const KEY: usize = {i};\n")).unwrap();
+        std::fs::write(
+            root.join(format!("src/mod_{i}.rs")),
+            format!("const KEY: usize = {i};\n"),
+        )
+        .unwrap();
     }
-    std::fs::write(root.join("src/SearchModel.rs"), "你好\r\nlet word = \"needle\";\r\n").unwrap();
+    std::fs::write(
+        root.join("src/SearchModel.rs"),
+        "你好\r\nlet word = \"needle\";\r\n",
+    )
+    .unwrap();
     let ssh = TestSshServer::start().await.unwrap();
     ssh.set_exec_program(
         env!("CARGO_BIN_EXE_cobdeck-server"),
-        vec!["--stdio".into(), "--state-dir".into(), state.path().display().to_string()],
+        vec![
+            "--stdio".into(),
+            "--state-dir".into(),
+            state.path().display().to_string(),
+        ],
     );
     let session = ssh.connect().await.unwrap();
-    let stream = session.control.open_exec_stream("server", Duration::from_secs(5)).await.unwrap();
-    let (client, _) = Client::connect(stream, ClientIdentity::default()).await.unwrap();
-    let opened: WorkspaceInfo = client.request_typed(METHOD_WORKSPACE_OPEN,
-        &OpenWorkspaceParams { root: root.display().to_string() }).await.unwrap();
-    let params = |query: &str| json!({
-        "workspace_id": opened.id, "query": query,
-        "options": { "timeout_ms": 10000, "limit": 1, "fuzzy": true }
-    });
+    let stream = session
+        .control
+        .open_exec_stream("server", Duration::from_secs(5))
+        .await
+        .unwrap();
+    let (client, _) = Client::connect(stream, ClientIdentity::default())
+        .await
+        .unwrap();
+    let opened: WorkspaceInfo = client
+        .request_typed(
+            METHOD_WORKSPACE_OPEN,
+            &OpenWorkspaceParams {
+                root: root.display().to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let params = |query: &str| {
+        json!({
+            "workspace_id": opened.id, "query": query,
+            "options": { "timeout_ms": 10000, "limit": 1, "fuzzy": true }
+        })
+    };
 
-    let cancelled = client.request_cancellable(METHOD_FILES_SEARCH, params("obsolete"),
-        Duration::from_secs(10), std::future::ready(())).await.unwrap();
+    let cancelled = client
+        .request_cancellable(
+            METHOD_FILES_SEARCH,
+            params("obsolete"),
+            Duration::from_secs(10),
+            std::future::ready(()),
+        )
+        .await
+        .unwrap();
     assert!(cancelled.is_none());
-    let names: FilesFindResult = client.request_typed(METHOD_FILES_FIND, &params("smdl")).await.unwrap();
+    let names: FilesFindResult = client
+        .request_typed(METHOD_FILES_FIND, &params("smdl"))
+        .await
+        .unwrap();
     assert_eq!(names.hits[0].path, "src/SearchModel.rs");
     assert!(!names.truncated && !names.timed_out);
 
     for query in ["needle", "NEEDLE", "word"] {
         let start = std::time::Instant::now();
-        let result: FilesSearchResult = client.request_typed(METHOD_FILES_SEARCH, &params(query)).await.unwrap();
-        eprintln!("loopback SSH {query}: host {}ms, round-trip {:?}", result.elapsed_ms, start.elapsed());
+        let result: FilesSearchResult = client
+            .request_typed(METHOD_FILES_SEARCH, &params(query))
+            .await
+            .unwrap();
+        eprintln!(
+            "loopback SSH {query}: host {}ms, round-trip {:?}",
+            result.elapsed_ms,
+            start.elapsed()
+        );
         assert_eq!(result.files_scanned, 301);
         assert_eq!(result.hits.len(), 1);
         assert!(!result.truncated && !result.timed_out);
@@ -201,9 +248,15 @@ async fn indexed_search_over_ssh_handles_cancellation_edits_and_utf8_offsets() {
     client.request(METHOD_FILES_WRITE, json!({
         "workspace_id": opened.id, "path": "src/SearchModel.rs", "text": "新的内容", "force": true
     })).await.unwrap();
-    let stale: FilesSearchResult = client.request_typed(METHOD_FILES_SEARCH, &params("needle")).await.unwrap();
+    let stale: FilesSearchResult = client
+        .request_typed(METHOD_FILES_SEARCH, &params("needle"))
+        .await
+        .unwrap();
     assert!(stale.hits.is_empty());
-    let fresh: FilesSearchResult = client.request_typed(METHOD_FILES_SEARCH, &params("内容")).await.unwrap();
+    let fresh: FilesSearchResult = client
+        .request_typed(METHOD_FILES_SEARCH, &params("内容"))
+        .await
+        .unwrap();
     assert_eq!((fresh.hits[0].start, fresh.hits[0].end), (6, 12));
     assert_eq!(client.health().await.unwrap().status, "ok");
     client.close().await;

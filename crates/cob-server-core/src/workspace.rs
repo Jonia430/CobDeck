@@ -1503,7 +1503,9 @@ impl Core {
             .map_err(ProtocolError::from)?;
         let result = transfer::finish_upload(session).map_err(ProtocolError::from)?;
         workspace.state.invalidate_git_status();
-        workspace.fs.invalidate_search(std::slice::from_ref(&result.path));
+        workspace
+            .fs
+            .invalidate_search(std::slice::from_ref(&result.path));
         let event = UploadProgressEvent {
             workspace_id: result.workspace_id.clone(),
             upload_id: params.upload_id,
@@ -2245,14 +2247,22 @@ impl NativeWorkspace {
     }
 
     pub fn search_index(&self) -> Arc<SearchIndex> {
-        self.search.lock().unwrap_or_else(|p| p.into_inner()).upgrade()
+        self.search
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
             .unwrap_or_else(|| Arc::new(SearchIndex::new(self.root())))
     }
 
     /// Publish known changes before returning a successful mutation. Empty
     /// paths signal an unbounded change such as switching branches.
     pub fn invalidate_search(&self, paths: &[String]) {
-        if let Some(index) = self.search.lock().unwrap_or_else(|p| p.into_inner()).upgrade() {
+        if let Some(index) = self
+            .search
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
+        {
             index.invalidate(paths, true, paths.is_empty());
         }
     }
@@ -2288,29 +2298,35 @@ fn start_watcher(
     let (msg_tx, msg_rx) = mpsc::channel();
     let callback_tx = msg_tx.clone();
     let index_root = root.to_path_buf();
-    let mut watcher = match notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-        // Invalidate before the 350 ms UI debounce, even during sustained writes.
-        match &result {
-            Ok(event) if event.need_rescan() => index.invalidate(&[], false, true),
-            Ok(event) if !matches!(event.kind, notify::EventKind::Access(_)) => {
-                let structural = !matches!(event.kind,
-                    notify::EventKind::Modify(notify::event::ModifyKind::Data(_)));
-                let paths: Vec<_> = event.paths.iter()
-                    .filter_map(|path| path.strip_prefix(&index_root).ok())
-                    .map(|path| path.to_string_lossy().replace('\\', "/")).collect();
-                index.invalidate(&paths, structural, paths.is_empty());
+    let mut watcher =
+        match notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+            // Invalidate before the 350 ms UI debounce, even during sustained writes.
+            match &result {
+                Ok(event) if event.need_rescan() => index.invalidate(&[], false, true),
+                Ok(event) if !matches!(event.kind, notify::EventKind::Access(_)) => {
+                    let structural = !matches!(
+                        event.kind,
+                        notify::EventKind::Modify(notify::event::ModifyKind::Data(_))
+                    );
+                    let paths: Vec<_> = event
+                        .paths
+                        .iter()
+                        .filter_map(|path| path.strip_prefix(&index_root).ok())
+                        .map(|path| path.to_string_lossy().replace('\\', "/"))
+                        .collect();
+                    index.invalidate(&paths, structural, paths.is_empty());
+                }
+                Err(_) => index.invalidate(&[], false, true),
+                _ => {}
             }
-            Err(_) => index.invalidate(&[], false, true),
-            _ => {}
-        }
-        let _ = callback_tx.send(WatchMessage::Event(result));
-    }) {
-        Ok(watcher) => watcher,
-        Err(error) => {
-            log::warn!("workspace watcher for {}: {error}", root.display());
-            return None;
-        }
-    };
+            let _ = callback_tx.send(WatchMessage::Event(result));
+        }) {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                log::warn!("workspace watcher for {}: {error}", root.display());
+                return None;
+            }
+        };
     if let Err(error) = watcher.watch(root, RecursiveMode::Recursive) {
         log::warn!("workspace watcher {}: {error}", root.display());
         return None;
@@ -2835,31 +2851,50 @@ mod tests {
         let index = workspace.fs.search_index();
         assert!(Arc::ptr_eq(&index, &workspace.fs.clone().search_index()));
         let hits = |method: &str, query: &str| {
-            let result = core.call(method, &json!({
-                "workspace_id": info.id, "query": query,
-                "options": { "fuzzy": true, "limit": 1 }
-            })).unwrap();
+            let result = core
+                .call(
+                    method,
+                    &json!({
+                        "workspace_id": info.id, "query": query,
+                        "options": { "fuzzy": true, "limit": 1 }
+                    }),
+                )
+                .unwrap();
             assert_eq!(result["truncated"], false);
             result["hits"].as_array().unwrap().clone()
         };
         assert_eq!(hits(METHOD_FILES_SEARCH, "alpha").len(), 1);
-        core.call(METHOD_FILES_WRITE, &json!({
-            "workspace_id": info.id, "path": "old.txt", "text": "bravo", "force": true
-        })).unwrap();
+        core.call(
+            METHOD_FILES_WRITE,
+            &json!({
+                "workspace_id": info.id, "path": "old.txt", "text": "bravo", "force": true
+            }),
+        )
+        .unwrap();
         assert!(hits(METHOD_FILES_SEARCH, "alpha").is_empty());
         assert_eq!(hits(METHOD_FILES_SEARCH, "bravo").len(), 1);
-        core.call(METHOD_FILES_RENAME, &json!({
-            "workspace_id": info.id, "from": "old.txt", "to": "SearchModel.rs"
-        })).unwrap();
+        core.call(
+            METHOD_FILES_RENAME,
+            &json!({
+                "workspace_id": info.id, "from": "old.txt", "to": "SearchModel.rs"
+            }),
+        )
+        .unwrap();
         assert!(hits(METHOD_FILES_FIND, "old.txt").is_empty());
         assert_eq!(hits(METHOD_FILES_FIND, "smdl")[0]["path"], "SearchModel.rs");
-        assert_eq!(hits(METHOD_FILES_SEARCH, "bravo")[0]["path"], "SearchModel.rs");
+        assert_eq!(
+            hits(METHOD_FILES_SEARCH, "bravo")[0]["path"],
+            "SearchModel.rs"
+        );
 
         let events = core.event_stream();
         std::fs::write(dir.path().join("SearchModel.rs"), "delta").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while hits(METHOD_FILES_SEARCH, "delta").is_empty() {
-            assert!(Instant::now() < deadline, "watcher did not invalidate cached text");
+            assert!(
+                Instant::now() < deadline,
+                "watcher did not invalidate cached text"
+            );
             let _ = wait_for_events(&events, Duration::from_millis(100));
         }
         assert!(hits(METHOD_FILES_SEARCH, "bravo").is_empty());

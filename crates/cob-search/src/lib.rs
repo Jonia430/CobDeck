@@ -1,8 +1,8 @@
 //! Workspace-scoped content search with literal/regex modes and hard caps.
 
 pub mod ignore_rules;
-pub mod plan;
 mod index;
+pub mod plan;
 pub use index::SearchIndex;
 
 use std::fs;
@@ -28,14 +28,19 @@ pub(crate) const VCS_DIRS: &[&str] = &[".git", ".hg", ".svn"];
 /// Editing these files can add or remove other files from the catalog.
 pub fn is_ignore_rule(path: &str) -> bool {
     matches!(path.rsplit('/').next(), Some(".ignore" | ".gitignore"))
-        || path == ".git/info/exclude" || path.ends_with("/.git/info/exclude")
+        || path == ".git/info/exclude"
+        || path.ends_with("/.git/info/exclude")
 }
 
 /// Whether a workspace-relative watcher path can change a search result.
 /// Ignore metadata churn from Git and build tools, but keep ignore rules live.
 pub fn affects_search(path: &str) -> bool {
-    path == ".git/info/exclude" || path.ends_with("/.git/info/exclude")
-        || !path.rsplit('/').skip(1).any(|dir| IGNORE_DIRS.contains(&dir) || VCS_DIRS.contains(&dir))
+    path == ".git/info/exclude"
+        || path.ends_with("/.git/info/exclude")
+        || !path
+            .rsplit('/')
+            .skip(1)
+            .any(|dir| IGNORE_DIRS.contains(&dir) || VCS_DIRS.contains(&dir))
 }
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -195,8 +200,11 @@ pub fn find_files_cancellable(
 }
 
 fn find_impl(
-    root: &Path, query: &str, options: &SearchOptions,
-    cancel: Option<&cob_fs::Cancellation>, index: Option<&SearchIndex>,
+    root: &Path,
+    query: &str,
+    options: &SearchOptions,
+    cancel: Option<&cob_fs::Cancellation>,
+    index: Option<&SearchIndex>,
 ) -> Result<FindResponse, SearchError> {
     let started = Instant::now();
     let query = query.trim();
@@ -205,16 +213,24 @@ fn find_impl(
     }
     let root = fs::canonicalize(root).map_err(|error| SearchError::BadRoot(error.to_string()))?;
     let matcher = NameMatcher::new(query, options)?;
-    let limit = if options.limit == 0 { 200 } else { options.limit.min(200) };
+    let limit = if options.limit == 0 {
+        200
+    } else {
+        options.limit.min(200)
+    };
     let timeout = std::time::Duration::from_millis(options.timeout_ms.clamp(100, 60_000));
-    let stop = || cancel.is_some_and(cob_fs::Cancellation::is_cancelled) || started.elapsed() >= timeout;
+    let stop =
+        || cancel.is_some_and(cob_fs::Cancellation::is_cancelled) || started.elapsed() >= timeout;
     let mut best = std::collections::BinaryHeap::<(i32, String)>::new();
     let mut truncated = false;
     index::visit(&root, options, index, stop, |path| {
         if let Some(score) = matcher.score(path) {
             if best.len() == limit {
                 truncated = true;
-                if best.peek().is_some_and(|(worst, last)| (score, path) >= (*worst, last.as_str())) {
+                if best
+                    .peek()
+                    .is_some_and(|(worst, last)| (score, path) >= (*worst, last.as_str()))
+                {
                     return true;
                 }
                 best.pop();
@@ -223,11 +239,24 @@ fn find_impl(
         }
         true
     });
-    let hits = best.into_sorted_vec().into_iter().map(|(score, path)| {
-        let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-        cob_fs::FindHit { path, name, kind: cob_fs::EntryKind::File, score }
-    }).collect();
-    Ok(FindResponse { hits, truncated, timed_out: started.elapsed() >= timeout })
+    let hits = best
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(score, path)| {
+            let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+            cob_fs::FindHit {
+                path,
+                name,
+                kind: cob_fs::EntryKind::File,
+                score,
+            }
+        })
+        .collect();
+    Ok(FindResponse {
+        hits,
+        truncated,
+        timed_out: started.elapsed() >= timeout,
+    })
 }
 
 /// The search host and the results panel use the same path matcher. Byte
@@ -241,7 +270,10 @@ pub struct NameMatcher {
 impl NameMatcher {
     pub fn new(query: &str, options: &SearchOptions) -> Result<Self, SearchError> {
         let query = query.trim();
-        let fuzzy = options.fuzzy && !options.regex && !options.whole_word && query.chars().nth(1).is_some();
+        let fuzzy = options.fuzzy
+            && !options.regex
+            && !options.whole_word
+            && query.chars().nth(1).is_some();
         Ok(Self {
             matcher: build_matcher(query, options)?,
             fuzzy: fuzzy.then(|| query.to_owned()),
@@ -265,11 +297,25 @@ impl NameMatcher {
         let offset = path.len() - name.len();
         let mut ranges = Vec::new();
         if self.matcher.is_match(path) {
-            ranges.extend(self.matcher.find_iter(path).filter(|m| !m.is_empty()).map(|m| m.range()));
+            ranges.extend(
+                self.matcher
+                    .find_iter(path)
+                    .filter(|m| !m.is_empty())
+                    .map(|m| m.range()),
+            );
         } else if self.matcher.is_match(name) {
-            ranges.extend(self.matcher.find_iter(name).filter(|m| !m.is_empty()).map(|m| offset + m.start()..offset + m.end()));
+            ranges.extend(
+                self.matcher
+                    .find_iter(name)
+                    .filter(|m| !m.is_empty())
+                    .map(|m| offset + m.start()..offset + m.end()),
+            );
         } else if let Some(query) = self.fuzzy.as_deref() {
-            if fuzzy_score(query, name, self.sensitive, |r| ranges.push(offset + r.start..offset + r.end)).is_none() {
+            if fuzzy_score(query, name, self.sensitive, |r| {
+                ranges.push(offset + r.start..offset + r.end)
+            })
+            .is_none()
+            {
                 ranges.clear();
                 if fuzzy_score(query, path, self.sensitive, |r| ranges.push(r)).is_none() {
                     ranges.clear();
@@ -282,17 +328,28 @@ impl NameMatcher {
 
 // Keep literal hits first. Reward adjacent characters and word starts such
 // as the S and M in SearchModel, search_model and src/model.
-fn fuzzy_score(query: &str, path: &str, sensitive: bool, mut emit: impl FnMut(std::ops::Range<usize>)) -> Option<i32> {
+fn fuzzy_score(
+    query: &str,
+    path: &str,
+    sensitive: bool,
+    mut emit: impl FnMut(std::ops::Range<usize>),
+) -> Option<i32> {
     let mut needle = query.chars();
     let mut want = needle.next()?;
     let mut previous = None;
     let mut skipped = 0;
     let mut penalty = 0;
     for (i, c) in path.char_indices() {
-        if c == want || (!sensitive && (c.eq_ignore_ascii_case(&want) ||
-            (!c.is_ascii() || !want.is_ascii()) && c.to_lowercase().eq(want.to_lowercase()))) {
+        if c == want
+            || (!sensitive
+                && (c.eq_ignore_ascii_case(&want)
+                    || (!c.is_ascii() || !want.is_ascii())
+                        && c.to_lowercase().eq(want.to_lowercase())))
+        {
             emit(i..i + c.len_utf8());
-            let boundary = previous.is_none_or(|p: char| !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase()));
+            let boundary = previous.is_none_or(|p: char| {
+                !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase())
+            });
             penalty += skipped.min(100) + if skipped != 0 && !boundary { 32 } else { 0 };
             let Some(next) = needle.next() else {
                 return Some(110_000 + penalty.min(90_000) + path.len().min(999) as i32);
@@ -322,8 +379,11 @@ pub fn search_cancellable(
 }
 
 fn search_impl(
-    root: &Path, query: &str, options: &SearchOptions,
-    cancel: Option<&cob_fs::Cancellation>, index: Option<&SearchIndex>,
+    root: &Path,
+    query: &str,
+    options: &SearchOptions,
+    cancel: Option<&cob_fs::Cancellation>,
+    index: Option<&SearchIndex>,
 ) -> Result<SearchResponse, SearchError> {
     let started = Instant::now();
     let mut response = SearchResponse {
@@ -337,8 +397,7 @@ fn search_impl(
     if query.trim().is_empty() || cancel.is_some_and(cob_fs::Cancellation::is_cancelled) {
         return Ok(response);
     }
-    let root =
-        fs::canonicalize(root).map_err(|error| SearchError::BadRoot(error.to_string()))?;
+    let root = fs::canonicalize(root).map_err(|error| SearchError::BadRoot(error.to_string()))?;
     let matcher = build_matcher(query, options)?;
     let limit = if options.limit == 0 {
         usize::MAX
@@ -346,9 +405,14 @@ fn search_impl(
         options.limit.min(20_000)
     };
     let timeout = std::time::Duration::from_millis(options.timeout_ms.clamp(100, 60_000));
-    let stop = || cancel.is_some_and(cob_fs::Cancellation::is_cancelled) || started.elapsed() >= timeout;
+    let stop =
+        || cancel.is_some_and(cob_fs::Cancellation::is_cancelled) || started.elapsed() >= timeout;
     let filter = if index.is_some() {
-        index::Filter::new(&search_pattern(query, options), !options.effective_case_sensitive(query), options.multiline)
+        index::Filter::new(
+            &search_pattern(query, options),
+            !options.effective_case_sensitive(query),
+            options.multiline,
+        )
     } else {
         index::Filter::default()
     };
@@ -376,21 +440,27 @@ fn search_impl(
         }
         let lines: Vec<&str> = if options.multiline || options.context_lines > 0 {
             text.split('\n').collect()
-        } else { Vec::new() };
+        } else {
+            Vec::new()
+        };
         let context = options.context_lines.min(20);
 
         if options.multiline {
             // Multiline regexes are matched against the whole file. The byte
             // offsets map back to 1-based lines and columns for the UI.
             for matched in matcher.find_iter(&text) {
-                if stop() { return false; }
+                if stop() {
+                    return false;
+                }
                 if response.hits.len() >= limit {
                     response.truncated = true;
                     break;
                 }
                 let (line_index, column) = line_column_at(&text, matched.start());
-                let (end_line_index, _) =
-                    line_column_at(&text, text.floor_char_boundary(matched.end().saturating_sub(1).max(matched.start())));
+                let (end_line_index, _) = line_column_at(
+                    &text,
+                    text.floor_char_boundary(matched.end().saturating_sub(1).max(matched.start())),
+                );
                 let line = lines
                     .get(line_index)
                     .map(|line| line.strip_suffix('\r').unwrap_or(line))
@@ -420,10 +490,14 @@ fn search_impl(
         } else {
             let mut line_offset = 0usize;
             for (line_index, raw_line) in text.split('\n').enumerate() {
-                if stop() { return false; }
+                if stop() {
+                    return false;
+                }
                 let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
                 for matched in matcher.find_iter(line) {
-                    if stop() { return false; }
+                    if stop() {
+                        return false;
+                    }
                     if response.hits.len() >= limit {
                         response.truncated = true;
                         break;
@@ -992,11 +1066,25 @@ fn preview_window(line: &str, start: usize, len: usize) -> (String, usize, usize
     // The editor uses the full byte range; the preview reports character indices.
     let visible = line[start..start + len].chars().take(PREVIEW_CHARS).count();
     let before = (PREVIEW_CHARS - visible) / 2;
-    let from = line[..start].char_indices().rev().nth(before).map_or(0, |(i, c)| i + c.len_utf8());
-    let after = line[start + len..].chars().take(before).map(char::len_utf8).sum::<usize>();
-    let to = line[from..start + len + after].char_indices().nth(PREVIEW_CHARS)
+    let from = line[..start]
+        .char_indices()
+        .rev()
+        .nth(before)
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let after = line[start + len..]
+        .chars()
+        .take(before)
+        .map(char::len_utf8)
+        .sum::<usize>();
+    let to = line[from..start + len + after]
+        .char_indices()
+        .nth(PREVIEW_CHARS)
         .map_or(start + len + after, |(i, _)| from + i);
-    (line[from..to].to_owned(), line[from..start].chars().count(), visible)
+    (
+        line[from..to].to_owned(),
+        line[from..start].chars().count(),
+        visible,
+    )
 }
 
 fn is_binary(bytes: &[u8]) -> bool {

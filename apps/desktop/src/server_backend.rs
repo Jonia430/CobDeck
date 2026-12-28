@@ -45,19 +45,18 @@ use cob_server_protocol::{
     DownloadBeginResult, ErrorCode, EventsSinceParams, EventsSinceResult,
     FileBytes as ProtocolFileBytes, FileContent as ProtocolFileContent,
     FileEntry as ProtocolFileEntry, FileFindHit, FileKind, FileListing, FilePathParams,
-    FileWriteResult, FilesFindParams, FilesFindResult, FilesSearchParams,
-    FilesSearchResult, GitBranchDeleteParams, GitBranchParams, GitBranchesParams,
-    GitBranchesResult, GitCommitParams, GitCommitResult, GitDiffParams, GitDiffResult,
-    GitDiscardParams, GitLogParams, GitLogResult, GitPathsParams, GitPushParams, GitShowParams,
-    GitShowResult, GitStatusParams, GitStatusResult, LineEnding as ProtocolLineEnding,
-    ListFilesParams, METHOD_EVENTS_SINCE, METHOD_FILES_COPY, METHOD_FILES_CREATE,
-    METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ,
-    METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_RESTORE_TRASH, METHOD_FILES_SEARCH,
-    METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE,
-    METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
-    METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE,
-    METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams,
-    OperationResult, ProtocolError, RestoreTrashParams, SearchOptionsParams,
+    FileWriteResult, FilesFindParams, FilesFindResult, FilesSearchParams, FilesSearchResult,
+    GitBranchDeleteParams, GitBranchParams, GitBranchesParams, GitBranchesResult, GitCommitParams,
+    GitCommitResult, GitDiffParams, GitDiffResult, GitDiscardParams, GitLogParams, GitLogResult,
+    GitPathsParams, GitPushParams, GitShowParams, GitShowResult, GitStatusParams, GitStatusResult,
+    LineEnding as ProtocolLineEnding, ListFilesParams, METHOD_EVENTS_SINCE, METHOD_FILES_COPY,
+    METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST,
+    METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_RESTORE_TRASH,
+    METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE,
+    METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT,
+    METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW,
+    METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_OPEN,
+    OpenWorkspaceParams, OperationResult, ProtocolError, RestoreTrashParams, SearchOptionsParams,
     TextEncoding as ProtocolTextEncoding, TransferFileParams, UnsubscribeEventsResult,
     UploadBeginParams, WorkspaceInfo, WriteFileParams, decode_file_bytes,
 };
@@ -1286,19 +1285,30 @@ async fn search_request<P: Serialize, R: DeserializeOwned>(
 ) -> Option<Result<R, ClientError>> {
     let params = match serde_json::to_value(params) {
         Ok(params) => params,
-        Err(error) => return Some(Err(ClientError::Malformed(format!("invalid {method} params: {error}")))),
+        Err(error) => {
+            return Some(Err(ClientError::Malformed(format!(
+                "invalid {method} params: {error}"
+            ))));
+        }
     };
     let deadline = timeout.saturating_add((timeout / 5).min(Duration::from_secs(2)));
-    let value = match client.request_cancellable(method, params, deadline, cancellation(cancel)).await {
+    let value = match client
+        .request_cancellable(method, params, deadline, cancellation(cancel))
+        .await
+    {
         Ok(value) => value?,
         Err(error) => return Some(Err(error)),
     };
-    Some(serde_json::from_value(value)
-        .map_err(|error| ClientError::Malformed(format!("invalid {method} result: {error}"))))
+    Some(
+        serde_json::from_value(value)
+            .map_err(|error| ClientError::Malformed(format!("invalid {method} result: {error}"))),
+    )
 }
 
 async fn cancellation(cancel: Option<&Cancellation>) {
-    let Some(token) = cancel else { return std::future::pending().await };
+    let Some(token) = cancel else {
+        return std::future::pending().await;
+    };
     while !token.is_cancelled() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -1598,8 +1608,8 @@ fn parse_conflict_details(message: &str) -> Option<(String, u64, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use cob_server_protocol::FileSearchHit;
     use super::*;
+    use cob_server_protocol::FileSearchHit;
     use std::collections::HashMap;
     use std::sync::Mutex;
 

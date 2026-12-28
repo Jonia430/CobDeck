@@ -40,7 +40,8 @@ fn native<T: Send + 'static>(
         if write {
             workspace.invalidate_search(&[]);
         }
-        result.map_err(|e| map_protocol_error(e.into_protocol(), &workspace.root().to_string_lossy()))
+        result
+            .map_err(|e| map_protocol_error(e.into_protocol(), &workspace.root().to_string_lossy()))
     })
 }
 

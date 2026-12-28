@@ -578,7 +578,8 @@ impl EditorPane {
             self.preview = false;
         }
         let range = search_selection(self.state.read(cx).text(), location);
-        self.state.update(cx, |state, cx| state.set_selected_range(range, cx));
+        self.state
+            .update(cx, |state, cx| state.set_selected_range(range, cx));
         cx.notify();
     }
 
@@ -2018,7 +2019,11 @@ mod tests {
 
     #[test]
     fn search_selects_the_exact_utf8_occurrence_or_falls_back_for_stale_results() {
-        let hit = SearchLocation { line: 2, range: 9..15, matched: "测试".into() };
+        let hit = SearchLocation {
+            line: 2,
+            range: 9..15,
+            matched: "测试".into(),
+        };
         let text = Rope::from("a\n测试 测试");
         assert_eq!(search_selection(&text, &hit), 9..15);
         assert_eq!(search_selection(&Rope::from("a\n测试X 另一个"), &hit), 2..2);

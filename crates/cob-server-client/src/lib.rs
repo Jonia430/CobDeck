@@ -1386,13 +1386,20 @@ mod tests {
             server.reply_ok(id, &"late").await;
             let (next, _) = server.expect_request("files.find").await;
             server.reply_ok(next, &"current").await;
-        }).await;
-        let result = client.request_cancellable(
-            "files.search", Value::Null, Duration::from_secs(2), async { received.await.unwrap() }
-        ).await.unwrap();
+        })
+        .await;
+        let result = client
+            .request_cancellable("files.search", Value::Null, Duration::from_secs(2), async {
+                received.await.unwrap()
+            })
+            .await
+            .unwrap();
         assert!(result.is_none());
         assert!(client.shared.pending.lock().await.is_empty());
-        assert_eq!(client.request("files.find", Value::Null).await.unwrap(), "current");
+        assert_eq!(
+            client.request("files.find", Value::Null).await.unwrap(),
+            "current"
+        );
         server.await.unwrap();
     }
 

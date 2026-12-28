@@ -62,7 +62,11 @@ pub(crate) enum ServerEventAction {
 }
 
 fn files_refresh(payload: FilesChangedPayload) -> Option<ServerEventAction> {
-    if payload.paths.is_empty() && payload.tree_paths.is_empty() && !payload.overflow && !payload.git_changed {
+    if payload.paths.is_empty()
+        && payload.tree_paths.is_empty()
+        && !payload.overflow
+        && !payload.git_changed
+    {
         return None;
     }
     Some(ServerEventAction::Files(WatchBatch {
@@ -361,12 +365,13 @@ mod tests {
         let mut cursor = cursor();
         let mut event = files_event(41, 11, WORKSPACE, &[], false, false);
         event.payload["paths"] = serde_json::json!(["src/edited.rs"]);
-        assert_eq!(cursor.on_event(&event), EventDecision::Apply(
-            ServerEventAction::Files(cob_server_core::WatchBatch {
+        assert_eq!(
+            cursor.on_event(&event),
+            EventDecision::Apply(ServerEventAction::Files(cob_server_core::WatchBatch {
                 paths: vec!["src/edited.rs".into()],
                 ..Default::default()
-            })
-        ));
+            }))
+        );
     }
 
     #[test]
