@@ -589,6 +589,38 @@ impl Core {
         Ok(self)
     }
 
+    /// Only the requesting client may be connected. Detached PTYs and chats
+    /// still belong to the user, even when there are no attached workspaces.
+    pub fn request_idle_upgrade(&self) -> bool {
+        let mut manager = self.manager();
+        manager.upgrade_pending = true;
+        manager.clients == 1 && self.upgrade_safe()
+    }
+
+    /// Serialize the final check and daemon exit with client admission.
+    pub fn retire_if_idle(&self, retire: impl FnOnce()) {
+        let manager = self.manager();
+        if manager.upgrade_pending && manager.clients == 0 && self.upgrade_safe() {
+            retire();
+        }
+    }
+
+    fn upgrade_safe(&self) -> bool {
+        if !self.sessions().list().is_empty() || !self.lock_transfers().is_empty() {
+            return false;
+        }
+        if self.git_queue.lock().unwrap_or_else(|e| e.into_inner()).running {
+            return false;
+        }
+        self.lock_inner().workspaces.iter().all(|workspace| {
+            !workspace
+                .chats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_live_sessions()
+        })
+    }
+
     pub fn client_connected(&self) {
         self.manager().clients += 1;
     }

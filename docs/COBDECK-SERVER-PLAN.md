@@ -1624,7 +1624,7 @@ cobdeck-server（每 Linux 用户一个 daemon，~/.cobdeck，单实例锁）
 - `ba01d46` 落地 §49 默认会话树，协议 v1 沿用终端 `session.*`。远端布局由 server 持久化，分离后只返回元数据。
 - 桌面按工作区串联乐观保存，冲突使后续依赖旧版本的保存失效。编辑器有未保存内容时延迟应用远端变更。服务端保留重命名后的工作区名称。
 - 新增并发更新、TTL 隔离、重启恢复以及双客户端通过同一 daemon 接收布局和分离广播的测试。
-- 四目标构建入口为 `.github/workflows/server-assets.yml` 和 `scripts/build-server.sh`。解包合并产物后执行 `scripts/build.ps1 -Release -Package -ServerAssetsDir <目录>` 或 `scripts/installer.ps1 -Build -ServerAssetsDir <目录>`。默认目录为 `apps/desktop/resources/server`。两种打包均强制校验四个平台文件及其 SHA256SUMS。
+- 四目标构建入口为 `.github/workflows/server-assets.yml` 和 `scripts/build-server.sh`。解包合并产物后执行 `scripts/build.ps1 -Release -Package -ServerAssetsDir <目录>` 或 `scripts/installer.ps1 -Build -ServerAssetsDir <目录>`。默认依次查找 `apps/desktop/resources/server` 与 `target/server-assets`。两种打包都会校验每个存在目标的文件头、架构和 SHA256SUMS，并安装到 `server\<target>\cobdeck-server`；缺失目标给出警告。
 
 ## 54. 第二批集成与本地边界（2026-12-25）
 

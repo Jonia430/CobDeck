@@ -87,6 +87,10 @@ impl ExpiredTransfers {
 }
 
 impl Transfers {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.uploads.is_empty() && self.downloads.is_empty()
+    }
+
     pub(crate) fn new() -> Self {
         Self::default()
     }

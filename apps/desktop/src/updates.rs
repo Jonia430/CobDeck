@@ -473,7 +473,7 @@ fn normalize_version(tag: &str) -> Result<String, String> {
     Ok(version)
 }
 
-fn version_is_newer(candidate: &str, current: &str) -> Result<bool, String> {
+pub(crate) fn version_is_newer(candidate: &str, current: &str) -> Result<bool, String> {
     let candidate = Version::parse(candidate)
         .map_err(|error| format!("invalid candidate version {candidate:?}: {error}"))?;
     let current = Version::parse(current)

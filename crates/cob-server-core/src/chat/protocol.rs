@@ -49,6 +49,10 @@ fn str_at<'a>(v: &'a Value, path: &str) -> &'a str {
     v.pointer(path).and_then(Value::as_str).unwrap_or_default()
 }
 
+// A single permission may contain a script plus parsed command metadata.
+// Session::read ends the batch here to keep escaped replies below MAX_FRAME_BYTES.
+const APPROVAL_BYTES: usize = 1024 * 1024;
+
 fn short(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         text.to_owned()
@@ -463,12 +467,12 @@ impl Protocol {
             self.write(deny);
             return;
         }
+        let allow = allow.filter(|_| detail.len() <= APPROVAL_BYTES && title.len() <= 512);
         self.ticket += 1;
         self.emit(Event::Permission {
-            ticket:self.ticket, title:short(title, 512), detail:short(detail, 32 * 1024),
-            can_allow: allow.is_some() && detail.len() <= 32 * 1024 && title.len() <= 512,
+            ticket:self.ticket, title:short(title, 512), detail:short(detail, APPROVAL_BYTES),
+            can_allow: allow.is_some(),
         });
-        let allow = allow.filter(|_| detail.len() <= 32 * 1024 && title.len() <= 512);
         self.permissions.insert(self.ticket, Permission {allow, deny});
     }
 

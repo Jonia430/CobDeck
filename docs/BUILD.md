@@ -182,8 +182,11 @@ cargo test --workspace
 # target\dist\CobDeck-win64-<版本号>\CobDeck.exe
 # target\dist\CobDeck-win64-<版本号>\conpty.dll
 # target\dist\CobDeck-win64-<版本号>\OpenConsole.exe
+# target\dist\CobDeck-win64-<版本号>\server\<target>\cobdeck-server
 # target\dist\CobDeck-win64-<版本号>.zip
 ```
+
+远端 `cobdeck-server` 资产按运行时查找位置放在 `server\<target>\cobdeck-server`（`<target>` 为 `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`x86_64-apple-darwin`、`aarch64-apple-darwin`）。打包脚本依次查找 `-ServerAssetsDir`、`apps\desktop\resources\server`、`target\server-assets`（`scripts\build-server.sh` 与 CI 产物目录），校验每个存在目标的 `SHA256SUMS` 和可执行文件头；缺失目标会给出警告，安装包同样使用这套解析和校验逻辑。
 
 目录名和压缩包名里的版本号取自 `Cargo.toml` 的 `[workspace.package] version`（即 `cob-brand::VERSION`），所以 `target\dist` 里可以并排放多个版本的包，重新打包同一版本时只会覆盖该版本自己的目录和 zip。
 

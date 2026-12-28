@@ -90,7 +90,7 @@ impl ChatPane {
             .collect()
     }
 
-    pub(super) fn open_session(
+    pub(crate) fn open_session(
         &self,
         agent: String,
         session: Option<String>,

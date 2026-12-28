@@ -143,12 +143,9 @@ impl ChatPane {
                 agents = agents.child(button);
             }
         }
-        let mut levels = vec![];
+        let levels = self.effort_levels();
         for (ix, m) in self.models.iter().enumerate() {
             let checked = self.model.as_ref() == Some(&m.id);
-            if checked {
-                levels = m.efforts.clone();
-            }
             if !m.name.to_lowercase().contains(&query) && !m.id.to_lowercase().contains(&query) {
                 continue;
             }
@@ -242,34 +239,23 @@ impl ChatPane {
             )
             .child(h_flex().h(px(184.)).child(agents).child(rows))
             .when(!levels.is_empty(), |panel| {
+                let label = self.preview_effort.as_ref().or(self.effort.as_ref())
+                    .or_else(|| (levels.len() == 1).then(|| &levels[0]))
+                    .cloned().unwrap_or_else(|| tr("默认"));
                 panel.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .p_2()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
+                    h_flex().items_center().gap_3().px_3().py_2()
+                        .border_t_1().border_color(cx.theme().border)
                         .child(Label::new(tr("思考强度")).text_xs())
-                        .children(levels.into_iter().enumerate().map(|(i, level)| {
-                            Button::new(("effort", i))
-                                .xsmall()
-                                .ghost()
-                                .selected(self.effort.as_ref() == Some(&level))
-                                .label(level.clone())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.running()
-                                        && this.command(
-                                            ChatInput::Effort {
-                                                level: level.clone(),
-                                            },
-                                            cx,
-                                        )
-                                    {
-                                        this.effort = Some(level.clone());
-                                        cx.notify();
-                                    }
-                                }))
-                        })),
+                        .child(Label::new(label).text_xs().font_semibold())
+                        .when(levels.len() > 1, |row| row.child(
+                            v_flex().flex_1().min_w_0().mx_2().gap_1()
+                                .child(gpui_kit::component::slider::Slider::new(&self.effort_slider)
+                                    .horizontal().accessibility_label(tr("思考强度")))
+                                .child(h_flex().w_full().justify_between().children(
+                                    levels.iter().map(|_| div().size(px(3.)).rounded_full()
+                                        .bg(cx.theme().muted_foreground))
+                                ))
+                        )),
                 )
             })
             .into_any_element()
@@ -331,6 +317,10 @@ impl ChatPane {
             .child(Label::new(request.title.clone()).text_sm().font_semibold().whitespace_normal())
             .child(div().id("chat-approval-detail").max_h(px(130.)).overflow_y_scroll()
                 .child(Label::new(request.detail.clone()).id("chat-approval-text").whitespace_normal().selectable(true).text_xs()))
+            .when(!request.can_allow, |panel| {
+                panel.child(Label::new(tr("请求内容不完整或不支持单次授权，请拒绝后让助手拆分请求。"))
+                    .text_xs().whitespace_normal().text_color(cx.theme().warning))
+            })
             .child(h_flex().gap_2().justify_end()
                 .child(Button::new("chat-deny").xsmall().label(tr("拒绝"))
                     .on_click(cx.listener(move |this,_,_,cx|this.respond(ticket,false,cx))))
@@ -488,7 +478,24 @@ impl ChatPane {
 }
 
 impl Render for ChatPane {
-    fn render(&mut self,_:&mut Window,cx:&mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self,window:&mut Window,cx:&mut Context<Self>) -> impl IntoElement {
+        let levels = self.effort_levels();
+        if !self.picker || levels.len() < 2 {
+            self.slider_model = None;
+            self.preview_effort = None;
+        } else if self.slider_model != self.model
+            || self.effort_slider.read(cx).max_value() != (levels.len() - 1) as f32
+        {
+            let max = (levels.len() - 1) as f32;
+            let index = levels.iter().position(|v| Some(v) == self.effort.as_ref())
+                .unwrap_or(levels.len() / 2);
+            self.effort_slider.update(cx, |slider, cx| {
+                slider.set_max(max, window, cx);
+                slider.set_value(index as f32, window, cx);
+            });
+            self.slider_model = self.model.clone();
+            self.preview_effort = None;
+        }
         let muted=cx.theme().muted_foreground;
         let mut list=v_flex().id("chat-transcript").flex_1().min_h_0().gap_2().px_4().py_3()
             .overflow_y_scroll().track_scroll(&self.scroll);

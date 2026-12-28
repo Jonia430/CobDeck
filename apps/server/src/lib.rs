@@ -707,6 +707,14 @@ impl Connection {
                         "send hello first",
                     );
                 }
+                if method == cob_server_protocol::METHOD_UPGRADE_WHEN_IDLE
+                    && self.config.capabilities.contains(&method)
+                {
+                    let ready = self.core.request_idle_upgrade() && self.pending.jobs.is_empty();
+                    self.cancel_registry.finish(id);
+                    write_message(out, &ServerMessage::response_ok(id, ready.into()))?;
+                    return Ok(if ready { Progress::Close } else { Progress::Continue });
+                }
                 if let Some(response) = self.handle_request(id, &method, &params) {
                     // Any early-cancel entry for this id is stale once the
                     // request has finished synchronously; drop it so the

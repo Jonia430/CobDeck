@@ -12,6 +12,33 @@ fn take(protocol:&mut Protocol) -> (Vec<Value>,Vec<Event>) {
 }
 
 #[test]
+fn codex_long_command_preserves_every_byte_and_only_approves_once() {
+    let mut p = Protocol::new(Driver::Codex, "/work".into(), None);
+    let params = json!({"command":"echo 你好\n".repeat(9000) + "END", "cwd":"/work"});
+    p.receive(&json!({"id":42, "method":"item/commandExecution/requestApproval",
+        "params":params})).unwrap();
+    let (_, events) = take(&mut p);
+    let Event::Permission { ticket, detail, can_allow, .. } = events.last().unwrap() else { panic!() };
+    assert!(*can_allow);
+    assert_eq!(serde_json::from_str::<Value>(detail).unwrap(), params);
+    for _ in 0..2 {
+        p.input(ChatInput::Permission { ticket:*ticket, allow:true }).unwrap();
+    }
+    let writes = take(&mut p).0;
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["result"]["decision"], "accept");
+}
+
+#[test]
+fn oversized_permission_stays_deny_only() {
+    let mut p = Protocol::new(Driver::Codex, "/work".into(), None);
+    p.receive(&json!({"id":43, "method":"item/commandExecution/requestApproval",
+        "params":{"command":"a".repeat(1024 * 1024)}})).unwrap();
+    let (_, events) = take(&mut p);
+    assert!(matches!(events.last(), Some(Event::Permission {can_allow:false, ..})));
+}
+
+#[test]
 fn acp_negotiates_then_prompts_and_only_approves_once() {
     let mut p = Protocol::new(Driver::Acp(&[]),"/work".into(),None);
     let prompt = "你好\n\"$(touch sentinel)\"";

@@ -14,33 +14,43 @@
 # target\dist\CobDeck-win64-<version>\CobDeck.exe plus a zip. The version
 # comes from [workspace.package] in Cargo.toml.
 #
+# -Package also bundles the remote cobdeck-server binaries at
+# server\<target>\cobdeck-server beside CobDeck.exe. Server assets are looked
+# up in -ServerAssetsDir, then apps\desktop\resources\server, then
+# target\server-assets (the output of scripts/build-server.sh and the CI
+# artifact). Every target present in the chosen bundle is checksum- and
+# architecture-verified; missing targets are reported as a warning.
+#
 param(
     [switch]$Release,
     [switch]$Run,
     [switch]$Sign,
     [switch]$SelfSigned,
     [switch]$Package,
-    # Unpacked cobdeck-server-assets CI artifact, including all four targets.
+    # Unpacked cobdeck-server-assets CI artifact or build-server.sh output.
     [string]$ServerAssetsDir
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'env.ps1')
+. (Join-Path $PSScriptRoot 'release-common.ps1')
 Set-Location $root
 
 if ($Package -and -not $Release) {
     throw '-Package requires -Release.'
 }
-$serverAssets = Join-Path $root 'apps\desktop\resources\server'
-if ($ServerAssetsDir) {
-    if (-not $Package) { throw '-ServerAssetsDir requires -Package.' }
-    $serverAssets = (Resolve-Path -LiteralPath $ServerAssetsDir).Path
-}
-if ($Package) {
-    $verifiedAssets = & (Join-Path $PSScriptRoot 'verify-server-assets.ps1') $serverAssets -PassThru
+if ($ServerAssetsDir -and -not $Package) {
+    throw '-ServerAssetsDir requires -Package.'
 }
 if ($Release -and (-not $env:GPUI_FXC_PATH -or -not (Test-Path $env:GPUI_FXC_PATH))) {
     throw 'release builds need fxc.exe or the fxc shim at target\tools\fxc.exe. Run .\scripts\build.ps1 -Release again after fixing the shim build.'
+}
+
+$serverAssets = $null
+if ($Package) {
+    # Validate assets before the long cargo build so a bad bundle fails fast.
+    $serverAssets = Get-CobDeckServerAssetSet -Root $root -ServerAssetsDir $ServerAssetsDir
+    $version = Get-CobDeckVersion $root
 }
 
 $profileName = if ($Release) { 'release' } else { 'debug' }
@@ -67,23 +77,6 @@ if ($Sign) {
 
 if ($Package) {
     $distRoot = Join-Path $root 'target\dist'
-
-    $version = $null
-    $inWorkspacePackage = $false
-    foreach ($line in Get-Content -Path (Join-Path $root 'Cargo.toml')) {
-        $trimmed = $line.Trim()
-        if ($trimmed -match '^\[(.+)\]$') {
-            $inWorkspacePackage = ($matches[1] -eq 'workspace.package')
-            continue
-        }
-        if ($inWorkspacePackage -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
-            $version = $matches[1]
-            break
-        }
-    }
-    if (-not $version) {
-        throw 'cannot read the workspace version from Cargo.toml [workspace.package].'
-    }
 
     $packageName = "CobDeck-win64-$version"
     $dist = Join-Path $distRoot $packageName
@@ -113,39 +106,45 @@ if ($Package) {
     & (Join-Path $PSScriptRoot 'verify-portable.ps1') -Exe $binary -Objdump $objdump
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
-    if (Test-Path $zip) { Remove-Item -Force $zip }
+    if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
+    if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
     New-Item -ItemType Directory -Force $dist | Out-Null
-    Copy-Item $binary (Join-Path $dist 'CobDeck.exe')
+    Copy-Item -LiteralPath $binary -Destination (Join-Path $dist 'CobDeck.exe')
 
     # The vendored ConPTY host runs beside the exe; without it the inbox host
     # drops hidden-cursor moves and agent TUIs lose their IME anchor.
     $conptySource = Join-Path $root 'vendor\conpty\1.25.261109001\x64'
     foreach ($name in @('conpty.dll', 'OpenConsole.exe')) {
-        Copy-Item (Join-Path $conptySource $name) (Join-Path $dist $name)
+        Copy-Item -LiteralPath (Join-Path $conptySource $name) -Destination (
+            Join-Path $dist $name
+        )
     }
 
-    foreach ($asset in $verifiedAssets) {
-        $destination = Join-Path $dist "server\$($asset.Directory.Name)"
-        New-Item -ItemType Directory -Force $destination | Out-Null
-        Copy-Item -LiteralPath $asset.FullName -Destination $destination
-    }
+    # Remote server assets must sit in server\<target>\cobdeck-server under the
+    # executable directory, matching the runtime lookup in remote_server.rs.
+    Copy-CobDeckServerAssets -AssetRoot $serverAssets.Root -Targets $serverAssets.Targets -Dist $dist
 
-    Copy-Item (Join-Path $root 'LICENSE') (Join-Path $dist 'LICENSE')
-    Copy-Item (Join-Path $root 'THIRD-PARTY-NOTICES.md') (
+    Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $dist 'LICENSE')
+    Copy-Item -LiteralPath (Join-Path $root 'THIRD-PARTY-NOTICES.md') -Destination (
         Join-Path $dist 'THIRD-PARTY-NOTICES.md'
     )
     $licenses = Join-Path $dist 'LICENSES'
     New-Item -ItemType Directory -Force $licenses | Out-Null
-    Copy-Item (Join-Path $root 'apps\desktop\resources\fonts\LICENSE') (
+    Copy-Item -LiteralPath (Join-Path $root 'apps\desktop\resources\fonts\LICENSE') -Destination (
         Join-Path $licenses 'CaskaydiaMono.txt'
     )
-    Copy-Item (Join-Path $root 'vendor\conpty\1.25.261109001\LICENSE') (
+    Copy-Item -LiteralPath (Join-Path $root 'vendor\conpty\1.25.261109001\LICENSE') -Destination (
         Join-Path $licenses 'conpty.txt'
     )
-    Copy-Item (Join-Path $root 'vendor\libghostty-vt\1.0.1\x86_64-windows-gnu\LICENSE') (
-        Join-Path $licenses 'libghostty-vt.txt'
-    )
+    Copy-Item -LiteralPath (
+        Join-Path $root 'vendor\libghostty-vt\1.0.1\x86_64-windows-gnu\LICENSE'
+    ) -Destination (Join-Path $licenses 'libghostty-vt.txt')
+
+    $bundledServerTargets = $serverAssets.Targets -join ', '
+    $serverNotes = "Bundled server targets: $bundledServerTargets"
+    if ($serverAssets.Missing.Count -gt 0) {
+        $serverNotes += "`nMissing server targets: $($serverAssets.Missing -join ', ')"
+    }
 
     $notices = @"
 CobDeck $version for Windows x64
@@ -167,21 +166,25 @@ directory.
 Optional integrations:
   - local shell: PowerShell or cmd.exe
   - Git panel: git.exe on PATH
-  - SSH workspaces require a matching server/<target>/cobdeck-server asset.
+  - SSH workspaces use server/<target>/cobdeck-server beside CobDeck.exe.
+$serverNotes
 
 The executable is unsigned. Windows SmartScreen may warn when opening a newly
 downloaded copy.
-"@
-    $notices += @"
 
 This build uses the libghostty-vt terminal kernel.
 libghostty-vt is MIT licensed; see LICENSES\libghostty-vt.txt.
 "@
-    Set-Content -Path (Join-Path $dist 'PORTABLE.txt') -Value $notices -Encoding utf8
+    [IO.File]::WriteAllText(
+        (Join-Path $dist 'PORTABLE.txt'),
+        $notices,
+        [Text.UTF8Encoding]::new($false)
+    )
 
     Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $zip
-    $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "version: $version"
+    Write-Host "server assets: $bundledServerTargets"
     Write-Host "portable package: $zip"
     Write-Host "sha256: $hash"
 }
@@ -192,7 +195,6 @@ if ($Run) {
     $stateLabel = if ($env:COBDECK_STATE_DIR) {
         $env:COBDECK_STATE_DIR
     } else {
-        $profileName = if ($Release) { 'release' } else { 'debug' }
         Join-Path $root "target\$profileName\.cobdeck"
     }
     Write-Host "state: $stateLabel"

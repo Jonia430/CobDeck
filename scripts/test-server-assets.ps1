@@ -40,6 +40,14 @@ try {
     for ($i = 0; $i -lt 4; $i++) { Write-AssetFixture $i $headers[$i] }
     $files = @(& $verify $root -PassThru)
     if ($files.Count -ne 4) { throw 'Expected all four assets' }
+    # shasum -b writes "hash *name"; both manifest styles must verify.
+    $firstManifest = Join-Path (Join-Path $root $targets[0]) 'SHA256SUMS'
+    $firstHash = (Get-FileHash -LiteralPath $files[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -LiteralPath $firstManifest -Encoding ascii -Value "$firstHash *cobdeck-server"
+    if (@(& $verify $root -PassThru).Count -ne 4) { throw 'Expected binary-mode manifest to verify' }
+    Remove-Item -LiteralPath $firstManifest -Force
+    Assert-AssetRejected 'Missing server checksum*'
+    Write-AssetFixture 0 $headers[0]
     for ($i = 0; $i -lt 4; $i++) {
         Write-AssetFixture $i $headers[$i -bxor 1]
         Assert-AssetRejected 'Wrong server format or architecture*'

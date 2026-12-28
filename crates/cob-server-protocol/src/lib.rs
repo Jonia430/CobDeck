@@ -61,6 +61,9 @@ pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
 
 /// Capability advertised by servers that answer the `health` RPC.
 pub const CAPABILITY_HEALTH: &str = "health";
+/// Daemon-only RPC. True means the requesting connection may reconnect now.
+/// False queues retirement after the last client leaves, subject to an idle check.
+pub const METHOD_UPGRADE_WHEN_IDLE: &str = "server.upgradeWhenIdle";
 /// Capability advertised by servers that answer the `echo` RPC.
 pub const CAPABILITY_ECHO: &str = "echo";
 /// Capability advertised by servers that manage opened workspaces.

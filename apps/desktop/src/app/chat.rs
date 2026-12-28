@@ -92,16 +92,6 @@ impl DeckApp {
                 };
                 match event {
                     ChatPaneEvent::Changed | ChatPaneEvent::Finished => {
-                        if let Some(space) = this.spaces.get_mut(&ws)
-                            && let Some(current) = space.layout.pane_tab(&pane)
-                            && current.leaves().len() == 1
-                            && current.title == tr("Agent 对话")
-                        {
-                            let topic = chat.read(cx).topic();
-                            if topic != chat.read(cx).title().as_ref() {
-                                space.layout.rename_tab(&tab, &topic);
-                            }
-                        }
                         this.persist_layouts(cx);
                         if matches!(event, ChatPaneEvent::Finished) && ws == this.active_ws {
                             this.refresh_git(cx);
@@ -120,6 +110,23 @@ impl DeckApp {
                         }));
                         if let Some((tab,id))=existing {
                             this.activate_pane(&tab,&id,window,cx);
+                        } else if record.session.is_some() {
+                            // /resume replaces the current tab's conversation,
+                            // keeping the tab and its name.
+                            let Some(backend)=this.spaces.get(&ws).and_then(|space|space.backend.clone()) else {
+                                return;
+                            };
+                            let Some(space)=this.spaces.get_mut(&ws) else { return; };
+                            let pane=Self::install_chat(space,&ws,pane.clone(),backend,Some(record.clone()),window,cx);
+                            this.focus_active_tab(window,cx);
+                            this.reconcile_marks(cx);
+                            this.sync_pane_visibility(cx);
+                            this.persist_layouts(cx);
+                            pane.update(cx, |pane, cx| {
+                                pane.ensure_connected(cx);
+                                cx.notify();
+                            });
+                            cx.notify();
                         } else if let Some(pane)=this.open_chat_record(None,None,Some(record.clone()),window,cx) {
                             let switching = chat.read(cx).record().agent != record.agent;
                             pane.update(cx, |pane, cx| {

@@ -19,6 +19,42 @@ use serde_json::json;
 use tokio::process::Command as TokioCommand;
 
 #[tokio::test]
+async fn idle_upgrade_waits_for_peers_and_retires_without_a_signal() {
+    use cob_server_protocol::METHOD_UPGRADE_WHEN_IDLE;
+    for with_peer in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".cobdeck");
+        let mut daemon = DaemonProcess::start(&root, 60_000).await;
+        let first = connect_attach(&root, 60_000).await;
+        assert!(
+            first
+                .welcome
+                .capabilities
+                .iter()
+                .any(|c| c == METHOD_UPGRADE_WHEN_IDLE)
+        );
+        let peer = if with_peer {
+            Some(connect_attach(&root, 60_000).await)
+        } else {
+            None
+        };
+        let ready = first
+            .client
+            .request(METHOD_UPGRADE_WHEN_IDLE, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(ready, json!(!with_peer));
+        close_attach(first).await;
+        if let Some(peer) = peer {
+            daemon.assert_running();
+            assert_eq!(peer.client.health().await.unwrap().status, "ok");
+            close_attach(peer).await;
+        }
+        daemon.wait_for_retirement();
+    }
+}
+
+#[tokio::test]
 async fn daemon_attach_handshake_health_and_graceful_close() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path().join(".cobdeck");

@@ -19,6 +19,7 @@ pub struct SessionState {
     pub(crate) session: SessionSnapshot,
     path: Option<PathBuf>,
     pub(crate) clients: usize,
+    pub(crate) upgrade_pending: bool,
     pub(crate) idle_since: u64,
 }
 
@@ -33,6 +34,7 @@ impl Default for SessionState {
             },
             path: None,
             clients: 0,
+            upgrade_pending: false,
             idle_since: now(),
         }
     }

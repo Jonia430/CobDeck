@@ -78,10 +78,12 @@ impl Session {
     fn read(&self) -> ChatReply {
         *self.last_contact.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         let mut events = Vec::new();
-        // At most 32 events of <= 32 KiB each, even when JSON escaped.
+        // At most one large permission per reply, including after normal events.
         for _ in 0..32 {
             let Ok(event) = self.events.try_recv() else { break };
+            let permission = matches!(event, ChatEvent::Permission { .. });
             events.push(event);
+            if permission { break; }
         }
         ChatReply { events, closed:self.events.is_closed() && self.events.is_empty() }
     }
@@ -211,6 +213,10 @@ impl Worker {
 pub(crate) struct Chats(HashMap<String,Session>);
 
 impl Chats {
+    pub(crate) fn has_live_sessions(&self) -> bool {
+        self.0.values().any(|session| !session.events.is_closed())
+    }
+
     pub(crate) fn exchange(&mut self, root:&Path, handle:String, action:ChatAction) -> Result<ChatReply,CoreError> {
         if !chat::valid_session_id(&handle) { return Err(CoreError::invalid_params("Invalid chat handle")); }
         if let ChatAction::Open{agent,resume} = action {

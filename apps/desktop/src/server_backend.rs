@@ -118,9 +118,14 @@ impl ServerFs {
         let stream = open_stdio_stream_with_ttl(control, install, None)
             .await
             .map_err(map_bootstrap_error)?;
-        let (client, _welcome) = Client::connect(stream, identity)
+        let (client, _) = Client::connect(stream, identity)
             .await
-            .map_err(|error| map_client_error(error, home))?;
+            .map_err(|error| match error {
+                ClientError::Protocol(ref detail) if detail.code == ErrorCode::UnsupportedProtocol => {
+                    FsError::Io(format!("{} ({error})", crate::i18n::tr("Server 协议不兼容，请在保存会话后更新并重启远程服务")))
+                }
+                _ => map_client_error(error, home),
+            })?;
         Ok(Arc::new(client))
     }
 

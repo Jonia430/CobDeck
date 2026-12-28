@@ -1,4 +1,52 @@
 _version: 2
+"请求内容不完整或不支持单次授权，请拒绝后让助手拆分请求。":
+  en: "This request is incomplete or does not support one-time approval. Decline and ask the assistant to split it."
+  zh-CN: "请求内容不完整或不支持单次授权，请拒绝后让助手拆分请求。"
+"Server 协议不兼容，请在保存会话后更新并重启远程服务":
+  en: "Incompatible Server protocol. Save your sessions, then update and restart the remote service."
+  zh-CN: "Server 协议不兼容，请在保存会话后更新并重启远程服务"
+"Server 已升级":
+  en: "Server upgraded"
+  zh-CN: "Server 已升级"
+"等待服务空闲后升级":
+  en: "Upgrade pending until the service is idle"
+  zh-CN: "等待服务空闲后升级"
+"Server 升级失败":
+  en: "Server upgrade failed"
+  zh-CN: "Server 升级失败"
+"未检测到可用的当前版本":
+  en: "Could not verify the current version"
+  zh-CN: "未检测到可用的当前版本"
+"运行中版本":
+  en: "Running version"
+  zh-CN: "运行中版本"
+"版本一致":
+  en: "Up to date"
+  zh-CN: "版本一致"
+"服务端版本较新，保留当前服务":
+  en: "Keeping the newer Server version"
+  zh-CN: "服务端版本较新，保留当前服务"
+"无法识别运行中版本":
+  en: "Unrecognized running version"
+  zh-CN: "无法识别运行中版本"
+"旧服务不支持自动升级，请保存会话后重启服务":
+  en: "This older service cannot upgrade automatically. Save your sessions before restarting the service."
+  zh-CN: "旧服务不支持自动升级，请保存会话后重启服务"
+"升级状态":
+  en: "Upgrade status"
+  zh-CN: "升级状态"
+"服务端平台":
+  en: "Server platform"
+  zh-CN: "服务端平台"
+"已部署版本":
+  en: "Deployed version"
+  zh-CN: "已部署版本"
+"升级中…":
+  en: "Upgrading…"
+  zh-CN: "升级中…"
+"尝试升级":
+  en: "Try upgrade"
+  zh-CN: "尝试升级"
 "重新上传 Server":
   en: "Re-upload Server"
   zh-CN: "重新上传 Server"
@@ -2341,6 +2389,18 @@ _version: 2
 "关闭窗口会中断 {count} 个正在处理任务的 Agent 对话。":
   en: "Closing this window will interrupt {count} active Agent chats."
   zh-CN: "关闭窗口会中断 {count} 个正在处理任务的 Agent 对话。"
+"关闭对话":
+  en: "Close conversation"
+  zh-CN: "关闭对话"
+"关闭此窗格会结束当前 Agent 对话。":
+  en: "Closing this pane ends this agent conversation."
+  zh-CN: "关闭此窗格会结束当前 Agent 对话。"
+"关闭标签页会结束 {count} 个 Agent 对话。":
+  en: "Closing these tabs ends {count} agent conversations."
+  zh-CN: "关闭标签页会结束 {count} 个 Agent 对话。"
+"关闭窗口会结束 {count} 个 Agent 对话。":
+  en: "Closing this window ends {count} agent conversations."
+  zh-CN: "关闭窗口会结束 {count} 个 Agent 对话。"
 "全部折叠":
   en: "Collapse all"
   zh-CN: "全部折叠"

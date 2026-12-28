@@ -803,6 +803,10 @@ impl PaneItem {
                     .is_some_and(|terminal| terminal.read(cx).has_running_process()),
             ),
             running_chats: usize::from(self.chat().is_some_and(|chat| chat.read(cx).running())),
+            open_chats: usize::from(self.chat().is_some_and(|chat| {
+                let chat = chat.read(cx);
+                !chat.running() && chat.has_conversation()
+            })),
         }
     }
 }
@@ -812,11 +816,12 @@ struct CloseRisk {
     dirty_files: usize,
     running_terminals: usize,
     running_chats: usize,
+    open_chats: usize,
 }
 
 impl CloseRisk {
     fn requires_confirmation(self) -> bool {
-        self.dirty_files > 0 || self.running()
+        self.dirty_files > 0 || self.running() || self.open_chats > 0
     }
 
     fn running(self) -> bool {
@@ -828,6 +833,7 @@ impl CloseRisk {
             dirty_files: self.dirty_files + other.dirty_files,
             running_terminals: self.running_terminals + other.running_terminals,
             running_chats: self.running_chats + other.running_chats,
+            open_chats: self.open_chats + other.open_chats,
         }
     }
 }
@@ -839,14 +845,27 @@ enum CloseTarget {
 }
 
 fn close_running_message(target: &CloseTarget, risk: CloseRisk) -> String {
-    if risk.running_chats > 0 {
+    if risk.running_chats > 0 || risk.open_chats > 0 {
         if matches!(target, CloseTarget::Pane(_)) {
-            return tr("Agent 仍在处理任务。关闭此窗格会中断当前对话。");
+            return if risk.running_chats > 0 {
+                tr("Agent 仍在处理任务。关闭此窗格会中断当前对话。")
+            } else {
+                tr("关闭此窗格会结束当前 Agent 对话。")
+            };
         }
-        let mut warnings = vec![tr_args(
-            "关闭标签页会中断 {count} 个正在处理任务的 Agent 对话。",
-            &[("count", risk.running_chats.to_string())],
-        )];
+        let mut warnings = Vec::new();
+        if risk.running_chats > 0 {
+            warnings.push(tr_args(
+                "关闭标签页会中断 {count} 个正在处理任务的 Agent 对话。",
+                &[("count", risk.running_chats.to_string())],
+            ));
+        }
+        if risk.open_chats > 0 {
+            warnings.push(tr_args(
+                "关闭标签页会结束 {count} 个 Agent 对话。",
+                &[("count", risk.open_chats.to_string())],
+            ));
+        }
         if risk.running_terminals > 0 {
             warnings.push(tr_args(
                 "还会终止 {count} 个终端中的程序。",
@@ -888,7 +907,29 @@ fn unix_now_secs() -> u64 {
 
 #[cfg(test)]
 mod close_guard_tests {
-    use super::CloseRisk;
+    use super::{CloseRisk, CloseTarget, close_running_message};
+    use crate::i18n::{tr, tr_args};
+
+    #[test]
+    fn idle_chat_conversations_ask_before_closing() {
+        let risk = CloseRisk {
+            open_chats: 1,
+            ..Default::default()
+        };
+        assert!(risk.requires_confirmation());
+        assert!(!risk.running());
+        assert_eq!(
+            close_running_message(&CloseTarget::Pane("p".into()), risk),
+            tr("关闭此窗格会结束当前 Agent 对话。")
+        );
+        assert_eq!(
+            close_running_message(&CloseTarget::Tabs(vec!["t".into()]), risk),
+            tr_args(
+                "关闭标签页会结束 {count} 个 Agent 对话。",
+                &[("count", "1".into())]
+            )
+        );
+    }
 
     #[test]
     fn close_confirmation_covers_unsaved_files_and_running_terminals() {
@@ -910,6 +951,13 @@ mod close_guard_tests {
         assert!(
             CloseRisk {
                 running_chats: 1,
+                ..Default::default()
+            }
+            .requires_confirmation()
+        );
+        assert!(
+            CloseRisk {
+                open_chats: 1,
                 ..Default::default()
             }
             .requires_confirmation()
@@ -6582,6 +6630,8 @@ pub struct DeckApp {
     settings_generation: u64,
     connection_rows: Vec<(String, String)>,
     reinstalling_server: bool,
+    upgrading_server: bool,
+    deployed_version: Option<String>,
     status_request: u64,
     /// Page row selected by arrow navigation in Settings. `None` means focus
     /// is owned by GPUI in the search box or the active page.
@@ -8328,6 +8378,8 @@ impl DeckApp {
             settings_generation: 0,
             connection_rows: Vec::new(),
             reinstalling_server: false,
+            upgrading_server: false,
+            deployed_version: None,
             status_request: 0,
             settings_nav: None,
             settings_search_focus: None,
@@ -8484,10 +8536,10 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let body = window_close_body(&titles, risk.running_terminals, risk.running_chats);
-        let title = window_close_title(&titles, risk.running_terminals, risk.running_chats);
+        let body = window_close_body(&titles, risk.running_terminals, risk.running_chats, risk.open_chats);
+        let title = window_close_title(&titles, risk.running_terminals, risk.running_chats, risk.open_chats);
         let installing = self.pending_install.is_some();
-        let confirm = window_close_confirm_label(&titles, risk.running(), installing);
+        let confirm = window_close_confirm_label(&titles, risk.running() || risk.open_chats > 0, installing);
         let last_window = cx.windows().len() <= 1;
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, _cx| {
@@ -10852,7 +10904,7 @@ impl DeckApp {
             return;
         };
         let risk = self.close_risk_for_tabs(std::slice::from_ref(&tab_id), cx);
-        if risk.running() {
+        if risk.running() || risk.open_chats > 0 {
             // A split tab can contain both a running terminal and an editor
             // with unsaved changes. One dialog must disclose both risks.
             if !window.has_active_dialog(cx) {
@@ -10907,7 +10959,7 @@ impl DeckApp {
             self.close_tabs_now(&tab_ids, window, cx);
             return;
         }
-        if risk.running() {
+        if risk.running() || risk.open_chats > 0 {
             if !window.has_active_dialog(cx) {
                 self.confirm_close_running(CloseTarget::Tabs(tab_ids), risk, window, cx);
             }
@@ -10977,6 +11029,8 @@ impl DeckApp {
         let body = close_running_message(&target, risk);
         let title = if risk.running_chats > 0 {
             tr("Agent 正在运行")
+        } else if risk.open_chats > 0 {
+            tr("关闭对话")
         } else {
             tr("终端仍在运行")
         };
@@ -11194,7 +11248,7 @@ impl DeckApp {
             .and_then(|space| space.panes.get(pane_id))
             .map(|pane| pane.close_risk(cx))
             .unwrap_or_default();
-        if risk.running() {
+        if risk.running() || risk.open_chats > 0 {
             if !window.has_active_dialog(cx) {
                 self.confirm_close_running(
                     CloseTarget::Pane(pane_id.to_string()),
@@ -17675,7 +17729,7 @@ impl DeckApp {
     }
 
     fn reinstall_server(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reinstalling_server || self.host_generation != generation {
+        if self.reinstalling_server || self.upgrading_server || self.host_generation != generation {
             return;
         }
         let Some(remote) = self.remote.as_ref().filter(|r| r.control.is_connected_now()) else {
@@ -17723,9 +17777,46 @@ impl DeckApp {
         .detach();
     }
 
+    fn upgrade_server(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reinstalling_server || self.upgrading_server || self.host_generation != generation {
+            return;
+        }
+        let Some(remote) = self.remote.clone().filter(|r| r.control.is_connected_now()) else {
+            return;
+        };
+        self.upgrading_server = true;
+        cx.notify();
+        let task = crate::runtime::runtime().spawn(async move {
+            crate::remote_server::retry_upgrade(&remote).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.upgrading_server = false;
+                cx.notify();
+                if this.host_generation != generation {
+                    return;
+                }
+                let notification = match result {
+                    Ok(true) => Notification::success(tr("Server 已升级")),
+                    Ok(false) => Notification::warning(tr("等待服务空闲后升级")),
+                    Err(error) => Notification::warning(format!("{} {error:#}", tr("Server 升级失败"))),
+                };
+                window.push_notification(notification, cx);
+                if let Some(root) = this.current_space().and_then(|s| s.remote_root.clone()) {
+                    this.connect_remote_backend(this.active_ws.clone(), root, window, cx);
+                }
+                if this.settings_open {
+                    this.refresh_connection_status(cx);
+                }
+            });
+        }).detach();
+    }
+
     fn refresh_connection_status(&mut self, cx: &mut Context<Self>) {
         self.status_request = self.status_request.wrapping_add(1);
         let request = self.status_request;
+        self.deployed_version = None;
         cx.notify();
         let space = self.current_space();
         let terminal = space
@@ -17765,10 +17856,28 @@ impl DeckApp {
                 tr("未连接")
             },
         ));
-        let Some(client) = space
-            .and_then(|s| s.backend.as_ref())
-            .and_then(Backend::server)
-            .map(ServerFs::client)
+        let generation = self.host_generation;
+        if remote.control.is_connected_now() {
+            let control = remote.control.clone();
+            let home = remote.home.clone();
+            let probe = crate::runtime::runtime().spawn(async move {
+                crate::remote_server::deployed_version(&control, &home).await
+            });
+            cx.spawn(async move |this, cx| {
+                let result = probe.await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.host_generation == generation && app.status_request == request && app.settings_open {
+                        app.deployed_version = Some(match result {
+                            Ok(Ok(version)) => version,
+                            _ => tr("未检测到可用的当前版本"),
+                        });
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        }
+        let Some(client) = remote.client.clone().filter(|client| !client.is_closed())
+            .or_else(|| space.and_then(|s| s.backend.as_ref()).and_then(Backend::server).map(ServerFs::client).filter(|c| !c.is_closed()))
         else {
             rows.push((
                 tr("工作区服务"),
@@ -17781,10 +17890,20 @@ impl DeckApp {
             self.connection_rows = rows;
             return;
         };
+        use crate::remote_server::{UpgradeState, upgrade_state};
+        let welcome = client.welcome();
+        rows.push((tr("运行中版本"), welcome.server_version.clone()));
+        let status = match upgrade_state(&welcome.server_version, &welcome.capabilities) {
+            UpgradeState::Current => tr("版本一致"),
+            UpgradeState::Newer => tr("服务端版本较新，保留当前服务"),
+            UpgradeState::Unknown => tr("无法识别运行中版本"),
+            UpgradeState::Legacy => tr("旧服务不支持自动升级，请保存会话后重启服务"),
+            UpgradeState::Pending => tr("等待服务空闲后升级"),
+        };
+        rows.push((tr("升级状态"), status));
         self.connection_rows = rows.clone();
         self.connection_rows
             .push(("Server RPC".into(), tr("连接中")));
-        let generation = self.host_generation;
         let ws = self.active_ws.clone();
         let probe = crate::runtime::runtime().spawn(async move {
             let started = std::time::Instant::now();
@@ -17810,11 +17929,8 @@ impl DeckApp {
                             format!("{} · {} · {ms} ms", tr("已响应"), info.status),
                         ));
                         rows.push((
-                            "Server".into(),
-                            format!(
-                                "{} · {} / {}",
-                                info.server_version, info.platform.os, info.platform.arch
-                            ),
+                            tr("服务端平台"),
+                            format!("{} / {}", info.platform.os, info.platform.arch),
                         ));
                         rows.push((tr("协议版本"), info.protocol_version.to_string()));
                         rows.push((tr("运行时间（秒）"), (info.uptime_ms / 1000).to_string()));
@@ -22016,10 +22132,11 @@ mod session_pane_zoom_tests {
             pane.update(cx, |pane,cx|pane.mock_picker(cx))
         });
         click(&mut shell, "chat-model", 1);
-        let effort=shell.cx.update(|window,_|{
-            let levels=find_all(window,&[],&ElementId::from(("effort",0usize)));
-            assert_eq!(levels.len(),1);
-            levels[0].bounds().center()
+        let effort = shell.cx.update(|window, cx| {
+            let pane = shell.app.read(cx).spaces[&ws].active_pane().unwrap().chat().unwrap();
+            let slider = pane.read(cx).effort_slider.entity_id();
+            let bounds = find_all(window, &[], &ElementId::from(("slider", slider)))[0].bounds();
+            gpui_kit::point(bounds.right() - gpui_kit::px(4.), bounds.center().y)
         });
         shell.cx.simulate_click(effort,Modifiers::default());
         draw_settings(&mut shell);
@@ -22039,6 +22156,29 @@ mod session_pane_zoom_tests {
             assert!(!space.panes.contains_key(&first));
             assert!(!space.layout.tabs.iter().any(|t| t.id == tab_id));
         });
+    }
+
+    #[gpui_kit::test]
+    fn chat_long_approval_accepts_one_click(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, base::test_support::find};
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        let commands = shell.cx.update(|window, cx| {
+            let chat = shell.app.update(cx, |app, cx| app.new_chat(None, None, window, cx).unwrap());
+            chat.update(cx, |pane, cx| pane.mock_approval(cx))
+        });
+        draw_settings(&mut shell);
+        let center = shell.cx.update(|window, _| {
+            let button = find(window, &[], &"chat-allow".into()).unwrap();
+            assert_ne!(button.disabled(), Some(true));
+            button.bounds().center()
+        });
+        shell.cx.simulate_click(center, Modifiers::default());
+        draw_settings(&mut shell);
+        assert!(matches!(commands.try_recv(), Ok(cob_server_protocol::ChatInput::Permission {
+            ticket: 42, allow: true,
+        })));
+        assert!(commands.is_empty());
     }
 
     #[gpui_kit::test]
@@ -22104,6 +22244,52 @@ mod session_pane_zoom_tests {
         let result = commands.try_recv();
         let sent = shell.cx.update(|_,cx| chat.read(cx).completion_snapshot(cx));
         assert!(matches!(&result, Ok(cob_server_protocol::ChatInput::Prompt{text}) if text=="$beta hello"), "{result:?} {sent:?}");
+        shell.cx.update(|_, cx| {
+            let title = &shell.app.read(cx).current_space().unwrap().active_tab().unwrap().title;
+            assert_eq!(title.as_str(), crate::i18n::tr("Agent 对话").as_str());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn resuming_a_session_reuses_the_current_chat_tab_and_name(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        let (chat, tab_id, pane_id, before) = shell.cx.update(|window, cx| {
+            let before = shell.app.read(cx).current_space().unwrap().layout.tabs.len();
+            let chat = shell.app.update(cx, |app, cx| {
+                app.new_chat(None, Some("讨论".into()), window, cx)
+                    .unwrap()
+            });
+            let space = shell.app.read(cx).current_space().unwrap();
+            (
+                chat,
+                space.active_tab().unwrap().id.clone(),
+                space.active_pane_id().unwrap().to_owned(),
+                before,
+            )
+        });
+        shell.cx.update(|_, cx| {
+            chat.update(cx, |pane, cx| {
+                pane.open_session("aider".into(), Some("sess".into()), None, cx)
+            });
+        });
+        draw_settings(&mut shell);
+        shell.cx.update(|_, cx| {
+            let space = shell.app.read(cx).current_space().unwrap();
+            assert_eq!(space.layout.tabs.len(), before + 1);
+            let tab = space.active_tab().unwrap();
+            assert_eq!(tab.id, tab_id);
+            assert_eq!(tab.title, "讨论");
+            assert_eq!(space.active_pane_id(), Some(pane_id.as_str()));
+            let pane = space
+                .active_pane()
+                .unwrap()
+                .chat()
+                .expect("resumed session stays in the same chat pane");
+            let record = pane.read(cx).record();
+            assert_eq!(record.agent, "aider");
+            assert_eq!(record.session.as_deref(), Some("sess"));
+        });
     }
 
     #[gpui_kit::test]
@@ -24592,7 +24778,14 @@ impl DeckApp {
             .child(settings_view(
                 cx.entity().downgrade(),
                 self.settings_page,
-                self.connection_rows.clone(),
+                {
+                    let mut rows = self.connection_rows.clone();
+                    if self.remote.as_ref().is_some_and(|r| r.control.is_connected_now()) {
+                        let version = self.deployed_version.clone().unwrap_or_else(|| tr("检测中…"));
+                        rows.insert(rows.len().min(3), (tr("已部署版本"), version));
+                    }
+                    rows
+                },
                 self.settings_generation,
                 self.recording_shortcut.clone(),
                 self.agent_views.clone(),
@@ -25718,6 +25911,26 @@ fn settings_page_shortcut(keystroke: &gpui_kit::Keystroke) -> Option<usize> {
 
 fn connection_card(app: WeakEntity<DeckApp>, rows: Vec<(String, String)>) -> SettingItem {
     SettingItem::render(move |_, _, cx| {
+        let upgrade = app.upgrade().and_then(|entity| {
+            use crate::remote_server::{UpgradeState, upgrade_state};
+            let this = entity.read(cx);
+            let remote = this.remote.as_ref()?;
+            let client = remote.client.as_ref()?;
+            let welcome = client.welcome();
+            if upgrade_state(&welcome.server_version, &welcome.capabilities) != UpgradeState::Pending {
+                return None;
+            }
+            let generation = this.host_generation;
+            let app = app.clone();
+            Some(Button::new("upgrade-server")
+                .small()
+                .label(if this.upgrading_server { tr("升级中…") } else { tr("尝试升级") })
+                .disabled(this.upgrading_server || this.reinstalling_server || client.is_closed()
+                    || !remote.control.is_connected_now())
+                .on_click(move |_, window, cx| {
+                    let _ = app.update(cx, |this, cx| this.upgrade_server(generation, window, cx));
+                }))
+        });
         let repair = app.upgrade().and_then(|entity| {
             let this = entity.read(cx);
             let remote = this.remote.as_ref()?;
@@ -25735,7 +25948,7 @@ fn connection_card(app: WeakEntity<DeckApp>, rows: Vec<(String, String)>) -> Set
                         "校验后覆盖 {host} 上当前版本的 Server，不重启运行中的服务",
                         &[("host", remote.label())],
                     ))
-                    .disabled(this.reinstalling_server || !remote.control.is_connected_now())
+                    .disabled(this.reinstalling_server || this.upgrading_server || !remote.control.is_connected_now())
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |this, cx| {
                             this.reinstall_server(generation, window, cx)
@@ -25757,6 +25970,8 @@ fn connection_card(app: WeakEntity<DeckApp>, rows: Vec<(String, String)>) -> Set
                 h_flex()
                     .justify_between()
                     .child(div().flex_1().child(tr("CobDeck 连接状态")))
+                    .gap_1()
+                    .children(upgrade)
                     .children(repair)
                     .child(
                         Button::new("refresh-connection-status")

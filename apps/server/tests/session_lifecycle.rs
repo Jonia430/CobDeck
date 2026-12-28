@@ -152,6 +152,12 @@ async fn daemon_session_lifecycle_survives_disconnect_and_resize() {
         .expect("ack token_a");
     assert!(ok.ok);
 
+    // A request from the sole client still cannot retire a live PTY.
+    let ready = client_a
+        .request(cob_server_protocol::METHOD_UPGRADE_WHEN_IDLE, serde_json::json!({}))
+        .await
+        .expect("queue upgrade");
+    assert_eq!(ready, false);
     drop(attached_a);
     let status_a = close_attach(connection_a).await;
     assert!(
@@ -339,8 +345,8 @@ async fn daemon_session_lifecycle_survives_disconnect_and_resize() {
         "attach B should exit cleanly: {status_b:?}"
     );
 
-    // Teardown: drop kills the exact daemon child PID and waits on it; the
-    // lock PID recorded by this daemon is then confirmed gone.
+    // Once the session has been closed, the queued upgrade can retire the daemon.
+    daemon.wait_for_retirement();
     let recorded_pid = lock_pid(&state_dir);
     drop(daemon);
     wait_pid_exited(daemon_pid).await;

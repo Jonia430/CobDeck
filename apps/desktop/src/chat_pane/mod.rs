@@ -7,6 +7,7 @@ mod transport;
 use gpui_kit::component::input::InputState;
 use attachments::Attachment;
 mod view;
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
@@ -89,6 +90,10 @@ pub(crate) struct ChatPane {
     search: Entity<InputState>,
     _search_sub: Subscription,
     effort: Option<String>,
+    pub(crate) effort_slider: Entity<SliderState>,
+    _effort_sub: Subscription,
+    slider_model: Option<String>,
+    preview_effort: Option<String>,
     suggestions: Vec<cob_server_protocol::CommandInfo>,
     completion: completion::Completion,
     sessions: commands::Sessions,
@@ -214,7 +219,30 @@ impl ChatPane {
         scroll.scroll_to_bottom();
         let search=cx.new(|cx|InputState::new(window,cx).placeholder(tr("搜索模型和 Agent…")));
         let search_sub=cx.subscribe(&search,|_,_,_:&InputEvent,cx|cx.notify());
+        let effort_slider = cx.new(|_| SliderState::new().min(0.).max(1.).step(1.));
+        let effort_sub = cx.subscribe(&effort_slider, |this, _, event: &SliderEvent, cx| {
+            if !this.picker || this.running() || this.slider_model != this.model {
+                return;
+            }
+            let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+            let Some(level) = this.effort_levels().get(value.end().round() as usize).cloned() else {
+                return;
+            };
+            match event {
+                SliderEvent::Change(_) => this.preview_effort = Some(level),
+                SliderEvent::Release(_) => {
+                    this.preview_effort = None;
+                    if this.effort.as_ref() != Some(&level)
+                        && this.command(ChatInput::Effort { level: level.clone() }, cx)
+                    {
+                        this.effort = Some(level);
+                    }
+                }
+            }
+            cx.notify();
+        });
         let mut pane = Self {
+            effort_slider, _effort_sub: effort_sub, slider_model: None, preview_effort: None,
             picker:false, search, _search_sub:search_sub, effort:None, suggestions:vec![], attachments:vec![], processing:0,
             backend,
             workspace,
@@ -346,6 +374,16 @@ impl ChatPane {
     pub(crate) fn running(&self) -> bool {
         self.busy_since.is_some()
     }
+    /// Whether closing this pane would discard a real conversation. A fresh
+    /// chat tab that has not been used yet can close without confirmation.
+    pub(crate) fn has_conversation(&self) -> bool {
+        self.running() || self.restored_session || !self.turns.is_empty()
+    }
+    fn effort_levels(&self) -> &[String] {
+        self.models.iter().find(|m| Some(&m.id) == self.model.as_ref())
+            .map_or(&[], |m| m.efforts.as_slice())
+    }
+
     fn can_chat(&self) -> bool {
         self.available() && chat::driver(&self.record.agent).is_some()
     }
@@ -436,6 +474,18 @@ impl ChatPane {
     }
 
     #[cfg(test)]
+    pub(crate) fn mock_approval(&mut self, cx: &mut Context<Self>) -> async_channel::Receiver<ChatInput> {
+        let commands = self.mock_picker(cx);
+        self.receive(ChatEvent::Permission {
+            ticket: 42,
+            title: "Run command".into(),
+            detail: "echo a long command ".repeat(2500),
+            can_allow: true,
+        }, cx);
+        commands
+    }
+
+    #[cfg(test)]
     pub(crate) fn mock_picker(
         &mut self,
         cx: &mut Context<Self>,
@@ -453,7 +503,7 @@ impl ChatPane {
         self.models = vec![ChatModel {
             id: "demo".into(),
             name: "Demo".into(),
-            efforts: vec!["high".into()],
+            efforts: vec!["low".into(), "medium".into(), "high".into()],
         }];
         cx.notify();
         rx
@@ -569,6 +619,7 @@ impl ChatPane {
         self.models.clear();
         self.model=None;
         self.effort=None;
+        self.slider_model=None;
         self.suggestions.clear();
         self.ready=false;
         self.sessions=Default::default();

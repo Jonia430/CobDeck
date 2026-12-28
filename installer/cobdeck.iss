@@ -92,16 +92,29 @@ chinesesimplified.DeleteConfig=是否同时删除 CobDeck 的设置、工作区�
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+; Remote server assets live in server\<target>\cobdeck-server beside the exe,
+; matching apps/desktop/src/remote_server.rs. Each target is included only when
+; the verified asset bundle contains it (installer.ps1 delivers the verified
+; subset and warns about missing targets).
+#if FileExists(AddBackslash(ServerAssetsDir) + "x86_64-unknown-linux-musl\cobdeck-server")
 Source: "{#ServerAssetsDir}\x86_64-unknown-linux-musl\cobdeck-server"; DestDir: "{app}\server\x86_64-unknown-linux-musl"; Flags: ignoreversion
+#endif
+#if FileExists(AddBackslash(ServerAssetsDir) + "aarch64-unknown-linux-musl\cobdeck-server")
 Source: "{#ServerAssetsDir}\aarch64-unknown-linux-musl\cobdeck-server"; DestDir: "{app}\server\aarch64-unknown-linux-musl"; Flags: ignoreversion
+#endif
+#if FileExists(AddBackslash(ServerAssetsDir) + "x86_64-apple-darwin\cobdeck-server")
 Source: "{#ServerAssetsDir}\x86_64-apple-darwin\cobdeck-server"; DestDir: "{app}\server\x86_64-apple-darwin"; Flags: ignoreversion
+#endif
+#if FileExists(AddBackslash(ServerAssetsDir) + "aarch64-apple-darwin\cobdeck-server")
 Source: "{#ServerAssetsDir}\aarch64-apple-darwin\cobdeck-server"; DestDir: "{app}\server\aarch64-apple-darwin"; Flags: ignoreversion
+#endif
 Source: "{#RepoRoot}\target\release\{#AppSourceExeName}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
 ; Vendored ConPTY host (Microsoft, MIT): portable-pty prefers it over the
 ; inbox host, which drops cursor moves made while a program hides the cursor.
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\x64\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\x64\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "{#RepoRoot}\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\apps\desktop\resources\fonts\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "CaskaydiaMono.txt"; Flags: ignoreversion
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "conpty.txt"; Flags: ignoreversion
 ; The default build links libghostty-vt (MIT) statically, so its license ships

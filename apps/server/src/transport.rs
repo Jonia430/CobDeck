@@ -155,6 +155,18 @@ impl Write for IpcStream {
 #[cfg(windows)]
 pub use win::IpcStream;
 
+// Declared before Connection so its Drop runs after all connection cleanup,
+// including EOF and transport errors. No PID lookup or external signals.
+struct RetirementCheck(Arc<Core>);
+
+impl Drop for RetirementCheck {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.0.retire_if_idle(|| std::process::exit(0));
+        }
+    }
+}
+
 enum Input {
     Message(ClientMessage),
     DecodeError(ProtocolError),
@@ -191,6 +203,11 @@ where
     R: Read + Send + 'static,
     W: Write,
 {
+    let daemon = config
+        .capabilities
+        .iter()
+        .any(|c| c == cob_server_protocol::METHOD_UPGRADE_WHEN_IDLE);
+    let _retirement = daemon.then(|| RetirementCheck(core.clone()));
     let mut connection = Connection::with_core(config, core);
     let mut out = writer;
 
@@ -314,6 +331,10 @@ pub fn run_daemon(layout: &StateLayout, config: ServerConfig, core: Core) -> any
     })?;
     let endpoint = ipc_endpoint(layout).context("failed to derive the daemon endpoint")?;
     let core = Arc::new(core.with_session_store(layout.sessions_dir())?);
+    let mut config = config;
+    config
+        .capabilities
+        .push(cob_server_protocol::METHOD_UPGRADE_WHEN_IDLE.into());
     spawn_session_reaper(&core, config.session_idle_ttl_secs);
     match endpoint {
         #[cfg(unix)]

@@ -117,6 +117,100 @@ pub(crate) async fn reinstall_server(control: &SshControl, home: &str) -> anyhow
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpgradeState {
+    Current,
+    Newer,
+    Unknown,
+    Legacy,
+    Pending,
+}
+
+pub(crate) fn upgrade_state(running: &str, capabilities: &[String]) -> UpgradeState {
+    let target = cob_brand::VERSION;
+    if running == target {
+        return UpgradeState::Current;
+    }
+    match crate::updates::version_is_newer(target, running) {
+        Ok(false) => UpgradeState::Newer,
+        Err(_) => UpgradeState::Unknown,
+        Ok(true)
+            if capabilities
+                .iter()
+                .any(|c| c == cob_server_protocol::METHOD_UPGRADE_WHEN_IDLE) =>
+        {
+            UpgradeState::Pending
+        }
+        Ok(true) => UpgradeState::Legacy,
+    }
+}
+
+pub(crate) async fn deployed_version(control: &SshControl, home: &str) -> anyhow::Result<String> {
+    use cob_server_bootstrap::{probe_target, remote_binary_path, verify_server};
+    let transport = SshServerTransport::new(control);
+    let target = probe_target(&transport).await?;
+    let path = remote_binary_path(home, cob_brand::VERSION)?;
+    Ok(verify_server(&transport, &path, cob_brand::VERSION, target)
+        .await?
+        .server_version)
+}
+
+async fn request_upgrade(client: &Client) -> anyhow::Result<bool> {
+    let welcome = client.welcome();
+    if upgrade_state(&welcome.server_version, &welcome.capabilities) != UpgradeState::Pending {
+        return Ok(false);
+    }
+    Ok(client
+        .request_typed(cob_server_protocol::METHOD_UPGRADE_WHEN_IDLE, &())
+        .await?)
+}
+
+async fn reconnect_after_upgrade(
+    control: &SshControl,
+    home: &str,
+    install: &cob_server_bootstrap::ServerInstall,
+) -> anyhow::Result<Arc<Client>> {
+    // The previous daemon must release its lock before --attach can start the successor.
+    let mut last_error = None;
+    for delay in [100, 300, 600] {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        match ServerFs::handshake_client(control, home, install, ClientIdentity::default()).await {
+            Ok(client) => {
+                let health = client.health().await?;
+                anyhow::ensure!(
+                    health.server_version == client.welcome().server_version,
+                    "Server health and handshake versions differ"
+                );
+                return Ok(client);
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap().into())
+}
+
+/// A manual retry must verify the replacement before retiring the live daemon.
+pub(crate) async fn retry_upgrade(remote: &crate::remote::RemoteWindow) -> anyhow::Result<bool> {
+    let mut shared = remote.server_connect.lock().await;
+    let Some(client) = shared.as_ref().filter(|c| !c.is_closed()) else {
+        anyhow::bail!("{}", tr("服务不可用"));
+    };
+    let install = ensure_compatible_server(
+        &SshServerTransport::new(&remote.control),
+        &remote.home,
+        cob_brand::VERSION,
+        |target| load_server_asset(target).map_err(anyhow::Error::from),
+    )
+    .await?;
+    if !request_upgrade(client).await? {
+        return Ok(false);
+    }
+    let next = reconnect_after_upgrade(&remote.control, &remote.home, &install).await?;
+    let current = next.welcome().server_version == cob_brand::VERSION;
+    *shared = Some(next);
+    Ok(current)
+}
+
 pub(crate) async fn connect_server_client(
     control: &SshControl,
     home: &str,
@@ -129,7 +223,12 @@ pub(crate) async fn connect_server_client(
             |target| load_server_asset(target).map_err(anyhow::Error::from),
         )
         .await?;
-        Ok(ServerFs::handshake_client(control, home, &install, ClientIdentity::default()).await?)
+        let client =
+            ServerFs::handshake_client(control, home, &install, ClientIdentity::default()).await?;
+        if request_upgrade(&client).await? {
+            return reconnect_after_upgrade(control, home, &install).await;
+        }
+        Ok(client)
     }
     .await;
     result.map_err(|error| error.context(tr("Server 部署失败").to_string()))
@@ -138,6 +237,17 @@ pub(crate) async fn connect_server_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_only_negotiates_with_older_capable_daemons() {
+        use UpgradeState::*;
+        let caps = [cob_server_protocol::METHOD_UPGRADE_WHEN_IDLE.to_string()];
+        assert_eq!(upgrade_state(cob_brand::VERSION, &caps), Current);
+        assert_eq!(upgrade_state("0.2.6", &[]), Legacy);
+        assert_eq!(upgrade_state("0.2.6", &caps), Pending);
+        assert_eq!(upgrade_state("99.0.0", &caps), Newer);
+        assert_eq!(upgrade_state("dev", &caps), Unknown);
+    }
 
     fn write_asset(root: &Path, target: ServerTarget, bytes: &[u8]) {
         let path = server_asset_path(root, target);

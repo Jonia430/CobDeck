@@ -102,6 +102,18 @@ impl DaemonProcess {
         self.child.id()
     }
 
+    pub(crate) fn wait_for_retirement(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success());
+                return;
+            }
+            assert!(Instant::now() < deadline, "daemon did not retire");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     pub(crate) fn assert_running(&mut self) {
         assert!(
             self.child.try_wait().unwrap().is_none(),
