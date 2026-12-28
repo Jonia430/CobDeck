@@ -5,81 +5,14 @@ use gpui_kit::base::text::TextView;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _}, h_flex, input::Textarea, label::Label,
-    menu::{DropdownMenu as _, PopupMenuItem}, v_flex,
+    v_flex,
 };
 use gpui_kit::{AnyElement, ClipboardItem, Render, div, px, relative};
 
 impl ChatPane {
     fn header(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let weak = cx.entity().downgrade();
-        let available = self.installed.clone();
-        let selected = self.record.agent.clone();
-        let mut catalog = self
-            .catalog
-            .iter()
-            .filter(|a| a.enabled)
-            .map(|a| (a.id.clone(), a.name.clone()))
-            .collect::<Vec<_>>();
-        catalog.sort_by_key(|(id, _)| (!available.contains(id), chat::driver(id).is_none()));
-        let locked = self.locked() || self.scanning;
-        let picker = Button::new("chat-agent")
-            .small()
-            .ghost()
-            .icon(if self.available() || self.locked() {
-                agent_icon(&selected)
-            } else {
-                Icon::new(IconName::Bot)
-            })
-            .label(self.title())
-            .disabled(locked)
-            .tooltip(if locked {
-                tr("在新对话中切换 Agent")
-            } else {
-                tr("选择 Agent")
-            })
-            .dropdown_menu(move |mut menu, _, _| {
-                menu = menu.scrollable(true).max_h(px(390.)).min_w(px(230.));
-                let mut group = None;
-                for (id, name) in &catalog {
-                    let installed = available.contains(id);
-                    let native = chat::driver(id).is_some();
-                    if group != Some((installed, native)) {
-                        group = Some((installed, native));
-                        let title = match (installed, native) {
-                            (true, true) => tr("已安装 · 对话和终端"),
-                            (true, false) => tr("已安装 · 终端"),
-                            (false, true) => tr("未安装 · 对话和终端"),
-                            (false, false) => tr("未安装 · 仅终端"),
-                        };
-                        menu=menu.label(title);
-                    }
-                    let weak = weak.clone();
-                    let id = id.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .icon(agent_icon(&id))
-                            .disabled(!installed)
-                            .checked(installed && id == selected)
-                            .on_click(move |_, window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    if this.locked() || !this.installed.contains(&id) {
-                                        return;
-                                    }
-                                    this.disconnect();
-                                    this.record.agent = id.clone();
-                                    this.preserve_agent = true;
-                                    this.error = None;
-                                    this.model = None;
-                                    this.focus(window, cx);
-                                    cx.emit(ChatPaneEvent::Changed);
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let picker=h_flex().gap_1().child(agent_icon(&self.record.agent).small()).child(Label::new(self.title()).text_sm());
         let grip=attach_pane_drag(div().id(("chat-drag",cx.entity().entity_id())).h_full().flex_1().min_w_0()
             .flex().items_center().overflow_hidden()
             .child(Icon::new(IconName::GripVertical).xsmall().text_color(muted)),self.drag.clone(),self.title());
@@ -119,31 +52,227 @@ impl ChatPane {
             .into_any_element()
     }
 
-    fn model_picker(&self,cx:&mut Context<Self>)->AnyElement {
-        let label=self.model.clone().unwrap_or_else(||tr("默认模型"));
-        let choices=self.models.clone();
-        let current=self.model.clone();
-        let weak=cx.entity().downgrade();
-        let enabled = !self.running() && !choices.is_empty();
-        if !enabled {
-            return Label::new(label).text_xs().text_color(cx.theme().muted_foreground)
-                .overflow_hidden().whitespace_nowrap().text_ellipsis().into_any_element();
+    fn model_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self
+            .models
+            .iter()
+            .find(|m| Some(&m.id) == self.model.as_ref());
+        let mut label = current
+            .map(|m| m.name.clone())
+            .or_else(|| self.model.clone())
+            .unwrap_or_else(|| tr("默认模型"));
+        if let Some(level) = &self.effort {
+            label.push_str(&format!(" · {level}"));
         }
-        Button::new("chat-model").xsmall().ghost().icon(IconName::ChevronDown).label(label)
-            .dropdown_menu(move |mut menu,_,_|{
-                menu=menu.scrollable(true).max_h(px(320.));
-                for model in &choices {
-                    let id=model.id.clone();
-                    let weak=weak.clone();
-                    menu=menu.item(PopupMenuItem::new(model.name.clone()).checked(current.as_ref()==Some(&id))
-                        .on_click(move |_,_,cx|{
-                            let _=weak.update(cx,|this,cx|{
-                                if !this.running() { this.command(ChatInput::Model{id:id.clone()},cx); }
-                            });
-                        }));
+        Button::new("chat-model")
+            .ghost()
+            .small()
+            .min_w_0()
+            .disabled(self.scanning || self.running())
+            .child(agent_icon(&self.record.agent).small())
+            .child(
+                Label::new(label)
+                    .text_xs()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis(),
+            )
+            .child(Icon::new(IconName::ChevronDown).xsmall())
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.running() || this.scanning {
+                    return;
                 }
-                menu
-            }).into_any_element()
+                this.completion.close();
+                this.permissions.open=false;
+                this.picker = true;
+                if this.can_chat() {
+                    this.ensure_connected(cx);
+                }
+                this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                this.search.read(cx).focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn picker_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::{Selectable as _, input::Input};
+        let query = self.search.read(cx).value().to_lowercase();
+        let mut agents = v_flex()
+            .id("chat-agents")
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .p_1()
+            .gap_1()
+            .border_r_1()
+            .border_color(cx.theme().border);
+        let mut rows = v_flex()
+            .id("chat-models")
+            .flex_1()
+            .h_full()
+            .overflow_y_scroll()
+            .min_w_0();
+        for (ix, a) in self
+            .catalog
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.enabled && self.installed.contains(&a.id))
+        {
+            let id = a.id.clone();
+            let selected = self.record.agent == id;
+            let hint = if !selected && (!self.turns.is_empty() || self.restored_session) {
+                format!("{} · {}", a.name, tr("新建对话"))
+            } else {
+                a.name.clone()
+            };
+            let button = Button::new(("chat-agent", ix))
+                .small()
+                .ghost()
+                .icon(agent_icon(&id))
+                .selected(selected)
+                .tooltip(hint)
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.search.update(cx, |s, cx| s.set_value("", w, cx));
+                    this.choose_agent(id.clone(), cx)
+                }));
+            if !query.is_empty() && a.name.to_lowercase().contains(&query) {
+                rows = rows.child(button.label(a.name.clone()));
+            } else {
+                agents = agents.child(button);
+            }
+        }
+        let mut levels = vec![];
+        for (ix, m) in self.models.iter().enumerate() {
+            let checked = self.model.as_ref() == Some(&m.id);
+            if checked {
+                levels = m.efforts.clone();
+            }
+            if !m.name.to_lowercase().contains(&query) && !m.id.to_lowercase().contains(&query) {
+                continue;
+            }
+            let id = m.id.clone();
+            rows = rows.child(
+                h_flex()
+                    .id(("chat-choice", ix))
+                    .h(px(34.))
+                    .flex_shrink_0()
+                    .px_2()
+                    .cursor_pointer()
+                    .when(checked, |row| row.bg(cx.theme().muted))
+                    .hover(|s| s.bg(cx.theme().muted))
+                    .child(
+                        Label::new(m.name.clone())
+                            .text_sm()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis(),
+                    )
+                    .when(checked, |row| row.child(Icon::new(IconName::Check).small()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.running()
+                            && this.model.as_ref() != Some(&id)
+                            && this.command(ChatInput::Model { id: id.clone() }, cx)
+                        {
+                            this.effort = None;
+                            this.model = Some(id.clone());
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        if self.models.is_empty() && query.is_empty() {
+            rows = rows.child(
+                div()
+                    .p_3()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if self.can_chat() {
+                        tr("默认模型")
+                    } else {
+                        tr("此 Agent 使用终端交互")
+                    }),
+            );
+        }
+        v_flex()
+            .absolute()
+            .bottom(px(42.))
+            .right_0()
+            .w(px(390.))
+            .max_w(relative(1.))
+            .occlude()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.picker = false;
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, w, cx| {
+                if e.keystroke.key == "escape" {
+                    this.picker = false;
+                    this.focus(w, cx);
+                    cx.notify();
+                }
+            }))
+            .child(
+                h_flex()
+                    .p_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(Input::new(&self.search).appearance(false).flex_1())
+                    .child(
+                        Button::new("refresh-chat")
+                            .ghost()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .tooltip(tr("重新检测"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.discover(cx);
+                                if this.can_chat() {
+                                    this.ensure_connected(cx);
+                                }
+                            })),
+                    ),
+            )
+            .child(h_flex().h(px(184.)).child(agents).child(rows))
+            .when(!levels.is_empty(), |panel| {
+                panel.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .p_2()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(Label::new(tr("思考强度")).text_xs())
+                        .children(levels.into_iter().enumerate().map(|(i, level)| {
+                            Button::new(("effort", i))
+                                .xsmall()
+                                .ghost()
+                                .selected(self.effort.as_ref() == Some(&level))
+                                .label(level.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.running()
+                                        && this.command(
+                                            ChatInput::Effort {
+                                                level: level.clone(),
+                                            },
+                                            cx,
+                                        )
+                                    {
+                                        this.effort = Some(level.clone());
+                                        cx.notify();
+                                    }
+                                }))
+                        })),
+                )
+            })
+            .into_any_element()
     }
 
     fn turn(&self,ix:usize,turn:&Turn,cx:&mut Context<Self>)->AnyElement {
@@ -210,39 +339,150 @@ impl ChatPane {
             .into_any_element()
     }
 
-    fn composer(&self,cx:&mut Context<Self>)->AnyElement {
-        let busy=self.running();
-        let active = !self.input.read(cx).value().trim().is_empty();
-        let send=Button::new("chat-submit").small().primary().rounded_full()
-            .icon(if busy {IconName::Square} else {IconName::ArrowUp})
+    fn composer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.running();
+        let draft = self.input.read(cx).value().to_string();
+        let active = self.can_chat() && !self.permissions.pending
+            && self.processing == 0
+            && (!draft.trim().is_empty() || !self.attachments.is_empty());
+        let send = Button::new("chat-submit")
+            .small()
+            .primary()
+            .rounded_full()
+            .icon(if busy {
+                IconName::Square
+            } else {
+                IconName::ArrowUp
+            })
             .disabled(!active && !busy)
-            .tooltip(if self.stopping{tr("断开此对话")}else if busy{tr("停止生成")}else{tr("发送（Enter），换行（Shift+Enter）")})
-            .on_click(cx.listener(|this,_,window,cx|if this.running(){this.stop(cx);}else{this.submit(window,cx);}));
-        let weak=cx.entity().downgrade();
-        let files=self.files.clone();
-        let changes=Button::new("chat-files").xsmall().ghost().icon(IconName::GitCompare)
-            .label(files.len().to_string()).tooltip(tr("工作区改动"))
-            .dropdown_menu(move |mut menu,_,_|{
-                let owner=weak.clone();
-                menu=menu.max_h(px(340.)).scrollable(true).item(PopupMenuItem::new(tr("打开源代码管理"))
-                    .icon(IconName::GitBranch).on_click(move |_,_,cx|{
-                        let _=owner.update(cx,|_,cx|cx.emit(ChatPaneEvent::Review));
-                    }));
-                for (path,staged) in &files {
-                    let (path,staged,weak)=(path.clone(),*staged,weak.clone());
-                    let label=if staged{format!("{} · {path}",tr("已暂存"))}else{path.clone()};
-                    menu=menu.item(PopupMenuItem::new(label).on_click(move |_,_,cx|{
-                        let _=weak.update(cx,|_,cx|cx.emit(ChatPaneEvent::Diff{path:path.clone(),staged}));
-                    }));
+            .tooltip(if self.stopping {
+                tr("断开此对话")
+            } else if busy {
+                tr("停止生成")
+            } else {
+                tr("发送（Enter），换行（Shift+Enter）")
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.running() {
+                    this.stop(cx);
+                } else {
+                    this.submit(window, cx);
                 }
-                menu
-            });
-        v_flex().flex_shrink_0().mx_3().mb_1().px_2().py_2().gap_1().border_1()
-            .border_color(cx.theme().border).rounded_lg().bg(cx.theme().muted.opacity(0.45))
-            .child(Textarea::new(&self.input).appearance(false).bordered(false).w_full().text_sm())
-            .child(h_flex().items_center().gap_1().child(changes)
-                .child(div().flex_1().min_w_0())
-                .child(div().min_w_0().overflow_hidden().child(self.model_picker(cx))).child(send))
+            }));
+        v_flex()
+            .flex_shrink_0()
+            .mx_3()
+            .mb_1()
+            .px_2()
+            .py_2()
+            .gap_1()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_lg()
+            .bg(cx.theme().muted.opacity(0.45))
+            .relative()
+            .capture_action(
+                cx.listener(|this, _: &gpui_kit::base::input::Paste, _, cx| {
+                    if !this.picker {
+                        this.paste(cx)
+                    }
+                }),
+            )
+            .capture_action(cx.listener(|this,action:&gpui_kit::base::input::Enter,w,cx|{
+                if !action.shift && !action.secondary && !this.input.read(cx).is_composing()
+                    && this.input.read(cx).focus_handle(cx).is_focused(w) {
+                    if !this.accept_selected(w,cx) { this.submit(w,cx); }
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this,_:&gpui_kit::base::input::MoveUp,_,cx|this.move_completion(true,cx)))
+            .capture_action(cx.listener(|this,_:&gpui_kit::base::input::MoveDown,_,cx|this.move_completion(false,cx)))
+            .capture_action(cx.listener(|this,_:&gpui_kit::base::input::IndentInline,w,cx|{
+                if this.accept_selected(w,cx){cx.stop_propagation();}
+            }))
+            .capture_action(cx.listener(|this,_:&gpui_kit::base::input::Escape,_,cx|{
+                if this.completion.open() || this.permissions.open || this.picker {
+                    this.completion.close();
+                    this.permissions.open=false;
+                    this.picker=false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .when(self.processing > 0, |v| {
+                v.child(Label::new(tr("正在处理图片…")).text_xs())
+            })
+            .when(!self.attachments.is_empty(), |v| {
+                v.child(
+                    h_flex()
+                        .id("chat-attachments")
+                        .flex_wrap()
+                        .max_h(px(84.))
+                        .overflow_y_scroll()
+                        .gap_1()
+                        .children(self.attachments.iter().enumerate().map(|(i, a)| {
+                            let label = a
+                                .name
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(&a.name)
+                                .chars()
+                                .take(28)
+                                .collect::<String>();
+                            Button::new(("remove-attachment", i))
+                                .small()
+                                .tooltip(a.name.clone())
+                                .when_some(a.preview.clone(), |b, img| {
+                                    b.child(
+                                        gpui_kit::img(gpui_kit::ImageSource::Image(img))
+                                            .size(px(22.)),
+                                    )
+                                })
+                                .when(a.preview.is_none(), |b| b.label(label))
+                                .child(Icon::new(IconName::X).xsmall())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.attachments.remove(i);
+                                    cx.notify();
+                                }))
+                        })),
+                )
+            })
+            .child(
+                Textarea::new(&self.input)
+                    .appearance(false)
+                    .bordered(false)
+                    .w_full()
+                    .text_sm(),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("chat-attach")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Plus)
+                            .tooltip(tr("添加附件"))
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+                    )
+                    .child(self.permission_button(cx))
+                    .child(div().flex_1().min_w_0())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(self.model_picker(cx)),
+                    )
+                    .child(send),
+            )
+            // GPUI paints the composer's border after its normal children.
+            .children(
+                self.permissions.open.then(|| self.permission_panel(cx))
+                    .or_else(|| self.picker.then(|| self.picker_panel(cx)))
+                    .or_else(|| self.completion_panel(cx))
+                    .map(|panel| gpui_kit::deferred(panel).with_priority(gpui_kit::base::POPUP_PRIORITY)),
+            )
             .into_any_element()
     }
 }
@@ -333,14 +573,12 @@ impl Render for ChatPane {
                     && drag.remote == this.backend.is_remote()
                     && this.can_chat()
                 {
-                    let text = drag
-                        .paths
-                        .iter()
-                        .map(|path| format!("@{path}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    this.append_draft(&text, window, cx);
+                    this.attach_paths(&drag.paths,false,cx);
+                    this.focus(window,cx);
                 }
+            }))
+            .on_drop(cx.listener(|this,paths:&gpui_kit::ExternalPaths,w,cx|{
+                if this.can_chat(){this.external(paths,cx);this.focus(w,cx);}
             }))
             .child(self.header(cx))
             .child(list)
@@ -361,7 +599,7 @@ impl Render for ChatPane {
                             .text_color(cx.theme().danger),
                     )
             }))
-            .children((self.scanning || self.can_chat()).then(|| self.composer(cx)))
+            .child(self.composer(cx))
             .child(
                 h_flex()
                     .flex_shrink_0()

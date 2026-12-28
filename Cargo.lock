@@ -1486,6 +1486,7 @@ version = "0.2.6"
 dependencies = [
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "bca-tree-sitter-tcl",
  "cob-agent",
  "cob-brand",
@@ -1514,6 +1515,7 @@ dependencies = [
  "embed-resource",
  "env_logger",
  "gpui-kit",
+ "image",
  "log",
  "markdown",
  "reqwest",

@@ -2353,3 +2353,79 @@ _version: 2
 "正则表达式无效 · {reason}":
   en: "Invalid regex · {reason}"
   zh-CN: "正则表达式无效 · {reason}"
+
+"添加附件":
+  en: "Add attachments"
+  zh-CN: "添加附件"
+
+"输入任务，/ 查看命令，粘贴图片或拖入文件…":
+  en: "Type a task, / for commands, paste images or drop files…"
+  zh-CN: "输入任务，/ 查看命令，粘贴图片或拖入文件…"
+
+"搜索模型和 Agent…":
+  en: "Search models and agents…"
+  zh-CN: "搜索模型和 Agent…"
+
+"新建对话":
+  en: "New chat"
+  zh-CN: "新建对话"
+
+"思考强度":
+  en: "Reasoning effort"
+  zh-CN: "思考强度"
+
+"正在处理图片…":
+  en: "Processing images…"
+  zh-CN: "正在处理图片…"
+
+"最多添加 16 个附件，图片合计不超过 7.5 MiB":
+  en: "Up to 16 attachments and 7.5 MiB of images"
+  zh-CN: "最多添加 16 个附件，图片合计不超过 7.5 MiB"
+
+"远程对话请拖入工作区文件或粘贴图片":
+  en: "Drop workspace files or paste images in remote chats"
+  zh-CN: "远程对话请拖入工作区文件或粘贴图片"
+
+"图片过大或仍在处理上一张图片":
+  en: "Image too large or previous images still processing"
+  zh-CN: "图片过大或仍在处理上一张图片"
+
+"命令":
+  en: "Commands"
+  zh-CN: "命令"
+
+"权限控制":
+  en: "Permissions"
+  zh-CN: "权限控制"
+
+"请求批准":
+  en: "Ask for approval"
+  zh-CN: "请求批准"
+
+"接受编辑":
+  en: "Accept edits"
+  zh-CN: "接受编辑"
+
+"替我批准":
+  en: "Auto review"
+  zh-CN: "替我批准"
+
+"完全访问":
+  en: "Full access"
+  zh-CN: "完全访问"
+
+"此 Agent 自行管理权限":
+  en: "This agent manages its own permissions"
+  zh-CN: "此 Agent 自行管理权限"
+
+"正在加载…":
+  en: "Loading…"
+  zh-CN: "正在加载…"
+
+"没有匹配的命令":
+  en: "No matching commands"
+  zh-CN: "没有匹配的命令"
+
+"未找到文件":
+  en: "No files found"
+  zh-CN: "未找到文件"

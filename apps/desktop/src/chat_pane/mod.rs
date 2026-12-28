@@ -1,6 +1,10 @@
 //! Native conversation panes. Each one owns its own composer, transcript,
 //! transport and permission queue, independent of terminal focus and layout.
+mod attachments;
+mod completion;
 mod transport;
+use gpui_kit::component::input::InputState;
+use attachments::Attachment;
 mod view;
 
 use std::collections::{HashSet, VecDeque};
@@ -26,8 +30,8 @@ pub(crate) enum ChatPaneEvent {
     Terminal { title: String, command: String },
     NewTerminal,
     Split,
-    Review,
-    Diff { path: String, staged: bool },
+    Switch(String),
+
 }
 
 #[derive(Serialize,Deserialize,Default)]
@@ -65,6 +69,7 @@ pub(crate) struct ChatPane {
     installed: HashSet<String>,
     scanning: bool,
     preserve_agent: bool,
+    restored_session: bool,
     turns: Vec<Turn>,
     input: Entity<TextareaState>,
     _input_sub: Subscription,
@@ -77,10 +82,20 @@ pub(crate) struct ChatPane {
     error: Option<String>,
     model: Option<String>,
     models: Vec<ChatModel>,
+    picker: bool,
+    search: Entity<InputState>,
+    _search_sub: Subscription,
+    effort: Option<String>,
+    suggestions: Vec<cob_server_protocol::CommandInfo>,
+    completion: completion::Completion,
+    permissions: completion::Permissions,
+    ready: bool,
+    attachments: Vec<Attachment>,
+    processing: usize,
     visible: bool,
     unread: bool,
     branch: SharedString,
-    files: Vec<(String,bool)>,
+
     pub(crate) drag: Option<PaneDragSource>,
     pub(crate) zoom: Option<PaneZoomControl>,
     pub(crate) zoomed: bool,
@@ -175,24 +190,30 @@ impl ChatPane {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
                 .submit_on_enter(true)
-                .placeholder(tr("输入任务，或从文件树拖入路径…"))
+                .placeholder(tr("输入任务，/ 查看命令，粘贴图片或拖入文件…"))
         });
         let sub =
             cx.subscribe_in(
                 &input,
                 window,
                 |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { shift: false, .. } => {
+                        if !this.accept_selected(window,cx){this.submit(window, cx);}
+                    },
+                    InputEvent::Change => this.update_completion(cx),
                     _ => {}
                 },
             );
         let scroll = ScrollHandle::new();
         scroll.scroll_to_bottom();
+        let search=cx.new(|cx|InputState::new(window,cx).placeholder(tr("搜索模型和 Agent…")));
+        let search_sub=cx.subscribe(&search,|_,_,_:&InputEvent,cx|cx.notify());
         let mut pane = Self {
+            picker:false, search, _search_sub:search_sub, effort:None, suggestions:vec![], attachments:vec![], processing:0,
             backend,
             workspace,
             root,
+            restored_session:record.session.is_some(),
             record,
             catalog,
             installed: HashSet::new(),
@@ -213,7 +234,7 @@ impl ChatPane {
             visible: false,
             unread: false,
             branch: "".into(),
-            files: vec![],
+            completion:Default::default(), permissions:Default::default(), ready:false,
             drag: None,
             zoom: None,
             zoomed: false,
@@ -257,6 +278,7 @@ impl ChatPane {
         cx.spawn(async move |this, cx| {
             if let Ok(found) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
+                    if !this.scanning {return;}
                     this.scanning = false;
                     this.installed = found;
                     let keep = this.preserve_agent && this.installed.contains(&this.record.agent);
@@ -343,10 +365,10 @@ impl ChatPane {
         if visible {self.unread=false;}
     }
 
-    pub(crate) fn set_git(&mut self, branch:SharedString,files:Vec<(String,bool)>,cx:&mut Context<Self>) {
-        if self.branch!=branch || self.files!=files {
+    pub(crate) fn set_git(&mut self, branch:SharedString,cx:&mut Context<Self>) {
+        if self.branch!=branch {
             self.branch=branch;
-            self.files=files;
+
             cx.notify();
         }
     }
@@ -381,6 +403,51 @@ impl ChatPane {
         }
     }
 
+    pub(super) fn choose_agent(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.running() || self.record.agent == id && self.available() {
+            return;
+        }
+        if !self.turns.is_empty() || self.restored_session {
+            self.picker = false;
+            cx.emit(ChatPaneEvent::Switch(id));
+        } else {
+            self.disconnect();
+            self.record.session = None;
+            self.record.agent = id;
+            self.preserve_agent = true;
+            self.error = None;
+            if self.can_chat() {
+                self.ensure_connected(cx);
+            }
+            cx.emit(ChatPaneEvent::Changed);
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_picker(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Receiver<ChatInput> {
+        let (tx, rx) = async_channel::bounded(8);
+        self.commands = Some(tx);
+        self.suggestions = ["$alpha", "$beta"].into_iter().map(|name| cob_server_protocol::CommandInfo {
+            name: name.into(), hint: String::new(), description: "Skill".into(),
+        }).collect();
+        self.scanning = false;
+        self.record.agent = "codex".into();
+        self.preserve_agent = true;
+        self.installed.insert(self.record.agent.clone());
+        self.model = Some("demo".into());
+        self.models = vec![ChatModel {
+            id: "demo".into(),
+            name: "Demo".into(),
+            efforts: vec!["high".into()],
+        }];
+        cx.notify();
+        rx
+    }
+
     fn ensure_connected(&mut self,cx:&mut Context<Self>) {
         if self.commands.is_some() {return;}
         self.generation=self.generation.wrapping_add(1);
@@ -405,30 +472,61 @@ impl ChatPane {
             }
             let _=this.update(cx,|this,cx| {
                 if this.generation==generation {
-                    this.commands=None;
+                    this.disconnect();
+                    cx.notify();
                     if this.running() {this.fail(tr("Agent 连接已中断"),cx);}
                 }
             });
         }).detach();
     }
 
-    fn submit(&mut self,window:&mut Window,cx:&mut Context<Self>) {
-        if self.running() || !self.can_chat() {return;}
-        let text=self.input.read(cx).value().to_string();
-        if text.trim().is_empty() {return;}
-        if text.len()>MAX_PROMPT_BYTES {
-            self.error=Some(tr("消息长度超过 256 KiB"));
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running() || self.permissions.pending || !self.can_chat() {
+            return;
+        }
+        if self.processing > 0 {
+            return;
+        }
+        let text = self.composed_text(cx);
+        if text.trim().is_empty() {
+            return;
+        }
+        if text.len() > MAX_PROMPT_BYTES {
+            self.error = Some(tr("消息长度超过 256 KiB"));
             cx.notify();
             return;
         }
         self.ensure_connected(cx);
-        if !self.command(ChatInput::Prompt{text:text.clone()},cx) {return;}
-        self.turns.push(Turn{prompt:text,interrupted:true,..Default::default()});
-        self.busy_since=Some(Instant::now());
-        self.error=None;
-        self.input.update(cx,|input,cx|input.set_value("",window,cx));
+        let images: Vec<_> = self
+            .attachments
+            .iter()
+            .filter_map(|a| a.image.clone())
+            .collect();
+        let prompt = if images.is_empty() {
+            ChatInput::Prompt { text: text.clone() }
+        } else {
+            ChatInput::WithImages {
+                text: text.clone(),
+                images,
+            }
+        };
+        if !self.command(prompt, cx) {
+            return;
+        }
+        self.attachments.clear();
+        self.completion.close();
+        self.picker = false;
+        self.turns.push(Turn {
+            prompt: text,
+            interrupted: true,
+            ..Default::default()
+        });
+        self.busy_since = Some(Instant::now());
+        self.error = None;
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.scroll.scroll_to_bottom();
-        self.focus(window,cx);
+        self.focus(window, cx);
         self.save();
         cx.emit(ChatPaneEvent::Changed);
         cx.notify();
@@ -455,6 +553,12 @@ impl ChatPane {
         self.generation=self.generation.wrapping_add(1);
         self.commands=None;
         self.models.clear();
+        self.model=None;
+        self.effort=None;
+        self.suggestions.clear();
+        self.ready=false;
+        self.permissions=Default::default();
+        self.completion.close();
         self.approvals.clear();
     }
 
@@ -479,9 +583,20 @@ impl ChatPane {
     fn receive(&mut self,event:ChatEvent,cx:&mut Context<Self>) {
         match event {
             ChatEvent::Ready{session,model}=>{
+                self.ready=true;
                 self.record.session=session;
                 self.model=model;
                 cx.emit(ChatPaneEvent::Changed);
+            }
+            ChatEvent::Commands{names,details}=>{
+                self.suggestions=if details.is_empty(){names.into_iter().map(|name|cob_server_protocol::CommandInfo{name,hint:String::new(),description:String::new()}).collect()}else{details};
+                self.refresh_commands();
+            }
+            ChatEvent::Modes{choices,current,error}=>{
+                self.permissions.choices=choices;
+                self.permissions.current=current;
+                self.permissions.pending=false;
+                if error.is_some(){self.error=error;}
             }
             ChatEvent::Models{choices}=>self.models=choices,
             ChatEvent::Text { text } => {

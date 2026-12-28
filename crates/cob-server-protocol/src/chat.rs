@@ -1,4 +1,4 @@
-//! Structured coding-agent conversations. No raw binaries, shell fragments,
+//! Structured coding-agent conversations. Images use bounded base64 payloads. No shell fragments,
 //! arbitrary JSON-RPC requests or credentials cross this boundary.
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +29,9 @@ pub enum ChatAction {
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum ChatInput {
     Prompt { text: String },
+    WithImages { text: String, images: Vec<ChatImage> },
+    SetMode { id: String },
+    Effort { level: String },
     Cancel,
     /// Valid only for this exact outstanding request. Never approve for the
     /// rest of the session, even if the agent offers that as its first option.
@@ -37,7 +40,30 @@ pub enum ChatInput {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatImage {
+    pub mime: String,
+    pub data: String,
+}
+
+pub const MAX_CHAT_IMAGE_DATA: usize = 10 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInfo {
+    pub name: String,
+    pub hint: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMode {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatModel {
+    #[serde(default)]
+    pub efforts: Vec<String>,
     pub id: String,
     pub name: String,
 }
@@ -47,6 +73,8 @@ pub struct ChatModel {
 pub enum ChatEvent {
     Ready { session: Option<String>, model: Option<String> },
     Models { choices: Vec<ChatModel> },
+    Commands { names: Vec<String>, #[serde(default)] details: Vec<CommandInfo> },
+    Modes { choices: Vec<ChatMode>, current: String, error: Option<String> },
     Text { text: String },
     Activity { title: String },
     Permission { ticket: u64, title: String, detail: String, can_allow: bool },

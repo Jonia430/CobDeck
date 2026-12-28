@@ -13,6 +13,8 @@ name = "cobdeck"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 # The 1.0 shell takes one UI dependency: gpui-kit re-exports GPUI, the base
 # behaviours, the styled components and the icon/assets catalog.
 gpui-kit = { version = "1.1", default-features = false, features = [

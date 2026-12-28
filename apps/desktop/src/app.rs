@@ -21937,6 +21937,19 @@ mod session_pane_zoom_tests {
                 space.active_pane_id().unwrap().to_owned(),
             )
         });
+        let commands=shell.cx.update(|_,cx|{
+            let pane=shell.app.read(cx).spaces[&ws].active_pane().unwrap().chat().unwrap().clone();
+            pane.update(cx, |pane,cx|pane.mock_picker(cx))
+        });
+        click(&mut shell, "chat-model", 1);
+        let effort=shell.cx.update(|window,_|{
+            let levels=find_all(window,&[],&ElementId::from(("effort",0usize)));
+            assert_eq!(levels.len(),1);
+            levels[0].bounds().center()
+        });
+        shell.cx.simulate_click(effort,Modifiers::default());
+        draw_settings(&mut shell);
+        assert!(matches!(commands.try_recv(),Ok(cob_server_protocol::ChatInput::Effort{level}) if level=="high"));
         click(&mut shell, "chat-split", 1);
         click(&mut shell, "chat-close", 2);
         shell.cx.update(|_, cx| {
@@ -21952,6 +21965,44 @@ mod session_pane_zoom_tests {
             assert!(!space.panes.contains_key(&first));
             assert!(!space.layout.tabs.iter().any(|t| t.id == tab_id));
         });
+    }
+
+    #[gpui_kit::test]
+    fn chat_commands_complete_before_sending(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        let (chat, commands) = shell.cx.update(|window, cx| {
+            let chat = shell.app.update(cx, |app, cx| {
+                app.new_chat(None, None, window, cx).unwrap()
+            });
+            let commands = chat.update(cx, |pane, cx| {
+                pane.focus(window, cx);
+                pane.mock_picker(cx)
+            });
+            (chat, commands)
+        });
+        draw_settings(&mut shell);
+        shell.cx.simulate_input("/");
+        draw_settings(&mut shell);
+        let opened = shell.cx.update(|_, cx| chat.read(cx).completion_snapshot(cx));
+        shell.cx.simulate_keystrokes("down");
+        let moved = shell.cx.update(|_, cx| chat.read(cx).completion_snapshot(cx));
+        shell.cx.simulate_keystrokes("enter");
+        let completed = shell.cx.update(|_, cx| chat.read(cx).completion_snapshot(cx));
+        assert_eq!(opened, ("/".into(), 1, "/".into(), 2, 0));
+        assert_eq!(moved.4, 1);
+        assert_eq!(completed, ("$beta ".into(), 6, String::new(), 0, 0));
+        assert!(commands.is_empty());
+        draw_settings(&mut shell);
+        shell.cx.simulate_input("hello");
+        draw_settings(&mut shell);
+        let draft = shell.cx.update(|_,cx| chat.read(cx).completion_snapshot(cx));
+        assert_eq!(draft.0, "$beta hello", "{draft:?}");
+        shell.cx.simulate_keystrokes("enter");
+        draw_settings(&mut shell);
+        let result = commands.try_recv();
+        let sent = shell.cx.update(|_,cx| chat.read(cx).completion_snapshot(cx));
+        assert!(matches!(&result, Ok(cob_server_protocol::ChatInput::Prompt{text}) if text=="$beta hello"), "{result:?} {sent:?}");
     }
 
     #[gpui_kit::test]

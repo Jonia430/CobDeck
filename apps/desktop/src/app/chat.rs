@@ -107,6 +107,11 @@ impl DeckApp {
                     }
                     _ if ws != this.active_ws => {}
                     ChatPaneEvent::Close => this.close_pane(&pane, window, cx),
+                    ChatPaneEvent::Switch(id) => {
+                        if let Some(pane)=this.new_chat(None,None,window,cx){
+                            pane.update(cx,|pane,cx|pane.choose_agent(id.clone(),cx));
+                        }
+                    }
                     ChatPaneEvent::Split => {
                         this.new_chat(Some((&tab, &pane)), None, window, cx);
                     }
@@ -132,26 +137,6 @@ impl DeckApp {
                             });
                         }
                     }
-                    ChatPaneEvent::Review => {
-                        if !this.tool_visible {
-                            this.toggle_tool_dock(window, cx);
-                        }
-                        this.set_tool_tab(ToolKind::Git, cx);
-                        this.refresh_git(cx);
-                    }
-                    ChatPaneEvent::Diff { path, staged } => {
-                        let orig = this
-                            .current_space()
-                            .and_then(|space| {
-                                space
-                                    .git
-                                    .files
-                                    .iter()
-                                    .find(|f| f.path == *path && f.staged == *staged)
-                            })
-                            .and_then(|row| row.orig_path.clone());
-                        this.open_diff(&ws, path, orig.as_deref(), *staged, window, cx);
-                    }
                 }
             },
         )
@@ -160,7 +145,7 @@ impl DeckApp {
     pub(super) fn update_chat_git(space:&Space,cx:&mut Context<Self>){
         for chat in space.panes.values().filter_map(PaneItem::chat) {
             chat.update(cx,|chat,cx|{
-                chat.set_git(space.git.branch.clone(),space.git.files.iter().map(|f|(f.path.clone(),f.staged)).collect(),cx);
+                chat.set_git(space.git.branch.clone(),cx);
             });
         }
     }

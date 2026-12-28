@@ -112,3 +112,117 @@ fn server_rejects_unknown_program_and_malicious_resume_without_launching() {
     }
     assert!(chats.0.is_empty());
 }
+
+#[test]
+fn chat_codex_resolves_skill_and_validates_effort_and_images() {
+    let mut p = Protocol::new(Driver::Codex, "/work".into(), None);
+    p.receive(&json!({"id":2,"result":{"thread":{"id":"chat1"},"model":"first"}}))
+        .unwrap();
+    p.receive(&json!({"id":5,"result":{"data":[{"id":"first","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"id":"second"}]}})).unwrap();
+    p.receive(&json!({"id":8,"result":{"data":[{"skills":[{"name":"review","path":"/skills/review/SKILL.md"},{"name":"hidden","enabled":false,"path":"x"}]}]}})).unwrap();
+    let (_, events) = take(&mut p);
+    assert!(matches!(events.last(),Some(Event::Commands{names,..}) if names==&["$review"]));
+    assert!(
+        p.input(ChatInput::Effort {
+            level: "max".into()
+        })
+        .is_err()
+    );
+    p.input(ChatInput::Effort {
+        level: "high".into(),
+    })
+    .unwrap();
+    p.input(ChatInput::WithImages {
+        text: "$review now".into(),
+        images: vec![cob_server_protocol::ChatImage {
+            mime: "image/png".into(),
+            data: "YWJj".into(),
+        }],
+    })
+    .unwrap();
+    let writes = take(&mut p).0;
+    let params = &writes[0]["params"];
+    assert_eq!(params["effort"], "high");
+    assert_eq!(params["input"][1]["path"], "/skills/review/SKILL.md");
+    assert_eq!(params["input"][2]["url"], "data:image/png;base64,YWJj");
+    p.receive(&json!({"method":"turn/completed","params":{"turn":{"status":"completed"}}}))
+        .unwrap();
+    p.input(ChatInput::Model {
+        id: "second".into(),
+    })
+    .unwrap();
+    p.input(ChatInput::Prompt {
+        text: "test".into(),
+    })
+    .unwrap();
+    assert!(take(&mut p).0[0]["params"].get("effort").is_none());
+}
+
+#[test]
+fn chat_claude_queued_image_and_command_discovery() {
+    let mut p = Protocol::new(Driver::Claude, "/work".into(), None);
+    p.input(ChatInput::WithImages {
+        text: "/check".into(),
+        images: vec![cob_server_protocol::ChatImage {
+            mime: "image/png".into(),
+            data: "YWJj".into(),
+        }],
+    })
+    .unwrap();
+    p.receive(&json!({"type":"control_response","response":{"request_id":"init","response":{"commands":[{"name":"check"}]}}})).unwrap();
+    let (writes, events) = take(&mut p);
+    assert!(matches!(&events[0],Event::Commands{names,..} if names==&["/check"]));
+    assert_eq!(
+        writes[1]["message"]["content"][1]["source"]["media_type"],
+        "image/png"
+    );
+}
+
+#[test]
+fn codex_permission_changes_explicitly_restore_sandbox_and_reviewer() {
+    let mut p=Protocol::new(Driver::Codex,"/work".into(),None);
+    p.receive(&json!({"id":2,"result":{"thread":{"id":"t"}}})).unwrap();
+    take(&mut p);
+    for (id,sandbox,approval,reviewer) in [
+        ("auto","workspaceWrite","on-request","auto_review"),
+        ("acceptEdits","workspaceWrite","on-request","user"),
+        ("bypassPermissions","dangerFullAccess","never","user"),
+        ("default","readOnly","on-request","user"),
+    ]{
+        p.input(ChatInput::SetMode{id:id.into()}).unwrap();
+        p.input(ChatInput::Prompt{text:"go".into()}).unwrap();
+        let writes=take(&mut p).0;
+        let params=&writes[0]["params"];
+        assert_eq!(params["sandboxPolicy"]["type"],sandbox);
+        assert_eq!(params["approvalPolicy"],approval);
+        assert_eq!(params["approvalsReviewer"],reviewer);
+        p.receive(&json!({"method":"turn/completed","params":{"turn":{"status":"completed"}}})).unwrap();
+    }
+}
+
+#[test]
+fn claude_rejected_permission_mode_keeps_previous_setting() {
+    let mut p=Protocol::new(Driver::Claude,"/work".into(),None);
+    p.receive(&json!({"type":"control_response","response":{"request_id":"init","response":{"commands":[{"name":"review","argumentHint":"<path>","description":"Review code"}]}}})).unwrap();
+    let (_,events)=take(&mut p);
+    assert!(matches!(&events[0],Event::Commands{details,..} if details[0].hint=="<path>" && details[0].description=="Review code"));
+    p.input(ChatInput::SetMode{id:"bypassPermissions".into()}).unwrap();
+    assert_eq!(take(&mut p).0[0]["request"]["subtype"],"set_permission_mode");
+    p.receive(&json!({"type":"control_response","response":{"request_id":"mode","subtype":"error","error":"denied"}})).unwrap();
+    assert!(matches!(&take(&mut p).1[0],Event::Modes{current,error:Some(_),..} if current=="default"));
+}
+
+#[test]
+fn acp_uses_only_advertised_modes_and_waits_for_reply(){
+    let mut p=Protocol::new(Driver::Acp(&[]),"/work".into(),None);
+    p.receive(&json!({"id":2,"result":{"sessionId":"s","modes":{"currentModeId":"ask","availableModes":[{"id":"ask","name":"Ask"},{"id":"edit","name":"Edit"}]}}})).unwrap();
+    take(&mut p);
+    p.input(ChatInput::SetMode{id:"bypassPermissions".into()}).unwrap();
+    assert!(take(&mut p).0.is_empty());
+    p.input(ChatInput::SetMode{id:"edit".into()}).unwrap();
+    let (writes,events)=take(&mut p);
+    assert!(events.is_empty());
+    assert_eq!(writes[0]["method"],"session/set_mode");
+    p.receive(&json!({"id":9,"result":{}})).unwrap();
+    assert!(matches!(&take(&mut p).1[0],Event::Modes{current,error:None,..} if current=="edit"));
+}

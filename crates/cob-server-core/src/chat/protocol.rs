@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use cob_agent::chat::{Driver, valid_session_id};
-use cob_server_protocol::{ChatEvent as Event, ChatInput, ChatModel, MAX_PROMPT_BYTES};
+use cob_server_protocol::{ChatEvent as Event, ChatInput, ChatModel, ChatMode, CommandInfo, MAX_PROMPT_BYTES};
 use serde_json::{Value, json};
 
 pub(super) enum Output {
@@ -24,7 +24,14 @@ pub(super) struct Protocol {
     ready: bool,
     running: bool,
     cancelling: bool,
-    queued: Option<String>,
+    queued: Option<(String, Vec<cob_server_protocol::ChatImage>)>,
+    effort: Option<String>,
+    effort_config: Option<String>,
+    levels: Vec<String>,
+    modes: Vec<ChatMode>,
+    mode: String,
+    pending_mode: Option<String>,
+    skills: HashMap<String,String>,
     streamed: bool,
     had_text: bool,
     model: Option<String>,
@@ -72,7 +79,7 @@ impl Protocol {
         };
         Self {
             driver, cwd, session, turn: None, ready: false, running: false,
-            cancelling: false, queued: None, streamed: false, had_text: false,
+            cancelling: false, queued: None, effort:None, effort_config:None, levels:vec![], skills:HashMap::new(), modes:vec![],mode:String::new(),pending_mode:None, streamed: false, had_text: false,
             model: None, models: Vec::new(), model_config: None, ticket: 0,
             permissions: HashMap::new(), out: vec![Output::Write(init)],
         }
@@ -119,10 +126,16 @@ impl Protocol {
         if !model.is_empty() {
             self.model = Some(model.to_owned());
         }
+        if !self.ready && matches!(self.driver,Driver::Claude|Driver::Codex) {
+            self.modes=["default","acceptEdits","auto","bypassPermissions"].into_iter()
+                .map(|id|ChatMode{id:id.into(),name:id.into()}).collect();
+            self.mode="default".into();
+            self.report_modes(None);
+        }
         self.ready = true;
         self.emit(Event::Ready { session: self.session.clone(), model: self.model.clone() });
-        if let Some(prompt) = self.queued.take() {
-            self.prompt(prompt);
+        if let Some((prompt,images)) = self.queued.take() {
+            self.prompt(prompt,images);
         }
     }
 
@@ -137,13 +150,74 @@ impl Protocol {
         self.cancelling = false;
     }
 
+    fn commands(&mut self, list: &Value) {
+        let Some(items) = list.as_array() else { return };
+        let details:Vec<_>=items.iter().filter_map(|c|{
+            let name=c.as_str().or_else(||c["name"].as_str())?.trim_start_matches('/');
+            if name.is_empty() || name.len()>128 || name.contains(char::is_whitespace){return None;}
+            let hint=c["argumentHint"].as_str().or_else(||c["argument_hint"].as_str())
+                .or_else(||c.pointer("/input/hint").and_then(Value::as_str)).unwrap_or_default();
+            Some(CommandInfo{name:format!("/{name}"),hint:short(hint,128),description:short(str_at(c,"/description"),512)})
+        }).take(500).collect();
+        self.emit(Event::Commands { names:details.iter().map(|c|c.name.clone()).collect(),details });
+    }
+
+    fn report_modes(&mut self,error:Option<String>){
+        self.emit(Event::Modes{choices:self.modes.clone(),current:self.mode.clone(),error});
+    }
+
+    fn mode_response(&mut self,error:Option<String>){
+        if let Some(mode)=self.pending_mode.take(){
+            if error.is_none(){self.mode=mode;}
+            self.report_modes(error);
+        }
+    }
+
+    fn set_mode(&mut self,id:String){
+        if !self.ready || self.running || self.pending_mode.is_some() || !self.modes.iter().any(|m|m.id==id){
+            self.report_modes(Some("Unavailable permission mode".into()));
+            return;
+        }
+        self.pending_mode=Some(id.clone());
+        match self.driver{
+            Driver::Codex=>self.mode_response(None),
+            Driver::Claude=>self.write(claude_request("mode",json!({"subtype":"set_permission_mode","mode":id}))),
+            Driver::Acp(_)=>self.write(rpc(9,"session/set_mode",json!({"sessionId":self.session,"modeId":id}))),
+            Driver::Pi=>unreachable!(),
+        }
+    }
+
     fn models(&mut self, list: &Value, key: &str, label: &str) {
         let Some(list) = list.as_array() else { return };
-        let choices: Vec<_> = list.iter().filter_map(|item| {
-            let id = item[key].as_str()?;
-            if id.is_empty() || id.len() > 256 { return None; }
-            Some(ChatModel { id: id.into(), name: short(item[label].as_str().unwrap_or(id), 150) })
-        }).take(300).collect();
+        let choices: Vec<_> = list
+            .iter()
+            .filter_map(|item| {
+                let id = item[key].as_str()?;
+                if id.is_empty() || id.len() > 256 {
+                    return None;
+                }
+                let levels = item["supportedReasoningEfforts"]
+                    .as_array()
+                    .or_else(|| item["supportedEffortLevels"].as_array());
+                let efforts = levels
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|v| v.as_str().or_else(|| v["reasoningEffort"].as_str()))
+                            .filter(|s| !s.is_empty() && s.len() <= 32)
+                            .take(12)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_else(|| self.levels.clone());
+                Some(ChatModel {
+                    efforts,
+                    id: id.into(),
+                    name: short(item[label].as_str().unwrap_or(id), 150),
+                })
+            })
+            .take(300)
+            .collect();
         if !choices.is_empty() {
             self.models = choices.clone();
             self.emit(Event::Models { choices });
@@ -152,14 +226,63 @@ impl Protocol {
 
     pub(super) fn input(&mut self, input: ChatInput) -> Result<(), String> {
         match input {
+            ChatInput::SetMode{id}=>self.set_mode(id),
+            ChatInput::Effort { level } => {
+                let valid = self
+                    .models
+                    .iter()
+                    .find(|m| Some(&m.id) == self.model.as_ref())
+                    .map(|m| &m.efforts)
+                    .unwrap_or(&self.levels);
+                if self.running || !valid.contains(&level) {
+                    return Err("Unavailable reasoning effort".into());
+                }
+                match self.driver {
+                    Driver::Codex=>{},
+                    Driver::Claude=>self.write(claude_request("effort",json!({"subtype":"apply_flag_settings","settings":{"effortLevel":level}}))),
+                    Driver::Acp(_)=>self.write(rpc(7,"session/set_config_option",json!({"sessionId":self.session,"configId":self.effort_config,"value":level}))),
+                    Driver::Pi=>self.write(json!({"type":"set_thinking_level","level":level})),
+                }
+                self.effort = Some(level);
+            }
             ChatInput::Prompt { text } => {
-                if self.running || self.queued.is_some() { return Err("A turn is already active".into()); }
-                if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES { return Err("Invalid prompt length".into()); }
-                if self.ready { self.prompt(text); } else { self.queued = Some(text); }
+                return self.input(ChatInput::WithImages {
+                    text,
+                    images: vec![],
+                });
+            }
+            ChatInput::WithImages { text, images } => {
+                if images.len() > 16
+                    || images.iter().map(|i| i.data.len()).sum::<usize>()
+                        > cob_server_protocol::MAX_CHAT_IMAGE_DATA
+                    || images.iter().any(|i| {
+                        !matches!(
+                            i.mime.as_str(),
+                            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                        ) || i.data.is_empty()
+                            || !i.data.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+                            })
+                    })
+                {
+                    return Err("Invalid image attachment".into());
+                }
+                if self.running || self.queued.is_some() {
+                    return Err("A turn is already active".into());
+                }
+                if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
+                    return Err("Invalid prompt length".into());
+                }
+                if self.ready {
+                    self.prompt(text, images);
+                } else {
+                    self.queued = Some((text, images));
+                }
             }
             ChatInput::Cancel => {
-                if self.queued.is_some() { self.finish(true); }
-                else if self.running && !self.cancelling {
+                if self.queued.is_some() {
+                    self.finish(true);
+                } else if self.running && !self.cancelling {
                     self.cancelling = true;
                     for (_, request) in self.permissions.drain() {
                         self.out.push(Output::Write(request.deny));
@@ -169,7 +292,11 @@ impl Protocol {
             }
             ChatInput::Permission { ticket, allow } => {
                 if let Some(request) = self.permissions.remove(&ticket) {
-                    let reply = if allow { request.allow.unwrap_or(request.deny) } else { request.deny };
+                    let reply = if allow {
+                        request.allow.unwrap_or(request.deny)
+                    } else {
+                        request.deny
+                    };
                     self.write(reply);
                 }
             }
@@ -179,38 +306,115 @@ impl Protocol {
                 }
                 let change = match self.driver {
                     Driver::Acp(_) => Some(if let Some(config) = &self.model_config {
-                        rpc(6, "session/set_config_option", json!({"sessionId":self.session,"configId":config,"value":id}))
+                        rpc(
+                            6,
+                            "session/set_config_option",
+                            json!({"sessionId":self.session,"configId":config,"value":id}),
+                        )
                     } else {
-                        rpc(6, "session/set_model", json!({"sessionId":self.session,"modelId":id}))
+                        rpc(
+                            6,
+                            "session/set_model",
+                            json!({"sessionId":self.session,"modelId":id}),
+                        )
                     }),
-                    Driver::Claude => Some(claude_request("model", json!({"subtype":"set_model","model":id}))),
-                    Driver::Codex | Driver::Pi => None,
+                    Driver::Claude => Some(claude_request(
+                        "model",
+                        json!({"subtype":"set_model","model":id}),
+                    )),
+                    Driver::Codex => None,
+                    Driver::Pi => {
+                        let (provider, model) = id.split_once('/').ok_or("Missing Pi provider")?;
+                        Some(json!({"type":"set_model","provider":provider,"modelId":model}))
+                    }
                 };
+                self.effort = None;
                 self.model = Some(id);
-                if let Some(change) = change { self.write(change); }
+                if let Some(change) = change {
+                    self.write(change);
+                }
                 self.ready("", "");
             }
         }
         Ok(())
     }
 
-    fn prompt(&mut self, text: String) {
+    fn prompt(&mut self, text: String, images: Vec<cob_server_protocol::ChatImage>) {
         self.running = true;
         self.streamed = false;
         self.had_text = false;
-        let message = match self.driver {
-            Driver::Acp(_) => rpc(3, "session/prompt", json!({
-                "sessionId":self.session, "prompt":[{"type":"text","text":text}]
-            })),
+        let mut message = match self.driver {
+            Driver::Acp(_) => rpc(
+                3,
+                "session/prompt",
+                json!({
+                    "sessionId":self.session, "prompt":[{"type":"text","text":text}]
+                }),
+            ),
             Driver::Codex => {
                 let mut params = json!({"threadId":self.session, "input":[{"type":"text","text":text,"text_elements":[]}]});
-                if let Some(model) = &self.model { params["model"] = json!(model); }
+                if let Some(model) = &self.model {
+                    params["model"] = json!(model);
+                }
+                // Explicitly restore both sandbox and reviewer after a more permissive turn.
+                let (sandbox,approval,reviewer)=match self.mode.as_str(){
+                    "acceptEdits"=>("workspaceWrite","on-request","user"),
+                    "auto"=>("workspaceWrite","on-request","auto_review"),
+                    "bypassPermissions"=>("dangerFullAccess","never","user"),
+                    _=>("readOnly","on-request","user"),
+                };
+                params["sandboxPolicy"]=json!({"type":sandbox});
+                params["approvalPolicy"]=json!(approval);
+                params["approvalsReviewer"]=json!(reviewer);
                 rpc(3, "turn/start", params)
             }
             Driver::Claude => json!({"type":"user","message":{"role":"user","content":text},
                 "parent_tool_use_id":null, "session_id":self.session.as_deref().unwrap_or("")}),
             Driver::Pi => json!({"type":"prompt","message":text}),
         };
+        match self.driver {
+            Driver::Codex => {
+                let params = &mut message["params"];
+                if let Some(level) = &self.effort {
+                    params["effort"] = json!(level);
+                }
+                let input = params["input"].as_array_mut().unwrap();
+                if let Some(name) = text.split_whitespace().next()
+                    && let Some(path) = self.skills.get(name)
+                {
+                    input.push(
+                        json!({"type":"skill","name":name.trim_start_matches('$'),"path":path}),
+                    );
+                }
+                for i in images {
+                    input.push(
+                        json!({"type":"image","url":format!("data:{};base64,{}",i.mime,i.data)}),
+                    );
+                }
+            }
+            Driver::Claude if !images.is_empty() => {
+                let mut parts = vec![json!({"type":"text","text":text})];
+                parts.extend(images.into_iter().map(|i|json!({"type":"image","source":{"type":"base64","media_type":i.mime,"data":i.data}})));
+                message["message"]["content"] = Value::Array(parts);
+            }
+            Driver::Acp(_) => {
+                for i in images {
+                    message["params"]["prompt"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"type":"image","mimeType":i.mime,"data":i.data}));
+                }
+            }
+            Driver::Pi if !images.is_empty() => {
+                message["images"] = Value::Array(
+                    images
+                        .into_iter()
+                        .map(|i| json!({"type":"image","mimeType":i.mime,"data":i.data}))
+                        .collect(),
+                )
+            }
+            _ => {}
+        }
         self.write(message);
     }
 
@@ -248,8 +452,10 @@ impl Protocol {
                 let id = &msg["id"];
                 if !method.is_empty() && !id.is_null() {
                     self.request(method, id, &msg["params"]);
+                } else if *id==9 && matches!(self.driver,Driver::Acp(_)) {
+                    self.mode_response((!msg["error"].is_null()).then(||short(str_at(msg,"/error/message"),512)));
                 } else if !msg["error"].is_null() {
-                    if *id == 5 { return Ok(()); } // optional model listing
+                    if *id == 5 || *id == 8 { return Ok(()); } // optional model listing
                     return Err(short(str_at(msg, "/error/message"), 4096));
                 } else if self.driver == Driver::Codex {
                     self.codex(method, msg)?;
@@ -308,6 +514,19 @@ impl Protocol {
                 if !id.is_empty() && !valid_session_id(id) || id.is_empty() && self.session.is_none() {
                     return Err("Invalid ACP session id".into());
                 }
+                if let Some(modes)=result["modes"]["availableModes"].as_array(){
+                    self.mode=str_at(result,"/modes/currentModeId").to_owned();
+                    self.modes=modes.iter().filter_map(|m|{
+                        let id=m["id"].as_str()?;
+                        if id.is_empty() || id.len()>128{return None;}
+                        Some(ChatMode{id:id.into(),name:short(m["name"].as_str().unwrap_or(id),100)})
+                    }).take(50).collect();
+                    self.report_modes(None);
+                }
+                if let Some(option)=result["configOptions"].as_array().and_then(|items|items.iter().find(|v|v["category"]=="thought_level" || v["id"]=="reasoning_effort")) {
+                    self.effort_config=option["id"].as_str().map(String::from);
+                    self.levels=option["options"].as_array().into_iter().flatten().filter_map(|v|v["value"].as_str()).take(12).map(String::from).collect();
+                }
                 self.models(&result["models"]["availableModels"], "modelId", "name");
                 if let Some(config) = result["configOptions"].as_array().and_then(|items|
                     items.iter().find(|v| v["category"]=="model" || v["id"]=="model")) {
@@ -325,8 +544,15 @@ impl Protocol {
             },
             _ if method == "session/update" => {
                 let update = &msg["params"]["update"];
+                if update["sessionUpdate"]=="available_commands_update" && self.session.as_deref().is_none_or(|s|msg["params"]["sessionId"]==s) {
+                    self.commands(&update["availableCommands"]);
+                }
                 if !self.ready || msg["params"]["sessionId"].as_str() != self.session.as_deref() { return Ok(()); }
                 match str_at(update,"/sessionUpdate") {
+                    "current_mode_update"=>{
+                        self.mode=str_at(update,"/currentModeId").to_owned();
+                        self.report_modes(None);
+                    }
                     "agent_message_chunk" => self.text(str_at(update,"/content/text")),
                     "tool_call" | "tool_call_update" => self.activity(str_at(update,"/title")),
                     "plan" => if let Some(entry) = update["entries"].as_array().and_then(|entries| entries.iter().find(|e| e["status"] == "in_progress")) {
@@ -354,12 +580,30 @@ impl Protocol {
                     "thread/resume"
                 } else { "thread/start" };
                 self.write(rpc(2, method, params));
+                self.write(rpc(8,"skills/list",json!({"cwds":[self.cwd]})));
                 self.write(rpc(5, "model/list", json!({"limit":100})));
             }
             Some(2) => {
                 let id = str_at(result,"/thread/id");
                 if !valid_session_id(id) { return Err("Invalid Codex thread id".into()); }
                 self.ready(id, str_at(result,"/model"));
+            }
+            Some(8)=>{
+                self.skills.clear();
+                let mut details=Vec::new();
+                for skill in result["data"].as_array().into_iter().flatten().flat_map(|v|v["skills"].as_array().into_iter().flatten()){
+                    let name=str_at(skill,"/name");
+                    let path=str_at(skill,"/path");
+                    if skill["enabled"]==false || path.is_empty() || name.is_empty() || name.len()>128 || name.contains(char::is_whitespace){continue;}
+                    let name=format!("${name}");
+                    if self.skills.contains_key(&name){continue;}
+                    self.skills.insert(name.clone(),path.to_owned());
+                    details.push(CommandInfo{name,hint:String::new(),description:short(str_at(skill,"/description"),512)});
+                    if details.len()>=500 {break;}
+                }
+                details.sort_by(|a,b|a.name.cmp(&b.name));
+                let names=details.iter().map(|d|d.name.clone()).collect();
+                self.emit(Event::Commands{names,details});
             }
             Some(5) => self.models(&result["data"], "id", "displayName"),
             Some(3) | None if method == "turn/started" || msg["id"] == 3 => {
@@ -400,10 +644,16 @@ impl Protocol {
     fn claude(&mut self, msg: &Value) -> Result<(), String> {
         match str_at(msg,"/type") {
             "control_response" => {
+                if msg["response"]["request_id"]=="mode"{
+                    let error=(msg["response"]["subtype"]!="success").then(||short(&msg["response"]["error"].to_string(),512));
+                    self.mode_response(error);
+                    return Ok(());
+                }
                 if msg["response"]["subtype"] == "error" {
                     return Err(short(&msg["response"]["error"].to_string(), 4096));
                 }
                 if msg["response"]["request_id"] == "init" {
+                    self.commands(&msg["response"]["response"]["commands"]);
                     self.models(&msg["response"]["response"]["models"], "value", "displayName");
                     self.ready("", "");
                 }
@@ -450,24 +700,56 @@ impl Protocol {
     }
 
     fn pi(&mut self, msg: &Value) -> Result<(), String> {
-        match str_at(msg,"/type") {
-            "response" if msg["success"] == false => return Err(short(str_at(msg,"/error"),4096)),
-            "response" if msg["command"] == "get_state" => self.ready(str_at(msg,"/data/sessionId"),str_at(msg,"/data/model/id")),
+        match str_at(msg, "/type") {
+            "response" if msg["command"] == "get_available_models" => {
+                if let Some(models) = msg["data"]["models"].as_array() {
+                    let choices=models.iter().filter_map(|m|{
+                        let provider=m["provider"].as_str()?;
+                        let id=m["id"].as_str()?;
+                        let name=m["name"].as_str().unwrap_or(id);
+                        let levels=if m["reasoning"]==true{vec!["off","minimal","low","medium","high"]}else{vec![]};
+                        Some(json!({"id":format!("{provider}/{id}"),"name":format!("{name} · {provider}"),"supportedEffortLevels":levels}))
+                    }).collect();
+                    self.models(&Value::Array(choices), "id", "name");
+                }
+            }
+            "response" if msg["command"] == "get_commands" => {
+                self.commands(&msg["data"]["commands"])
+            }
+            "response" if msg["success"] == false => {
+                return Err(short(str_at(msg, "/error"), 4096));
+            }
+            "response" if msg["command"] == "get_state" => {
+                self.write(json!({"type":"get_commands"}));
+                self.write(json!({"type":"get_available_models"}));
+                let model = &msg["data"]["model"];
+                let id = match (model["provider"].as_str(), model["id"].as_str()) {
+                    (Some(provider), Some(id)) => format!("{provider}/{id}"),
+                    _ => String::new(),
+                };
+                self.ready(str_at(msg, "/data/sessionId"), &id);
+            }
             "message_update" if msg["assistantMessageEvent"]["type"] == "text_delta" => {
                 self.streamed = true;
-                self.text(str_at(msg,"/assistantMessageEvent/delta"));
+                self.text(str_at(msg, "/assistantMessageEvent/delta"));
             }
             "message_end" if msg["message"]["role"] == "assistant" => {
                 if msg["message"]["stopReason"] == "error" {
-                    return Err(short(str_at(msg,"/message/errorMessage"),4096));
+                    return Err(short(str_at(msg, "/message/errorMessage"), 4096));
                 }
-                if !self.streamed && let Some(parts) = msg["message"]["content"].as_array() {
-                    for part in parts { self.text(str_at(part,"/text")); }
+                if !self.streamed
+                    && let Some(parts) = msg["message"]["content"].as_array()
+                {
+                    for part in parts {
+                        self.text(str_at(part, "/text"));
+                    }
                 }
                 self.streamed = false;
             }
-            "tool_execution_start" => self.activity(str_at(msg,"/toolName")),
-            "extension_ui_request" => self.write(json!({"type":"extension_ui_response","id":msg["id"],"cancelled":true})),
+            "tool_execution_start" => self.activity(str_at(msg, "/toolName")),
+            "extension_ui_request" => {
+                self.write(json!({"type":"extension_ui_response","id":msg["id"],"cancelled":true}))
+            }
             "agent_end" => self.finish(false),
             _ => {}
         }
