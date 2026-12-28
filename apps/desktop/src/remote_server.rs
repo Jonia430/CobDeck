@@ -106,6 +106,17 @@ pub(crate) fn load_server_asset(target: ServerTarget) -> Result<Vec<u8>, ServerA
     read_server_asset_from(&root, target)
 }
 
+pub(crate) async fn reinstall_server(control: &SshControl, home: &str) -> anyhow::Result<()> {
+    cob_server_bootstrap::reinstall_server(
+        &SshServerTransport::new(control),
+        home,
+        cob_brand::VERSION,
+        |target| load_server_asset(target).map_err(anyhow::Error::from),
+    )
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn connect_server_client(
     control: &SshControl,
     home: &str,

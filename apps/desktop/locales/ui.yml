@@ -1,4 +1,19 @@
 _version: 2
+"重新上传 Server":
+  en: "Re-upload Server"
+  zh-CN: "重新上传 Server"
+"正在上传 Server…":
+  en: "Uploading Server…"
+  zh-CN: "正在上传 Server…"
+"校验后覆盖 {host} 上当前版本的 Server，不重启运行中的服务":
+  en: "Verify and replace the current Server version on {host} without restarting the running service"
+  zh-CN: "校验后覆盖 {host} 上当前版本的 Server，不重启运行中的服务"
+"已重新上传 Server 到 {host}":
+  en: "Re-uploaded Server to {host}"
+  zh-CN: "已重新上传 Server 到 {host}"
+"重新上传 Server 到 {host} 失败：{error}":
+  en: "Failed to re-upload Server to {host}: {error}"
+  zh-CN: "重新上传 Server 到 {host} 失败：{error}"
 "CobDeck 连接状态":
   en: "CobDeck connection status"
   zh-CN: "CobDeck 连接状态"

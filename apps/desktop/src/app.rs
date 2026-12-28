@@ -6581,6 +6581,7 @@ pub struct DeckApp {
     settings_page: usize,
     settings_generation: u64,
     connection_rows: Vec<(String, String)>,
+    reinstalling_server: bool,
     status_request: u64,
     /// Page row selected by arrow navigation in Settings. `None` means focus
     /// is owned by GPUI in the search box or the active page.
@@ -8326,6 +8327,7 @@ impl DeckApp {
             settings_page: 0,
             settings_generation: 0,
             connection_rows: Vec::new(),
+            reinstalling_server: false,
             status_request: 0,
             settings_nav: None,
             settings_search_focus: None,
@@ -9013,6 +9015,9 @@ impl DeckApp {
                     });
                 }
                 this.restore_pending_remote_panes(&ws_id, window, cx);
+                if this.settings_open && this.active_ws == ws_id {
+                    this.refresh_connection_status(cx);
+                }
                 this.restart_files_watcher(window, cx);
                 if this.tool_visible {
                     this.reload_files(window, cx);
@@ -17669,6 +17674,55 @@ impl DeckApp {
         }
     }
 
+    fn reinstall_server(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reinstalling_server || self.host_generation != generation {
+            return;
+        }
+        let Some(remote) = self.remote.as_ref().filter(|r| r.control.is_connected_now()) else {
+            self.refresh_connection_status(cx);
+            return;
+        };
+        let host = remote.label();
+        let remote = remote.clone();
+        self.reinstalling_server = true;
+        cx.notify();
+        let repair = crate::runtime::runtime().spawn(async move {
+            // Serialize with automatic deployment, even when a live client is cached.
+            let _guard = remote.server_connect.lock().await;
+            crate::remote_server::reinstall_server(&remote.control, &remote.home).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = repair.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.reinstalling_server = false;
+                cx.notify();
+                let notification = match result {
+                    Ok(()) => {
+                        if this.host_generation == generation
+                            && let Some(root) =
+                                this.current_space().and_then(|s| s.remote_root.clone())
+                        {
+                            this.connect_remote_backend(this.active_ws.clone(), root, window, cx);
+                        }
+                        Notification::success(tr_args(
+                            "已重新上传 Server 到 {host}",
+                            &[("host", host)],
+                        ))
+                    }
+                    Err(error) => Notification::warning(tr_args(
+                        "重新上传 Server 到 {host} 失败：{error}",
+                        &[("host", host), ("error", format!("{error:#}"))],
+                    )),
+                };
+                window.push_notification(notification, cx);
+                if this.settings_open {
+                    this.refresh_connection_status(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn refresh_connection_status(&mut self, cx: &mut Context<Self>) {
         self.status_request = self.status_request.wrapping_add(1);
         let request = self.status_request;
@@ -18693,6 +18747,26 @@ mod deferred_restore_tests {
         app.search_cancel = Some(token.clone());
         app.search_generation = app.search_generation.wrapping_add(1);
         token
+    }
+
+    #[gpui_kit::test]
+    fn settings_connection_repair_needs_only_ssh_and_rejects_stale_hosts(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (mut server, initial) = start_server_and_session();
+        let (app, _, cx) = open_remote_app(cx, &server, initial, 1);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                assert!(app.remote.as_ref().unwrap().client.is_none());
+                let generation = app.host_generation;
+                app.reinstall_server(generation.wrapping_add(1), window, cx);
+                assert!(!app.reinstalling_server);
+                app.reinstall_server(generation, window, cx);
+                assert!(app.reinstalling_server);
+            });
+        });
+        // The SSH fixture has no Server asset support. A failed repair must allow retry.
+        assert!(wait_for_app(cx, &app, |app| !app.reinstalling_server));
+        server.disconnect_all();
     }
 
     #[gpui_kit::test]
@@ -25617,6 +25691,31 @@ fn settings_page_shortcut(keystroke: &gpui_kit::Keystroke) -> Option<usize> {
 
 fn connection_card(app: WeakEntity<DeckApp>, rows: Vec<(String, String)>) -> SettingItem {
     SettingItem::render(move |_, _, cx| {
+        let repair = app.upgrade().and_then(|entity| {
+            let this = entity.read(cx);
+            let remote = this.remote.as_ref()?;
+            let generation = this.host_generation;
+            let app = app.clone();
+            Some(
+                Button::new("reinstall-server")
+                    .small()
+                    .label(if this.reinstalling_server {
+                        tr("正在上传 Server…")
+                    } else {
+                        tr("重新上传 Server")
+                    })
+                    .tooltip(tr_args(
+                        "校验后覆盖 {host} 上当前版本的 Server，不重启运行中的服务",
+                        &[("host", remote.label())],
+                    ))
+                    .disabled(this.reinstalling_server || !remote.control.is_connected_now())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            this.reinstall_server(generation, window, cx)
+                        });
+                    }),
+            )
+        });
         let app = app.clone();
         v_flex()
             .id("connection-status-card")
@@ -25630,7 +25729,8 @@ fn connection_card(app: WeakEntity<DeckApp>, rows: Vec<(String, String)>) -> Set
             .child(
                 h_flex()
                     .justify_between()
-                    .child(tr("CobDeck 连接状态"))
+                    .child(div().flex_1().child(tr("CobDeck 连接状态")))
+                    .children(repair)
                     .child(
                         Button::new("refresh-connection-status")
                             .ghost()

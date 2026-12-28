@@ -684,6 +684,27 @@ pub async fn ensure_compatible_server<T: ServerTransport, E: From<BootstrapError
             Err(error) => return Err(error.into()),
         }
     }
+    install_asset(transport, home, version, target, load).await
+}
+
+/// Explicit repair over SSH. Never inspect or execute the old binary.
+pub async fn reinstall_server<T: ServerTransport, E: From<BootstrapError>>(
+    transport: &T,
+    home: &str,
+    version: &str,
+    load: impl FnOnce(ServerTarget) -> Result<Vec<u8>, E>,
+) -> Result<ServerInstall, E> {
+    let target = probe_target(transport).await?;
+    install_asset(transport, home, version, target, load).await
+}
+
+async fn install_asset<T: ServerTransport, E: From<BootstrapError>>(
+    transport: &T,
+    home: &str,
+    version: &str,
+    target: ServerTarget,
+    load: impl FnOnce(ServerTarget) -> Result<Vec<u8>, E>,
+) -> Result<ServerInstall, E> {
     let binary = load(target)?;
     Ok(upload_server(
         transport,
@@ -1041,6 +1062,30 @@ mod tests {
         assert!(!second.uploaded);
         assert_eq!(*host.uploads.borrow(), 1, "second call must not upload");
         assert_eq!(first.binary_path, second.binary_path);
+    }
+
+    #[tokio::test]
+    async fn repair_overwrites_even_a_compatible_server_and_preserves_it_on_failure() {
+        let target = ServerTarget::LinuxX86_64;
+        let host = FakeHost::new(target);
+        let first = ensure_server(&host, "/home/tester", VERSION, BINARY, None)
+            .await
+            .unwrap();
+        let repair = || {
+            reinstall_server(&host, "/home/tester", VERSION, |detected| {
+                assert_eq!(detected, target);
+                Ok::<_, BootstrapError>(b"replacement".to_vec())
+            })
+        };
+        *host.fail_upload.borrow_mut() = true;
+        assert!(repair().await.is_err());
+        assert_eq!(host.files.borrow().len(), 1);
+        assert_eq!(host.files.borrow()[&first.binary_path], BINARY);
+        *host.fail_upload.borrow_mut() = false;
+        let installed = repair().await.unwrap();
+        assert!(installed.uploaded);
+        assert_eq!(installed.binary_path, first.binary_path);
+        assert_eq!(host.files.borrow()[&first.binary_path], b"replacement");
     }
 
     #[tokio::test]
