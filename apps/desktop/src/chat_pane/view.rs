@@ -100,7 +100,6 @@ impl ChatPane {
                     .xsmall()
                     .ghost()
                     .icon(IconName::SquareTerminal)
-                    .label(tr("终端"))
                     .tooltip(tr("在右侧新建终端"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatPaneEvent::NewTerminal))),
             )
