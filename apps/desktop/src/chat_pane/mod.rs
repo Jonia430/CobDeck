@@ -24,6 +24,7 @@ pub(crate) enum ChatPaneEvent {
     Changed,
     Finished,
     Terminal { title: String, command: String },
+    NewTerminal,
     Split,
     Review,
     Diff { path: String, staged: bool },

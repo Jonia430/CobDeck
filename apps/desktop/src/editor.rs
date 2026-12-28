@@ -41,6 +41,7 @@ use gpui_kit::{
 };
 
 use crate::backend::Backend;
+use crate::search_model::SearchLocation;
 use crate::editor_model::{DiskVerdict, OpenBuffer};
 use crate::i18n::{tr, tr_args};
 use crate::image_viewer::{
@@ -567,22 +568,18 @@ impl EditorPane {
         }
     }
 
-    /// Move the caret to the start of a one-based line and reveal it.
-    ///
-    /// Setting the selection on a rendered editor also scrolls the line into
-    /// view. For a newly opened tab this selection is applied before its first
-    /// layout, which makes that layout reveal the requested line.
-    pub(crate) fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
-        if line == 0 || self.image || self.binary {
+    /// Reveal the precise occurrence even if this tab was previewing Markdown.
+    pub(crate) fn go_to_match(&mut self, location: &SearchLocation, cx: &mut Context<Self>) {
+        if self.image || self.binary || location.line == 0 {
             return;
         }
-        let offset = {
-            let state = self.state.read(cx);
-            line_start_offset(state.text(), line)
-        };
-        self.state.update(cx, |state, cx| {
-            state.set_selected_range(offset..offset, cx);
-        });
+        if self.preview {
+            self.preview_scroll_generation = self.preview_scroll_generation.wrapping_add(1);
+            self.preview = false;
+        }
+        let range = search_selection(self.state.read(cx).text(), location);
+        self.state.update(cx, |state, cx| state.set_selected_range(range, cx));
+        cx.notify();
     }
 
     fn reset_remote_markdown_images(&mut self, cx: &mut Context<Self>) {
@@ -1208,6 +1205,23 @@ fn describe(content: &FileContent) -> String {
                 ("eol", eol_label(content.eol).to_string()),
             ],
         )
+    }
+}
+
+/// Offsets refer to the saved buffer. Never select unrelated text or split a
+/// UTF-8 character if an unsaved edit or an external writer shifted the hit.
+fn search_selection(text: &Rope, location: &SearchLocation) -> std::ops::Range<usize> {
+    let start = line_start_offset(text, location.line);
+    let fallback = start..start;
+    let row = location.line.saturating_sub(1);
+    if row >= text.lines_len() || location.range.start < start || location.range.end < start {
+        return fallback;
+    }
+    let line = text.slice_line(row).to_string();
+    let relative = location.range.start - start..location.range.end - start;
+    match line.get(relative) {
+        Some(matched) if matched.starts_with(&location.matched) => location.range.clone(),
+        _ => fallback,
     }
 }
 
@@ -2000,6 +2014,15 @@ mod tests {
         let theme = Theme::default();
         let style = preview_style(&theme);
         assert_eq!(style.inline_code().background_color, Some(theme.accent));
+    }
+
+    #[test]
+    fn search_selects_the_exact_utf8_occurrence_or_falls_back_for_stale_results() {
+        let hit = SearchLocation { line: 2, range: 9..15, matched: "测试".into() };
+        let text = Rope::from("a\n测试 测试");
+        assert_eq!(search_selection(&text, &hit), 9..15);
+        assert_eq!(search_selection(&Rope::from("a\n测试X 另一个"), &hit), 2..2);
+        assert_eq!(search_selection(&Rope::from("a"), &hit), 1..1);
     }
 
     #[test]

@@ -218,7 +218,7 @@ impl Backend {
                 eol,
                 expected_etag,
                 force,
-            )),
+            ).inspect(|_| fs.invalidate_search(&[path.to_owned()]))),
             Self::Server(fs) => {
                 fs.write_file_encoded(path, text, encoding, eol, expected_etag, force)
             }
@@ -246,8 +246,7 @@ impl Backend {
         }
     }
 
-    /// File-name matches for the SEARCH panel. The remote backend compiles the
-    /// same `find` pipeline the command palette uses.
+    /// Both hosts search a workspace-local path index.
     pub(crate) fn find_names(
         &self,
         query: &str,
@@ -257,16 +256,16 @@ impl Backend {
     ) -> FsReply<NameSearchResult> {
         match self {
             Self::Local(fs) => {
-                let root = fs.root().to_path_buf();
+                let index = fs.search_index();
                 let mut options = options;
                 options.timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
                 let query = query.to_owned();
                 blocking(move || {
-                    cob_search::find_files_cancellable(&root, &query, &options, cancel.as_ref())
-                        .map(|hits| NameSearchResult {
-                            hits,
-                            truncated: false,
-                            timed_out: false,
+                    index.find(&query, &options, cancel.as_ref())
+                        .map(|result| NameSearchResult {
+                            hits: result.hits,
+                            truncated: result.truncated,
+                            timed_out: result.timed_out,
                         })
                         .map_err(|error| FsError::Io(error.to_string()))
                 })
@@ -286,28 +285,28 @@ impl Backend {
 
     pub(crate) fn create_file(&self, path: &str) -> FsReply<()> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.create_file(path).map(|_| ())),
+            Self::Local(fs) => FsReply::Ready(fs.create_file(path).map(|_| ()).inspect(|_| fs.invalidate_search(&[path.to_owned()]))),
             Self::Server(fs) => fs.create_file(path),
         }
     }
 
     pub(crate) fn create_dir(&self, path: &str) -> FsReply<()> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.create_dir(path).map(|_| ())),
+            Self::Local(fs) => FsReply::Ready(fs.create_dir(path).map(|_| ()).inspect(|_| fs.invalidate_search(&[path.to_owned()]))),
             Self::Server(fs) => fs.create_dir(path),
         }
     }
 
     pub(crate) fn rename(&self, from: &str, to: &str) -> FsReply<()> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.rename(from, to)),
+            Self::Local(fs) => FsReply::Ready(fs.rename(from, to).inspect(|_| fs.invalidate_search(&[from.to_owned(), to.to_owned()]))),
             Self::Server(fs) => fs.rename(from, to),
         }
     }
 
     pub(crate) fn copy(&self, from: &str, to: &str) -> FsReply<()> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.copy(from, to)),
+            Self::Local(fs) => FsReply::Ready(fs.copy(from, to).inspect(|_| fs.invalidate_search(&[to.to_owned()]))),
             Self::Server(fs) => fs.copy(from, to),
         }
     }
@@ -325,7 +324,7 @@ impl Backend {
                 let path = path.to_string();
                 if trash {
                     if fs.can_recycle() {
-                        FsReply::Ready(fs.delete_to_trash(&path))
+                        FsReply::Ready(fs.delete_to_trash(&path).inspect(|_| fs.invalidate_search(&[path.clone()])))
                     } else {
                         // Never turn a requested recycle into a silent
                         // permanent delete; the caller asks again.
@@ -336,6 +335,7 @@ impl Backend {
                 } else {
                     FsReply::Ready(
                         fs.delete(&path, recursive)
+                            .inspect(|_| fs.invalidate_search(&[path.clone()]))
                             .map(|()| DeleteOutcome::Permanent),
                     )
                 }
@@ -348,14 +348,12 @@ impl Backend {
     /// server host's system trash.
     pub(crate) fn restore_trash(&self, path: &str) -> FsReply<()> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.restore_from_trash(path)),
+            Self::Local(fs) => FsReply::Ready(fs.restore_from_trash(path).inspect(|_| fs.invalidate_search(&[path.to_owned()]))),
             Self::Server(fs) => fs.restore_trash(path),
         }
     }
 
-    /// Content search for a remote workspace. The local walker runs on a
-    /// background executor in the shell instead, because it is CPU-bound and
-    /// `cob-search` owns that loop.
+    /// Read and verify matches on the host that owns the workspace.
     pub(crate) fn search_content(
         &self,
         query: &str,
@@ -365,16 +363,16 @@ impl Backend {
     ) -> FsReply<RemoteContentResult> {
         match self {
             Self::Local(fs) => {
-                let root = fs.root().to_path_buf();
+                let index = fs.search_index();
                 let query = query.to_owned();
                 let mut options = options;
                 options.timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
                 blocking(move || {
                     let result =
-                        cob_search::search_cancellable(root, &query, &options, cancel.as_ref())
+                        index.search(&query, &options, cancel.as_ref())
                             .map_err(|e| FsError::Io(e.to_string()))?;
                     Ok(RemoteContentResult {
-                        files: crate::search_model::group_search_hits(&result.hits),
+                        files: crate::search_model::group_search_hits(result.hits),
                         truncated: result.truncated,
                         timed_out: result.timed_out,
                     })

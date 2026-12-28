@@ -931,6 +931,12 @@ fn default_true() -> bool {
 /// Search flags mirroring `cob_search::SearchOptions`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchOptionsParams {
+    /// Optional subsequence ranking for plain file-name searches.
+    #[serde(default)]
+    pub fuzzy: bool,
+    /// Force the workspace host to rebuild the index for this query.
+    #[serde(default)]
+    pub refresh_index: bool,
     #[serde(default)]
     pub case_sensitive: bool,
     #[serde(default)]
@@ -967,6 +973,8 @@ pub struct SearchOptionsParams {
 impl Default for SearchOptionsParams {
     fn default() -> Self {
         Self {
+            fuzzy: false,
+            refresh_index: false,
             case_sensitive: false,
             regex: false,
             whole_word: false,

@@ -33,10 +33,14 @@ fn native<T: Send + 'static>(
     op: impl FnOnce(&Path) -> Result<T, CoreError> + Send + 'static,
 ) -> FsReply<T> {
     static WRITES: Mutex<()> = Mutex::new(());
-    let root = workspace.root().to_path_buf();
+    let workspace = workspace.clone();
     blocking(move || {
         let _guard = write.then(|| WRITES.lock().unwrap_or_else(|e| e.into_inner()));
-        op(&root).map_err(|e| map_protocol_error(e.into_protocol(), &root.to_string_lossy()))
+        let result = op(workspace.root());
+        if write {
+            workspace.invalidate_search(&[]);
+        }
+        result.map_err(|e| map_protocol_error(e.into_protocol(), &workspace.root().to_string_lossy()))
     })
 }
 

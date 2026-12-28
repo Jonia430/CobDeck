@@ -1332,6 +1332,8 @@ dependencies = [
  "cob-fs",
  "ignore",
  "regex",
+ "regex-syntax",
+ "tempfile",
 ]
 
 [[package]]

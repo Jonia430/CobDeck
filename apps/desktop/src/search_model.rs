@@ -1,16 +1,16 @@
-//! SEARCH-panel model for the 1.0 shell.
-//!
-//! `cob-search` already walks the local tree and parses the remote `grep`
-//! output; this module only turns both result shapes into the grouped rows the
-//! panel paints. Grouping happens once when a result lands and is stored in
-//! the workspace's search state, so the per-frame path never regroups hits.
+//! Local and SSH search results share the same presentation. Preview positions
+//! count characters, while the editor selection uses normalized UTF-8 byte offsets.
+
+use std::collections::HashMap;
+use std::ops::Range;
 
 use crate::i18n::tr;
 use cob_search::SearchHit;
-use cob_search::plan::RemoteContentHit;
+use cob_server_protocol::FileSearchHit;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SearchQueryOptions {
+    pub fuzzy: bool,
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub regex: bool,
@@ -18,14 +18,26 @@ pub(crate) struct SearchQueryOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SearchToggle {
+    Fuzzy,
     CaseSensitive,
     WholeWord,
     Regex,
 }
 
+impl Default for SearchQueryOptions {
+    fn default() -> Self {
+        Self { fuzzy: true, case_sensitive: false, whole_word: false, regex: false }
+    }
+}
+
 impl SearchQueryOptions {
+    pub(crate) fn fuzzy_enabled(self) -> bool {
+        self.fuzzy && !self.whole_word && !self.regex
+    }
+
     pub(crate) fn toggle(&mut self, option: SearchToggle) {
         match option {
+            SearchToggle::Fuzzy => self.fuzzy = !self.fuzzy,
             SearchToggle::CaseSensitive => self.case_sensitive = !self.case_sensitive,
             SearchToggle::WholeWord => self.whole_word = !self.whole_word,
             SearchToggle::Regex => self.regex = !self.regex,
@@ -35,14 +47,20 @@ impl SearchQueryOptions {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SearchMode {
-    /// File-name matching (`find` / the local walker).
     #[default]
     Names,
-    /// Content matching (`cob-search` / remote `grep`).
     Content,
 }
 
 impl SearchMode {
+    pub(crate) fn query(self, input: &str) -> &str {
+        if self == Self::Names || input.trim().is_empty() {
+            input.trim()
+        } else {
+            input
+        }
+    }
+
     pub(crate) fn label(self) -> String {
         match self {
             Self::Names => tr("文件名"),
@@ -51,11 +69,58 @@ impl SearchMode {
     }
 }
 
-/// One matching line.
+/// Separate occurrences on the same line keep distinct editor ranges.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ContentHitRow {
     pub line: usize,
     pub preview: String,
+    pub highlight: Range<usize>,
+    pub range: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SearchLocation {
+    pub line: usize,
+    pub range: Range<usize>,
+    pub matched: String,
+}
+
+impl ContentHitRow {
+    fn new(line: usize, preview: String, start: usize, len: usize, range: Range<usize>) -> Self {
+        let offset = |n| preview.char_indices().nth(n).map_or(preview.len(), |(i, _)| i);
+        let highlight = offset(start)..offset(start.saturating_add(len));
+        Self { line, preview, highlight, range }
+    }
+
+    pub fn location(&self) -> SearchLocation {
+        SearchLocation {
+            line: self.line,
+            range: self.range.clone(),
+            matched: self.preview[self.highlight.clone()].to_owned(),
+        }
+    }
+
+    /// Keep the match near the left edge even in narrow docks and long lines.
+    pub fn excerpt(&self, panel_width: f32) -> (String, Range<usize>) {
+        let prefix = self.preview[..self.highlight.start].trim_start();
+        // Budget the gutter and a few matching characters first. A wide
+        // character consumes roughly two Latin cells in the result font.
+        let units = |c: char| if c.is_ascii() { 1 } else { 2 };
+        let width = ((panel_width - 76.) / 7.).max(10.) as usize;
+        let visible_match = self.preview[self.highlight.clone()].chars().take(12).map(units).sum::<usize>();
+        let mut budget = width.saturating_sub(visible_match.min(width / 2));
+        let mut skip = prefix.len();
+        for (i, c) in prefix.char_indices().rev() {
+            if units(c) > budget { break; }
+            skip = i;
+            budget -= units(c);
+        }
+        let mut text = if skip > 0 { String::from("…") } else { String::new() };
+        text.push_str(&prefix[skip..]);
+        let offset = text.len();
+        text.push_str(&self.preview[self.highlight.start..]);
+        (text, offset..offset + self.highlight.len())
+    }
 }
 
 /// All matches in one file, in file order.
@@ -78,46 +143,32 @@ impl ContentFileRow {
     }
 }
 
-/// Group local walker hits by file, keeping first-seen file order.
-pub(crate) fn group_search_hits(hits: &[SearchHit]) -> Vec<ContentFileRow> {
-    let mut grouped: Vec<ContentFileRow> = Vec::new();
-    for hit in hits {
-        let row = ContentHitRow {
-            line: hit.line,
-            preview: hit.preview.clone(),
-        };
-        match grouped.iter_mut().find(|group| group.path == hit.path) {
-            Some(group) => group.hits.push(row),
-            None => grouped.push(ContentFileRow {
-                path: hit.path.clone(),
-                hits: vec![row],
-            }),
-        }
+fn group_hits(hits: impl Iterator<Item = (String, ContentHitRow)>) -> Vec<ContentFileRow> {
+    let mut grouped = Vec::new();
+    let mut positions = HashMap::new();
+    for (path, row) in hits {
+        let index = *positions.entry(path.clone()).or_insert_with(|| {
+            grouped.push(ContentFileRow { path, hits: Vec::new() });
+            grouped.len() - 1
+        });
+        grouped[index].hits.push(row);
     }
     grouped
 }
 
-/// Group remote `grep` hits by file. The parser already emits a hit per line,
-/// in output order, so the same first-seen rule applies.
-pub(crate) fn group_remote_hits(hits: &[RemoteContentHit]) -> Vec<ContentFileRow> {
-    let mut grouped: Vec<ContentFileRow> = Vec::new();
-    for hit in hits {
-        let row = ContentHitRow {
-            line: hit.line,
-            preview: hit.preview.clone(),
-        };
-        match grouped.iter_mut().find(|group| group.path == hit.path) {
-            Some(group) => group.hits.push(row),
-            None => grouped.push(ContentFileRow {
-                path: hit.path.clone(),
-                hits: vec![row],
-            }),
-        }
-    }
-    grouped
+pub(crate) fn group_search_hits(hits: Vec<SearchHit>) -> Vec<ContentFileRow> {
+    group_hits(hits.into_iter().map(|hit| {
+        (hit.path, ContentHitRow::new(hit.line, hit.preview, hit.match_start, hit.match_len, hit.start..hit.end))
+    }))
 }
 
-/// Total matching lines across every file.
+pub(crate) fn group_remote_hits(hits: Vec<FileSearchHit>) -> Vec<ContentFileRow> {
+    group_hits(hits.into_iter().map(|hit| {
+        (hit.path, ContentHitRow::new(hit.line, hit.preview, hit.match_start, hit.match_len, hit.start..hit.end))
+    }))
+}
+
+/// Total matching occurrences across every file.
 pub(crate) fn hit_count(files: &[ContentFileRow]) -> usize {
     files.iter().map(|file| file.hits.len()).sum()
 }
@@ -148,7 +199,7 @@ mod tests {
             local_hit("src/a.rs", 1),
             local_hit("src/b.rs", 9),
         ];
-        let files = group_search_hits(&hits);
+        let files = group_search_hits(hits.into());
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].path, "src/b.rs");
         assert_eq!(files[0].hits.len(), 2);
@@ -159,14 +210,18 @@ mod tests {
     #[test]
     fn remote_hits_group_the_same_way() {
         let hits = [
-            RemoteContentHit {
+            FileSearchHit {
+                column: 1,
+                start: 0, end: 5, match_start: 0, match_len: 5,
                 path: "notes/a.txt".into(),
                 line: 1,
                 preview: "alpha".into(),
                 context_before: Vec::new(),
                 context_after: Vec::new(),
             },
-            RemoteContentHit {
+            FileSearchHit {
+                column: 1,
+                start: 0, end: 5, match_start: 0, match_len: 5,
                 path: "notes/a.txt".into(),
                 line: 4,
                 preview: "alpha again".into(),
@@ -174,11 +229,33 @@ mod tests {
                 context_after: Vec::new(),
             },
         ];
-        let files = group_remote_hits(&hits);
+        let files = group_remote_hits(hits.into());
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name(), "a.txt");
         assert_eq!(files[0].folder(), "notes");
         assert_eq!(files[0].hits[1].line, 4);
+    }
+
+    #[test]
+    fn unicode_excerpt_and_editor_range_use_their_own_offsets() {
+        let preview = "    ABCDEFGHIJKLMNOPQR 😀你好 world";
+        let start = preview.chars().position(|c| c == '你').unwrap();
+        let hit = ContentHitRow::new(3, preview.into(), start, 2, 87..93);
+        let (text, highlight) = hit.excerpt(220.);
+        assert!(text.starts_with('…'));
+        let (wide, selection) = hit.excerpt(400.);
+        assert_eq!(wide, preview.trim_start());
+        assert_eq!(&wide[selection], "你好");
+        assert_eq!(&text[highlight], "你好");
+        assert_eq!(hit.location().matched, "你好");
+        assert_eq!(hit.location().range, 87..93);
+    }
+
+    #[test]
+    fn file_search_trims_input_but_content_preserves_literal_spaces() {
+        assert_eq!(SearchMode::Names.query(" foo "), "foo");
+        assert_eq!(SearchMode::Content.query(" foo "), " foo ");
+        assert_eq!(SearchMode::Content.query("  "), "");
     }
 
     #[test]
@@ -189,6 +266,7 @@ mod tests {
         assert_eq!(
             options,
             SearchQueryOptions {
+                fuzzy: true,
                 case_sensitive: true,
                 whole_word: true,
                 regex: false,
@@ -199,6 +277,7 @@ mod tests {
         assert_eq!(
             options,
             SearchQueryOptions {
+                fuzzy: true,
                 case_sensitive: true,
                 whole_word: false,
                 regex: true,

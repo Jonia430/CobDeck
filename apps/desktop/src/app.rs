@@ -49,6 +49,7 @@ use gpui_kit::component::{
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
     progress::Progress,
+    radio::{Radio, RadioGroup},
     resizable::{HandleEdge, resizable_panel, resize_handle, v_resizable},
     scroll::ScrollableElement as _,
     searchable_list::SearchableVec,
@@ -91,7 +92,7 @@ use crate::pane_dock::{PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnaps
 use crate::prefs::{self, Prefs};
 use crate::remote::{RemoteWindow, SshFormAuth, SshFormData, expand_remote_tilde};
 use crate::search_model::{
-    ContentFileRow, SearchMode, SearchQueryOptions, SearchToggle, hit_count,
+    ContentFileRow, SearchLocation, SearchMode, SearchQueryOptions, SearchToggle, hit_count,
 };
 use crate::server_backend::ServerFs;
 use crate::server_events::{
@@ -254,6 +255,8 @@ enum Cmd {
     FocusPreviousPane,
     FocusNextPane,
     ToggleDock,
+    FindFiles,
+    SearchWorkspace,
     ToggleSidebar,
     Settings,
     AddWorkspace,
@@ -276,6 +279,8 @@ const COMMANDS: &[Cmd] = &[
     Cmd::FocusPreviousPane,
     Cmd::FocusNextPane,
     Cmd::ToggleDock,
+    Cmd::FindFiles,
+    Cmd::SearchWorkspace,
     Cmd::ToggleSidebar,
     Cmd::Settings,
     Cmd::AddWorkspace,
@@ -328,6 +333,8 @@ impl PaletteGroup {
                 Cmd::FocusNextPane,
             ],
             Self::Workspace => &[
+                Cmd::FindFiles,
+                Cmd::SearchWorkspace,
                 Cmd::AddWorkspace,
                 Cmd::OpenPaneWorkspace,
                 Cmd::NewLocalWindow,
@@ -355,6 +362,8 @@ fn command_shortcut_action(cmd: Cmd) -> Option<&'static str> {
         Cmd::FocusPreviousPane => "focus_prev_pane",
         Cmd::FocusNextPane => "focus_next_pane",
         Cmd::ToggleDock => "toggle_dock",
+        Cmd::FindFiles => "find_files",
+        Cmd::SearchWorkspace => "search_workspace",
         Cmd::ToggleSidebar => "toggle_sidebar",
         Cmd::Settings => "settings",
         Cmd::Refresh => "refresh",
@@ -368,7 +377,7 @@ fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
         .cloned()
         .unwrap_or_default();
     match cmd {
-        Cmd::NewTab => (tr("新建终端标签页"), shortcut),
+        Cmd::NewTab => (tr("新建标签页"), shortcut),
         Cmd::NewChat => (tr("新建 Agent 对话"), shortcut),
         Cmd::CloseTab => (tr("关闭当前标签页"), shortcut),
         Cmd::NextTab => (tr("下一个标签页"), shortcut),
@@ -383,6 +392,8 @@ fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
         Cmd::FocusPreviousPane => (tr("聚焦上一个窗格"), shortcut),
         Cmd::FocusNextPane => (tr("聚焦下一个窗格"), shortcut),
         Cmd::ToggleDock => (tr("显示 / 隐藏右侧面板"), shortcut),
+        Cmd::FindFiles => (tr("快速打开文件"), shortcut),
+        Cmd::SearchWorkspace => (tr("搜索工作区内容"), shortcut),
         Cmd::ToggleSidebar => (tr("折叠 / 展开工作区侧栏"), shortcut),
         Cmd::Settings => (tr("打开设置"), shortcut),
         Cmd::AddWorkspace => (tr("添加工作区…"), String::new()),
@@ -408,6 +419,8 @@ fn app_shortcut_command(action: &str) -> Option<Cmd> {
         "focus_prev_pane" => Cmd::FocusPreviousPane,
         "focus_next_pane" | "focus_pane" => Cmd::FocusNextPane,
         "toggle_dock" => Cmd::ToggleDock,
+        "find_files" => Cmd::FindFiles,
+        "search_workspace" => Cmd::SearchWorkspace,
         "toggle_sidebar" => Cmd::ToggleSidebar,
         "refresh" => Cmd::Refresh,
         _ => return None,
@@ -609,6 +622,7 @@ fn command_icon(cmd: Cmd) -> IconName {
         Cmd::FocusPreviousPane => IconName::SquareTerminal,
         Cmd::FocusNextPane => IconName::SquareTerminal,
         Cmd::ToggleDock => IconName::PanelRight,
+        Cmd::FindFiles | Cmd::SearchWorkspace => IconName::Search,
         Cmd::ToggleSidebar => IconName::PanelLeft,
         Cmd::Settings => IconName::Settings,
         Cmd::AddWorkspace => IconName::Folder,
@@ -4925,47 +4939,28 @@ struct SearchState {
     mode: Option<SearchMode>,
     /// The query the stored result (or pending edit) belongs to.
     query: String,
-    names: Vec<FindHit>,
-    content: Vec<ContentFileRow>,
+    names: Arc<Vec<FindHit>>,
+    content: Arc<Vec<ContentFileRow>>,
+    elapsed: Option<Duration>,
     truncated: bool,
     timed_out: bool,
     error: Option<SharedString>,
     searching: bool,
+    /// Coalesce further watch events while a search is in flight.
+    refresh_pending: bool,
     /// Whether the stored result answered the current query.
     searched: bool,
     cancelled: bool,
 }
 
 impl SearchState {
-    /// Start a new query with a clean result set. The panel paints this state
-    /// while the worker runs, so carrying over the previous mode's rows made a
-    /// new query briefly (or indefinitely after a failed run) show stale
-    /// results under the new query.
     fn begin(&mut self, mode: SearchMode, query: String) {
-        self.mode = Some(mode);
-        self.query = query;
-        self.names.clear();
-        self.content.clear();
-        self.truncated = false;
-        self.timed_out = false;
-        self.error = None;
-        self.searching = true;
-        self.searched = false;
-        self.cancelled = false;
-    }
-
-    /// The search box was edited but Enter has not run this query yet.
-    fn edit(&mut self, mode: SearchMode, query: String) {
-        self.mode = Some(mode);
-        self.query = query;
-        self.names.clear();
-        self.content.clear();
-        self.truncated = false;
-        self.timed_out = false;
-        self.error = None;
-        self.searching = false;
-        self.searched = false;
-        self.cancelled = false;
+        *self = Self {
+            mode: Some(mode),
+            query,
+            searching: true,
+            ..Self::default()
+        };
     }
 
     /// The user stopped a running search.
@@ -4976,23 +4971,14 @@ impl SearchState {
     }
 
     fn finish_names(&mut self, hits: Vec<FindHit>, truncated: bool, timed_out: bool) {
-        self.names = hits;
-        self.content.clear();
+        self.names = Arc::new(hits);
+        self.content = Arc::default();
         self.truncated = truncated;
         self.timed_out = timed_out;
     }
 
     fn clear(&mut self) {
-        self.mode = None;
-        self.query.clear();
-        self.names.clear();
-        self.content.clear();
-        self.truncated = false;
-        self.timed_out = false;
-        self.error = None;
-        self.searching = false;
-        self.searched = false;
-        self.cancelled = false;
+        *self = Self::default();
     }
 
     fn status(&self, mode: SearchMode) -> SharedString {
@@ -5011,10 +4997,13 @@ impl SearchState {
         if !self.searched {
             return tr("按 Enter 搜索").into();
         }
+        if self.names.is_empty() && self.content.is_empty() && !self.timed_out && !self.truncated {
+            return tr("没有找到匹配项").into();
+        }
         match mode {
             SearchMode::Names => {
                 let mut text = tr_args(
-                    "{count} 个匹配（按文件名）",
+                    "{count} 个文件",
                     &[("count", self.names.len().to_string())],
                 );
                 if self.truncated {
@@ -5054,14 +5043,20 @@ enum SearchOutcome {
     Failed(String),
 }
 
-/// A content search returns at most this many lines; the same cap compiles
-/// into the local walk and the remote `grep | head`.
-const CONTENT_SEARCH_LIMIT: usize = 200;
-const NAME_SEARCH_LIMIT: usize = 80;
-/// Manual search stays cancellable; the timeout only bounds a forgotten
-/// request so its SSH channel can never live forever.
-const REMOTE_NAME_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
-const REMOTE_CONTENT_SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Cap the response size independently of the workspace traversal budget.
+const CONTENT_SEARCH_LIMIT: usize = 500;
+const NAME_SEARCH_LIMIT: usize = 200;
+const SEARCH_MAX_FILES: usize = 250_000;
+const REMOTE_NAME_SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
+const REMOTE_CONTENT_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchTrigger {
+    Typing,
+    Immediate,
+    Refresh,
+    FileChange,
+}
 
 fn content_search_options(toggles: SearchQueryOptions) -> SearchOptions {
     SearchOptions {
@@ -5069,7 +5064,8 @@ fn content_search_options(toggles: SearchQueryOptions) -> SearchOptions {
         whole_word: toggles.whole_word,
         regex: toggles.regex,
         limit: CONTENT_SEARCH_LIMIT,
-        timeout_ms: 3000,
+        max_files: SEARCH_MAX_FILES,
+        timeout_ms: 15_000,
         // VS Code search respects `.gitignore`/`.ignore` and hidden entries by
         // default; VCS metadata and built-in dependency directories still skip.
         use_gitignore: true,
@@ -5078,13 +5074,15 @@ fn content_search_options(toggles: SearchQueryOptions) -> SearchOptions {
     }
 }
 
-fn name_search_options(toggles: SearchQueryOptions) -> SearchOptions {
+pub(crate) fn name_search_options(toggles: SearchQueryOptions) -> SearchOptions {
     SearchOptions {
         case_sensitive: toggles.case_sensitive,
         whole_word: toggles.whole_word,
         regex: toggles.regex,
+        fuzzy: toggles.fuzzy_enabled(),
         limit: NAME_SEARCH_LIMIT,
-        timeout_ms: 800,
+        max_files: SEARCH_MAX_FILES,
+        timeout_ms: 8000,
         use_gitignore: true,
         hidden: true,
         ..SearchOptions::default()
@@ -5111,6 +5109,7 @@ mod search_options_tests {
     #[test]
     fn search_box_toggles_reach_both_search_modes() {
         let toggles = SearchQueryOptions {
+            fuzzy: true,
             case_sensitive: true,
             whole_word: true,
             regex: true,
@@ -5130,7 +5129,7 @@ mod search_options_tests {
         let mut state = SearchState::default();
         state.mode = Some(SearchMode::Names);
         state.query = "old".into();
-        state.names.push(cob_fs::FindHit {
+        std::sync::Arc::make_mut(&mut state.names).push(cob_fs::FindHit {
             path: "old.txt".into(),
             name: "old.txt".into(),
             kind: cob_fs::EntryKind::File,
@@ -5285,22 +5284,25 @@ impl PendingRemotePane {
     }
 }
 
-/// Subscribe the per-workspace SEARCH input. Enter runs the search; typing
-/// only edits that workspace's query.
+/// A workspace keeps its own query even when its panel is not mounted.
 fn subscribe_search_input(
     input: &Entity<InputState>,
     window: &mut Window,
     cx: &mut Context<DeckApp>,
 ) -> Subscription {
-    cx.subscribe_in(
-        input,
-        window,
-        |this, _input, event: &InputEvent, _window, cx| match event {
-            InputEvent::Change => this.search_input_changed(cx),
-            InputEvent::PressEnter { .. } => this.run_search(cx),
+    cx.subscribe_in(input, window, |this, input, event: &InputEvent, window, cx| {
+        if !this.tool_visible || this.tool_tab != ToolKind::Search
+            || !this.current_space().is_some_and(|space| &space.search_input == input)
+            || input.read(cx).is_composing()
+        {
+            return;
+        }
+        match event {
+            InputEvent::Change => this.start_search(SearchTrigger::Typing, cx),
+            InputEvent::PressEnter { .. } => this.confirm_search(window, cx),
             _ => {}
-        },
-    )
+        }
+    })
 }
 
 fn new_search_input(
@@ -5648,10 +5650,18 @@ enum HostAction {
     PopOut,
 }
 
+/// What a new-tab prompt creates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NewTabKind {
+    #[default]
+    Terminal,
+    Chat,
+}
+
 /// What a text prompt will do with the typed value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PromptKind {
-    NewTab,
+    NewTab { kind: NewTabKind },
     NewFile { ws: String, dir: String },
     NewDir { ws: String, dir: String },
     RenameFile { ws: String, from: String },
@@ -6653,7 +6663,6 @@ pub struct DeckApp {
     /// Sticky for the process: a threshold missed once is not re-tested every
     /// window.
     motion_degraded: bool,
-    next_id: u64,
 }
 
 impl DeckApp {
@@ -8357,7 +8366,6 @@ impl DeckApp {
             last_window_save: Instant::now(),
             frame_budget: FrameBudget::default(),
             motion_degraded: false,
-            next_id: 1,
         };
         let shortcut_app = cx.entity().downgrade();
         app._shortcut_interceptor = Some(cx.intercept_keystrokes(move |event, window, cx| {
@@ -8705,6 +8713,9 @@ impl DeckApp {
         self.focus_active_tab(window, cx);
         // Each workspace keeps its own SEARCH box, mode, toggles and rows.
         self.refresh_tool_panels(cx);
+        if previous_ws != self.active_ws {
+            self.start_search(SearchTrigger::Immediate, cx);
+        }
         cx.notify();
     }
 
@@ -9001,6 +9012,7 @@ impl DeckApp {
                 if this.tool_visible {
                     this.reload_files(window, cx);
                     this.refresh_git(cx);
+                    this.start_search(SearchTrigger::Immediate, cx);
                 } else {
                     this.refresh_tool_panels(cx);
                 }
@@ -10160,8 +10172,9 @@ impl DeckApp {
 
     // -- tabs ------------------------------------------------------------
 
-    /// Ask for a terminal tab name before creating it. The lowest free number
-    /// is preselected, so Enter keeps the familiar numbered-title behavior.
+    /// Ask for a tab name and kind before creating it. The lowest free number
+    /// is preselected and the terminal kind is the default, so Enter keeps the
+    /// familiar new-terminal behavior.
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let default_title = self
             .current_space()
@@ -10170,8 +10183,10 @@ impl DeckApp {
             })
             .unwrap_or_else(|| "1".to_string());
         self.open_prompt(
-            PromptKind::NewTab,
-            tr("新建终端标签页"),
+            PromptKind::NewTab {
+                kind: NewTabKind::Terminal,
+            },
+            tr("新建标签页"),
             tr("标签名称"),
             default_title,
             window,
@@ -12545,34 +12560,10 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         match action {
-            ServerEventAction::Files {
-                tree_paths,
-                overflow,
-                git_changed,
-            } => {
-                let affected = self
-                    .current_space()
-                    .map(|space| {
-                        if overflow {
-                            let mut dirs: Vec<_> = space.files.children.keys().cloned().collect();
-                            dirs.sort();
-                            dirs
-                        } else {
-                            loaded_dirs_for_watch(
-                                &space.files.children,
-                                &space.files.dirs,
-                                &tree_paths,
-                            )
-                        }
-                    })
-                    .unwrap_or_default();
-                self.reload_watched_dirs(affected, window, cx);
-                if git_changed {
-                    self.refresh_git_async(cx);
-                }
-            }
+            ServerEventAction::Files(batch) => self.handle_watch_batch(batch, window, cx),
             ServerEventAction::Git => self.refresh_git_async(cx),
             ServerEventAction::ReloadAll => {
+                self.refresh_search_after_changes(&WatchBatch { overflow: true, ..Default::default() }, cx);
                 self.reload_files(window, cx);
                 self.refresh_git_async(cx);
             }
@@ -12585,6 +12576,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_search_after_changes(&batch, cx);
         if batch.overflow || !batch.tree_paths.is_empty() {
             let affected = self
                 .current_space()
@@ -12604,9 +12596,9 @@ impl DeckApp {
                 .unwrap_or_default();
             self.reload_watched_dirs(affected, window, cx);
         }
-        // Any non-access filesystem event can change Git state. Whether the
-        // path is ignored, generated, or inside `.git` is Git's decision.
-        self.refresh_git_async(cx);
+        if batch.git_changed {
+            self.refresh_git_async(cx);
+        }
     }
 
     /// Re-list only loaded directories affected by a coalesced structural
@@ -12845,14 +12837,12 @@ impl DeckApp {
         self.open_file_at(ws_id, path, None, window, cx);
     }
 
-    /// Open a file and, when a one-based `line` is supplied, place and reveal
-    /// the caret on that line. Content-search hits use this path; plain file
-    /// opens keep their previous cursor and scroll behavior.
+    /// Search hits carry an exact selection. Ordinary opens preserve the cursor.
     pub(crate) fn open_file_at(
         &mut self,
         ws_id: &str,
         path: &str,
-        line: Option<usize>,
+        location: Option<SearchLocation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -12888,8 +12878,9 @@ impl DeckApp {
             }
             editor.update(cx, |pane, cx| {
                 pane.check_external(window, cx);
-                if let Some(line) = line {
-                    pane.go_to_line(line, cx);
+                if let Some(location) = &location {
+                    pane.go_to_match(location, cx);
+                    pane.focus(window, cx);
                 }
             });
             return;
@@ -12925,8 +12916,8 @@ impl DeckApp {
                     Ok(content) => {
                         let editor = cx.new(|cx| {
                             let mut editor = EditorPane::new(window, cx, &content, backend);
-                            if let Some(line) = line {
-                                editor.go_to_line(line, cx);
+                            if let Some(location) = &location {
+                                editor.go_to_match(location, cx);
                             }
                             editor
                         });
@@ -13676,175 +13667,178 @@ impl DeckApp {
         }
     }
 
-    /// Cancel the active search from the SEARCH panel's Cancel button.
     pub(crate) fn cancel_search_now(&mut self, cx: &mut Context<Self>) {
-        let ws_id = self.active_ws.clone();
-        let was_searching = self
-            .spaces
-            .get(&ws_id)
-            .is_some_and(|space| space.search.searching);
         self.cancel_search();
-        if was_searching && let Some(space) = self.spaces.get_mut(&ws_id) {
+        if let Some(space) = self.spaces.get_mut(&self.active_ws) {
             space.search.cancel();
         }
-        self.refresh_tool_panels(cx);
-        cx.notify();
+        self.refresh_search_panel(cx);
     }
 
-    /// Typing edits the query only; Enter starts the search. Any running
-    /// search belongs to the old text and is cancelled immediately.
-    fn search_input_changed(&mut self, cx: &mut Context<Self>) {
+    fn confirm_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else { return };
+        if space.search.searched && space.search.query == space.search_mode.query(&space.search_input.read(cx).value())
+            && let Some(panel) = self.tool_panels.get(ToolKind::Search.index())
+            && let Some((path, location)) = panel.read(cx).selected_search_target()
+        {
+            self.open_file_at(&self.active_ws.clone(), &path, location, window, cx);
+        } else if self.search_cancel.is_none() {
+            // Enter during the debounce starts immediately. It never restarts
+            // an already dispatched remote request.
+            self.start_search(SearchTrigger::Immediate, cx);
+        }
+    }
+
+    pub(crate) fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        self.start_search(SearchTrigger::Refresh, cx);
+    }
+
+    fn refresh_search_after_changes(&mut self, batch: &WatchBatch, cx: &mut Context<Self>) {
+        if !self.tool_visible || self.tool_tab != ToolKind::Search { return; }
+        let running = self.search_cancel.is_some();
+        let Some(space) = self.current_space_mut() else { return };
+        let search = &mut space.search;
+        if search.query.is_empty() || search.cancelled || search.error.is_some() { return; }
+        let relevant = batch.overflow || batch.tree_paths.iter().any(|p| cob_search::affects_search(p))
+            || batch.paths.iter().any(|p| cob_search::affects_search(p)
+                && (space.search_mode == SearchMode::Content || cob_search::is_ignore_rule(p)));
+        if !relevant { return; }
+        // Do not interrupt typing or repeatedly cancel slow SSH requests. The
+        // watcher already batches changes, and the host invalidates on arrival.
+        if running {
+            search.refresh_pending = true;
+        } else if search.searched {
+            self.start_search(SearchTrigger::FileChange, cx);
+        }
+    }
+
+    fn start_search(&mut self, trigger: SearchTrigger, cx: &mut Context<Self>) {
         if !self.tool_visible || self.tool_tab != ToolKind::Search {
-            self.cancel_search();
             return;
         }
         let ws_id = self.active_ws.clone();
-        let Some((input, mode)) = self
-            .spaces
-            .get(&ws_id)
-            .map(|space| (space.search_input.clone(), space.search_mode))
-        else {
-            return;
-        };
-        let query = input.read(cx).value().trim().to_string();
-        if self
-            .spaces
-            .get(&ws_id)
-            .is_some_and(|space| space.search.query == query && space.search.mode == Some(mode))
+        let Some(space) = self.current_space() else { return };
+        let mode = space.search_mode;
+        let query = mode.query(&space.search_input.read(cx).value()).to_owned();
+        if trigger == SearchTrigger::Typing && space.search.mode == Some(mode)
+            && space.search.query == query && (space.search.searching || space.search.searched)
         {
             return;
         }
-        self.cancel_search();
-        if let Some(space) = self.spaces.get_mut(&ws_id) {
-            space.search.edit(mode, query);
-        }
-        self.refresh_tool_panels(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn run_search(&mut self, cx: &mut Context<Self>) {
-        if !self.tool_visible || self.tool_tab != ToolKind::Search {
-            self.cancel_search();
-            return;
-        }
-        let ws_id = self.active_ws.clone();
-        let Some(space) = self.spaces.get(&ws_id) else {
-            return;
-        };
-        let input = space.search_input.clone();
-        let mode = space.search_mode;
+        let backend = space.backend().cloned();
         let toggles = space.search_options;
-        let query = input.read(cx).value().trim().to_string();
-        // Starting a new search cancels the old walk; a remote grep is
-        // interrupted by closing its SSH channel and any late result is
-        // discarded by the generation check as well.
         self.cancel_search();
+        let generation = self.search_generation;
+        let Some(space) = self.spaces.get_mut(&ws_id) else { return };
         if query.is_empty() {
-            if let Some(space) = self.spaces.get_mut(&ws_id) {
-                space.search.clear();
-            }
-            self.refresh_tool_panels(cx);
-            cx.notify();
+            space.search.clear();
+            self.refresh_search_panel(cx);
             return;
         }
-        let Some(backend) = self.spaces.get(&ws_id).and_then(Space::backend).cloned() else {
-            return;
-        };
-        let generation = self.next_id;
-        self.next_id += 1;
-        self.search_generation = generation;
-        let cancel = Cancellation::new();
-        self.search_cancel = Some(cancel.clone());
-        if let Some(space) = self.spaces.get_mut(&ws_id) {
+        if trigger == SearchTrigger::FileChange && space.search.query == query && space.search.mode == Some(mode) {
+            // Keep the current list usable during a background refresh.
+            space.search.searching = true;
+            space.search.refresh_pending = false;
+        } else {
             space.search.begin(mode, query.clone());
         }
-        self.refresh_tool_panels(cx);
-        cx.notify();
-
-        let ws_id_for_task = ws_id.clone();
-        let query_for_task = query.clone();
-        let cancel_for_task = cancel.clone();
-        let options = if mode == SearchMode::Names {
-            name_search_options(toggles)
-        } else {
-            content_search_options(toggles)
+        let Some(backend) = backend else {
+            space.search.searching = false;
+            space.search.error = Some(tr("工作区正在连接远程文件系统，请稍候…").into());
+            self.refresh_search_panel(cx);
+            return;
         };
+        if trigger == SearchTrigger::Typing {
+            self.refresh_search_panel(cx);
+            let delay = match (backend.is_remote(), mode) {
+                (true, _) => 180,
+                (false, SearchMode::Content) => 130,
+                (false, SearchMode::Names) => 75,
+            };
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(delay)).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.search_generation == generation && this.active_ws == ws_id {
+                        this.start_search(SearchTrigger::Immediate, cx);
+                    }
+                });
+            }).detach();
+            return;
+        }
+
+        let mut options = match mode {
+            SearchMode::Names => name_search_options(toggles),
+            SearchMode::Content => content_search_options(toggles),
+        };
+        options.refresh_index = trigger == SearchTrigger::Refresh;
+        if let Err(error) = cob_search::validate_query(&query, &options) {
+            space.search.searching = false;
+            let message = match error {
+                cob_search::SearchError::BadRegex(reason) => {
+                    let cause = reason.lines().last().unwrap_or(&reason).trim_start_matches("error: ");
+                    tr_args("正则表达式无效 · {reason}", &[("reason", cause.to_owned())])
+                }
+                error => error.to_string(),
+            };
+            space.search.error = Some(message.into());
+            self.refresh_search_panel(cx);
+            return;
+        }
         let timeout = match &backend {
             Backend::Local(_) => Duration::from_millis(options.timeout_ms),
             Backend::Server(_) if mode == SearchMode::Names => REMOTE_NAME_SEARCH_TIMEOUT,
             Backend::Server(_) => REMOTE_CONTENT_SEARCH_TIMEOUT,
         };
+        let cancel = Cancellation::new();
+        self.search_cancel = Some(cancel.clone());
+        self.refresh_search_panel(cx);
+        let started = Instant::now();
         cx.spawn(async move |this, cx| {
-            let outcome = if mode == SearchMode::Names {
-                match backend
-                    .find_names(
-                        &query_for_task,
-                        options,
-                        timeout,
-                        Some(cancel_for_task.clone()),
-                    )
-                    .resolve()
-                    .await
-                {
-                    Ok(result) => {
-                        SearchOutcome::Names(result.hits, result.truncated, result.timed_out)
-                    }
-                    Err(error) => SearchOutcome::Failed(error.to_string()),
-                }
-            } else {
-                match backend
-                    .search_content(&query_for_task, options, timeout, Some(cancel_for_task))
-                    .resolve()
-                    .await
-                {
-                    Ok(result) => {
-                        SearchOutcome::Content(result.files, result.truncated, result.timed_out)
-                    }
-                    Err(error) => SearchOutcome::Failed(error.to_string()),
-                }
-            };
+            if cancel.is_cancelled() { return }
+            let outcome = match mode {
+                SearchMode::Names => backend.find_names(&query, options, timeout, Some(cancel))
+                    .resolve().await.map(|r| SearchOutcome::Names(r.hits, r.truncated, r.timed_out)),
+                SearchMode::Content => backend.search_content(&query, options, timeout, Some(cancel))
+                    .resolve().await.map(|r| SearchOutcome::Content(r.files, r.truncated, r.timed_out)),
+            }.unwrap_or_else(|error| SearchOutcome::Failed(error.to_string()));
             let _ = this.update(cx, |this, cx| {
-                this.apply_search_result(&ws_id_for_task, generation, mode, outcome, cx);
+                this.apply_search_result(&ws_id, generation, outcome, started.elapsed(), cx);
             });
-        })
-        .detach();
+        }).detach();
     }
 
     fn apply_search_result(
         &mut self,
         ws_id: &str,
         generation: u64,
-        mode: SearchMode,
         outcome: SearchOutcome,
+        elapsed: Duration,
         cx: &mut Context<Self>,
     ) {
-        if self.search_generation != generation {
+        if self.search_generation != generation || self.active_ws != ws_id {
             return;
         }
         self.search_cancel = None;
-        let Some(space) = self.spaces.get_mut(ws_id) else {
-            return;
-        };
-        space.search.mode = Some(mode);
+        let Some(space) = self.spaces.get_mut(ws_id) else { return };
         space.search.searching = false;
-        space.search.cancelled = false;
         space.search.searched = true;
+        space.search.elapsed = Some(elapsed);
         match outcome {
             SearchOutcome::Names(hits, truncated, timed_out) => {
                 space.search.finish_names(hits, truncated, timed_out);
             }
             SearchOutcome::Content(files, truncated, timed_out) => {
-                space.search.content = files;
-                space.search.names.clear();
+                space.search.content = Arc::new(files);
                 space.search.truncated = truncated;
                 space.search.timed_out = timed_out;
             }
-            SearchOutcome::Failed(error) => {
-                space.search.error = Some(error.into());
-            }
+            SearchOutcome::Failed(error) => space.search.error = Some(error.into()),
         }
-        self.refresh_tool_panels(cx);
-        cx.notify();
+        if space.search.refresh_pending && space.search.error.is_none() {
+            self.start_search(SearchTrigger::FileChange, cx);
+        } else {
+            self.refresh_search_panel(cx);
+        }
     }
 
     pub(crate) fn set_search_mode(
@@ -13868,18 +13862,20 @@ impl DeckApp {
         };
         input.update(cx, |state, cx| {
             state.set_placeholder(placeholder, window, cx);
+            state.focus(window, cx);
         });
-        self.run_search(cx);
+        self.start_search(SearchTrigger::Immediate, cx);
         cx.notify();
     }
 
-    pub(crate) fn toggle_search_option(&mut self, option: SearchToggle, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_search_option(&mut self, option: SearchToggle, window: &mut Window, cx: &mut Context<Self>) {
         let ws_id = self.active_ws.clone();
         let Some(space) = self.spaces.get_mut(&ws_id) else {
             return;
         };
         space.search_options.toggle(option);
-        self.run_search(cx);
+        space.search_input.update(cx, |input, cx| input.focus(window, cx));
+        self.start_search(SearchTrigger::Immediate, cx);
         cx.notify();
     }
 
@@ -14813,7 +14809,7 @@ impl DeckApp {
             _ => false,
         };
         match kind {
-            PromptKind::NewTab => {
+            PromptKind::NewTab { kind } => {
                 let title = if raw.is_empty() {
                     self.current_space()
                         .map(|space| {
@@ -14826,7 +14822,12 @@ impl DeckApp {
                     raw
                 };
                 self.close_prompt(window, cx);
-                self.create_terminal_tab(Some(title), window, cx);
+                match kind {
+                    NewTabKind::Terminal => self.create_terminal_tab(Some(title), window, cx),
+                    NewTabKind::Chat => {
+                        self.new_chat(None, Some(title), window, cx);
+                    }
+                }
             }
             PromptKind::RenameTab { tab_id } => {
                 if raw.is_empty() {
@@ -17720,7 +17721,7 @@ impl DeckApp {
         self.close_overlays(window, cx);
         match cmd {
             Cmd::NewTab => self.new_tab(window, cx),
-            Cmd::NewChat => {self.new_chat(None,window,cx);}
+            Cmd::NewChat => {self.new_chat(None,None,window,cx);}
             Cmd::CloseTab => {
                 let index = self
                     .current_space()
@@ -17769,6 +17770,8 @@ impl DeckApp {
             Cmd::FocusPreviousPane => self.focus_next_pane(false, window, cx),
             Cmd::FocusNextPane => self.focus_next_pane(true, window, cx),
             Cmd::ToggleDock => self.toggle_tool_dock(window, cx),
+            Cmd::FindFiles => self.open_search(SearchMode::Names, window, cx),
+            Cmd::SearchWorkspace => self.open_search(SearchMode::Content, window, cx),
             Cmd::ToggleSidebar => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
                 cx.notify();
@@ -17778,6 +17781,7 @@ impl DeckApp {
             Cmd::NewLocalWindow => self.open_local_window(window, cx),
             Cmd::ConnectSsh => self.open_ssh_form(window, cx),
             Cmd::Refresh => {
+                self.refresh_search(cx);
                 self.reload_files(window, cx);
                 self.refresh_git(cx);
             }
@@ -17840,6 +17844,30 @@ impl DeckApp {
             return self.settings_key_navigation(keystroke, window, cx);
         }
 
+        if self.tool_visible && self.tool_tab == ToolKind::Search
+            && !self.any_overlay_open() && !window.has_active_dialog(cx)
+            && keystroke.modifiers == Default::default()
+            && let Some(space) = self.current_space()
+            && space.search_input.read(cx).focus_handle(cx).is_focused(window)
+            && !space.search_input.read(cx).is_composing()
+        {
+            match keystroke.key.as_str() {
+                "escape" => {
+                    if space.search_input.read(cx).value().is_empty() {
+                        self.toggle_files_search(window, cx);
+                    } else {
+                        space.search_input.update(cx, |state, cx| state.clean(window, cx));
+                    }
+                    return true;
+                }
+                "up" | "down" => {
+                    if let Some(panel) = self.tool_panels.get(ToolKind::Search.index()) {
+                        return panel.update(cx, |panel, cx| panel.move_search_selection(keystroke.key == "down", cx));
+                    }
+                }
+                _ => {}
+            }
+        }
         let Some(action) = prefs::matching_app_shortcut(&cx.global::<Prefs>().shortcuts, keystroke)
         else {
             return false;
@@ -18159,9 +18187,29 @@ impl DeckApp {
             self.restart_files_watcher(window, cx);
             self.reload_files(window, cx);
             self.refresh_git_async(cx);
+            self.start_search(SearchTrigger::Immediate, cx);
         }
         self.persist_layouts(cx);
         cx.notify();
+    }
+
+    fn open_search(&mut self, mode: SearchMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_tool_tab(ToolKind::Search, cx);
+        if self.current_space().is_some_and(|space| space.search_mode != mode) {
+            self.set_search_mode(mode, window, cx);
+        } else if self.tool_visible {
+            self.start_search(SearchTrigger::Immediate, cx);
+        }
+        // Opening a hidden dock dispatches the search once its watcher is ready.
+        if !self.tool_visible {
+            self.toggle_tool_dock(window, cx);
+        }
+        if let Some(space) = self.current_space() {
+            space.search_input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
     }
 
     pub(crate) fn toggle_files_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -18170,12 +18218,8 @@ impl DeckApp {
             if let Some(space) = self.current_space() {
                 space.files.focus_handle.focus(window, cx);
             }
-        } else {
-            self.set_tool_tab(ToolKind::Search, cx);
-            if let Some(space) = self.current_space() {
-                space.search_input.update(cx, |input, cx| input.focus(window, cx));
-            }
-            self.run_search(cx);
+        } else if let Some(space) = self.current_space() {
+            self.open_search(space.search_mode, window, cx);
         }
     }
 
@@ -19606,6 +19650,9 @@ impl Render for DeckApp {
                         dock_entity.update(cx, |this, cx| {
                             if (this.tool_width - next).abs() > 0.5 {
                                 this.tool_width = next;
+                                if this.tool_tab == ToolKind::Search {
+                                    this.refresh_search_panel(cx);
+                                }
                                 cx.notify();
                             }
                         });
@@ -21373,7 +21420,7 @@ mod session_pane_zoom_tests {
                 picker(window)
                     .label()
                     .unwrap()
-                    .ends_with(&tr("自动选择首个已安装的对话 Agent"))
+                    .ends_with(&tr("默认"))
             );
             shell.app.update(cx, |app, cx| {
                 app.agent_views = super::resolve_registry(&[], &[])
@@ -21414,7 +21461,7 @@ mod session_pane_zoom_tests {
         shell.cx.update(|window, _| {
             let menu = find(window, &[], &"popup-menu".into()).expect("agent dropdown menu");
             for (index, label) in [
-                tr("自动选择首个已安装的对话 Agent"),
+                tr("默认"),
                 "Codex".into(),
                 "Gemini CLI".into(),
             ]
@@ -21426,6 +21473,197 @@ mod session_pane_zoom_tests {
                 assert_eq!(item.checked().unwrap_or(false), index == 2);
             }
             assert!(find(window, menu.path(), &3usize.into()).is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn workspace_search_debounces_edits_and_opens_the_selected_occurrence(cx: &mut TestAppContext) {
+        use super::{SearchMode, ToolKind};
+        use std::time::{Duration, Instant};
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        std::fs::write(shell._dirs[0].path().join("SearchModel.txt"), "first\n你好 needle needle").unwrap();
+        shell.cx.simulate_resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(800.)));
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.init_tool_dock(window, cx);
+                app.tool_width = super::MIN_TOOL_WIDTH;
+            });
+        });
+        draw_settings(&mut shell);
+        shell.cx.simulate_keystrokes("ctrl-shift-f");
+        draw_settings(&mut shell);
+        shell.cx.background_executor.advance_clock(super::TOOL_DOCK_TRANSITION_DURATION + Duration::from_millis(50));
+        draw_settings(&mut shell);
+        shell.cx.update(|window, cx| {
+            let app = shell.app.read(cx);
+            assert!(app.tool_visible);
+            assert_eq!(app.tool_tab, ToolKind::Search);
+            let space = app.current_space().unwrap();
+            assert_eq!(space.search_mode, SearchMode::Content);
+            assert!(gpui_kit::Focusable::focus_handle(space.search_input.read(cx), cx).is_focused(window));
+        });
+        shell.cx.simulate_input("need");
+        draw_settings(&mut shell);
+        let old = shell.cx.update(|_, cx| shell.app.read(cx).search_generation);
+        shell.cx.simulate_input("le");
+        draw_settings(&mut shell);
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, cx| {
+                assert_ne!(old, app.search_generation);
+                assert!(app.search_cancel.is_none(), "no RPC while typing");
+                app.apply_search_result(&shell.workspace_a, old,
+                    super::SearchOutcome::Failed("obsolete".into()), Duration::ZERO, cx);
+                let state = &app.current_space().unwrap().search;
+                assert!(state.searching && state.error.is_none());
+                assert_eq!(state.query, "needle");
+            });
+        });
+        shell.cx.background_executor.advance_clock(Duration::from_millis(200));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            draw_settings(&mut shell);
+            if shell.cx.update(|_, cx| shell.app.read(cx).current_space().unwrap().search.searched) { break }
+            assert!(Instant::now() < deadline, "live search never completed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            let state = &app.current_space().unwrap().search;
+            assert_eq!(state.content.len(), 1, "{:?}", state.error);
+            assert_eq!(state.content[0].hits.len(), 2);
+        });
+        for folded in [true, false] {
+            let center = shell.cx.update(|window, _| {
+                gpui_kit::base::test_support::find(window, &[], &"files-collapse".into()).unwrap().bounds().center()
+            });
+            shell.cx.simulate_click(center, gpui_kit::Modifiers::default());
+            draw_settings(&mut shell);
+            shell.cx.update(|_, cx| {
+                let app = shell.app.read(cx);
+                let panel = app.tool_panels[ToolKind::Search.index()].read(cx);
+                assert_eq!(panel.selected_search_target().is_none(), folded);
+            });
+        }
+        shell.cx.simulate_keystrokes("down enter");
+        draw_settings(&mut shell);
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            let pane = app.current_space().unwrap().active_pane().expect("opened editor");
+            let editor = pane.editor(cx).unwrap().read(cx);
+            assert_eq!(editor.path().as_ref(), "SearchModel.txt");
+            assert_eq!(editor.diff_state().read(cx).selected_range(), 20..26);
+        });
+        shell.cx.simulate_keystrokes("ctrl-alt-p");
+        draw_settings(&mut shell);
+        shell.cx.simulate_input("smdl");
+        shell.cx.simulate_keystrokes("enter");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            draw_settings(&mut shell);
+            if shell.cx.update(|_, cx| {
+                let space = shell.app.read(cx).current_space().unwrap();
+                assert_eq!(space.search_mode, SearchMode::Names);
+                space.search.names.iter().any(|hit| hit.path == "SearchModel.txt")
+            }) { break }
+            assert!(Instant::now() < deadline, "fuzzy file search never completed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shell.cx.simulate_keystrokes("escape");
+        draw_settings(&mut shell);
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            assert_eq!(app.tool_tab, ToolKind::Search);
+            assert!(app.current_space().unwrap().search.query.is_empty());
+        });
+        shell.cx.simulate_input("xyznomatch");
+        shell.cx.simulate_keystrokes("enter");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            draw_settings(&mut shell);
+            if shell.cx.update(|_, cx| {
+                let state = &shell.app.read(cx).current_space().unwrap().search;
+                state.searched && state.names.is_empty() && state.error.is_none()
+            }) { break }
+            assert!(Instant::now() < deadline, "no-result search never completed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shell.cx.simulate_keystrokes("escape escape");
+        draw_settings(&mut shell);
+        shell.cx.update(|_, cx| assert_eq!(shell.app.read(cx).tool_tab, ToolKind::Files));
+    }
+
+    #[gpui_kit::test]
+    fn workspace_search_refreshes_edited_files_without_losing_selection(cx: &mut TestAppContext) {
+        use super::{ServerEventAction, ToolKind, WatchBatch};
+        use std::time::{Duration, Instant};
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        let root = shell._dirs[0].path().to_owned();
+        std::fs::write(root.join("B.rs"), "needle").unwrap();
+        std::fs::write(root.join("C.rs"), "needle").unwrap();
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                // Exercise pushed batches deterministically. Native watcher
+                // delivery is covered separately in cob-server-core.
+                app.tool_visible = true;
+                app.init_tool_dock(window, cx);
+                app.open_search(super::SearchMode::Content, window, cx);
+                app.stop_files_watcher();
+            });
+        });
+        draw_settings(&mut shell);
+        shell.cx.simulate_input("needle");
+        shell.cx.simulate_keystrokes("enter");
+        let wait_for_files = |shell: &mut TestShell<'_>, count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                draw_settings(shell);
+                if shell.cx.update(|_, cx| {
+                    let state = &shell.app.read(cx).current_space().unwrap().search;
+                    state.searched && !state.searching && state.content.len() == count
+                }) { break }
+                assert!(Instant::now() < deadline, "expected {count} matching files");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for_files(&mut shell, 2);
+        shell.cx.simulate_keystrokes("down");
+        draw_settings(&mut shell);
+        std::fs::write(root.join("A.rs"), "needle").unwrap();
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                let before = app.search_generation;
+                app.refresh_search_after_changes(&WatchBatch {
+                    paths: vec!["target/out".into(), ".git/index.lock".into()], ..Default::default()
+                }, cx);
+                assert_eq!(before, app.search_generation);
+                let batch = WatchBatch { paths: vec!["A.rs".into()], ..Default::default() };
+                app.apply_server_event_action(ServerEventAction::Files(batch.clone()), window, cx);
+                assert!(app.current_space().unwrap().search.searching);
+                let generation = app.search_generation;
+                app.refresh_search_after_changes(&batch, cx);
+                assert_eq!(generation, app.search_generation);
+                assert!(app.current_space().unwrap().search.refresh_pending);
+            })
+        });
+        wait_for_files(&mut shell, 3);
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            let panel = app.tool_panels[ToolKind::Search.index()].read(cx);
+            assert_eq!(panel.selected_search_target().unwrap().0, "C.rs");
+        });
+        std::fs::write(root.join("C.rs"), "changed").unwrap();
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.handle_watch_batch(WatchBatch { paths: vec!["C.rs".into()], ..Default::default() }, window, cx);
+            })
+        });
+        wait_for_files(&mut shell, 2);
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            let panel = app.tool_panels[ToolKind::Search.index()].read(cx);
+            assert_eq!(panel.selected_search_target().unwrap().0, "A.rs");
         });
     }
 
@@ -21527,11 +21765,37 @@ mod session_pane_zoom_tests {
         let before = shell
             .cx
             .update(|_, cx| shell.app.read(cx).spaces[&ws].layout.tabs.len());
-        click(&mut shell, "v1-new-chat", 1);
+        click(&mut shell, "v1-new-tab", 1);
+        shell.cx.simulate_input("讨论");
+        shell.cx.update(|window, _| {
+            use gpui_kit::base::test_support::find;
+            let terminal =
+                find(window, &[], &"v1-new-tab-kind-terminal".into()).expect("terminal option");
+            assert_eq!(terminal.checked(), Some(true));
+            let chat =
+                find(window, &[], &"v1-new-tab-kind-chat".into()).expect("chat option");
+            assert_eq!(chat.checked(), Some(false));
+        });
+        shell.cx.update(|_, cx| {
+            let prompt = shell.app.read(cx).prompt.as_ref().expect("new tab prompt");
+            assert_eq!(prompt.input.read(cx).value().to_string(), "讨论");
+        });
+        click(&mut shell, "v1-new-tab-kind-chat", 1);
+        shell.cx.update(|window, _| {
+            let chat = gpui_kit::base::test_support::find(
+                window,
+                &[],
+                &"v1-new-tab-kind-chat".into(),
+            )
+            .expect("chat option");
+            assert_eq!(chat.checked(), Some(true));
+        });
+        click(&mut shell, "v1-prompt-confirm", 1);
         let (tab_id, first) = shell.cx.update(|_, cx| {
             let space = &shell.app.read(cx).spaces[&ws];
             assert_eq!(space.layout.tabs.len(), before + 1);
             assert!(space.active_pane().unwrap().chat().is_some());
+            assert_eq!(space.active_tab().unwrap().title, "讨论");
             (
                 space.active_tab().unwrap().id.clone(),
                 space.active_pane_id().unwrap().to_owned(),
@@ -21551,6 +21815,40 @@ mod session_pane_zoom_tests {
             assert_eq!(space.layout.tabs.len(), before);
             assert!(!space.panes.contains_key(&first));
             assert!(!space.layout.tabs.iter().any(|t| t.id == tab_id));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn chat_header_opens_a_plain_terminal_on_the_right(cx: &mut TestAppContext) {
+        use gpui_kit::{ElementId, Modifiers, base::test_support::find_all};
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        shell
+            .cx
+            .simulate_resize(gpui_kit::size(gpui_kit::px(1450.), gpui_kit::px(880.)));
+        let ws = shell.workspace_a.clone();
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.new_chat(None, Some("讨论".into()), window, cx);
+            });
+        });
+        draw_settings(&mut shell);
+        let center = shell.cx.update(|window, _| {
+            let buttons = find_all(window, &[], &ElementId::from("chat-new-terminal"));
+            assert_eq!(buttons.len(), 1);
+            assert_ne!(buttons[0].disabled(), Some(true));
+            buttons[0].bounds().center()
+        });
+        shell.cx.simulate_click(center, Modifiers::default());
+        draw_settings(&mut shell);
+        shell.cx.update(|_, cx| {
+            let space = &shell.app.read(cx).spaces[&ws];
+            let tab = space.active_tab().expect("chat tab");
+            assert_eq!(tab.title, "讨论");
+            assert_eq!(tab.leaves().len(), 2);
+            assert!(space.panes.values().any(|pane| pane.chat().is_some()));
+            let active = space.active_pane().expect("new terminal is active");
+            assert!(active.terminal().is_some(), "new split is a plain terminal");
         });
     }
 
@@ -23312,15 +23610,11 @@ impl DeckApp {
                     )
                     .suffix(
                         h_flex().px_2().gap_1().child(
-                            Button::new("v1-new-chat").ghost().xsmall().icon(IconName::Bot)
-                                .tooltip(tr("新建 Agent 对话"))
-                                .on_click(cx.listener(|this,_,window,cx|{this.new_chat(None,window,cx);})),
-                        ).child(
                             Button::new("v1-new-tab")
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Plus)
-                                .tooltip(tr("新建终端（Ctrl+Shift+T）"))
+                                .tooltip(tr("新建标签页（Ctrl+Shift+T）"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.new_tab(window, cx);
                                 })),
@@ -23785,6 +24079,33 @@ impl DeckApp {
         }
     }
 
+    fn search_tool_data(&self, space: &Space) -> SearchToolData {
+        SearchToolData {
+            ws_id: self.active_ws.clone(),
+            input: space.search_input.clone(),
+            width: self.tool_width,
+            query: space.search.query.clone(),
+            mode: space.search_mode,
+            options: space.search_options,
+            status: search_status(space, space.search_mode),
+            searching: space.search.searching,
+            elapsed: space.search.elapsed,
+            error: space.search.error.clone(),
+            hits: space.search.names.clone(),
+            files: space.search.content.clone(),
+        }
+    }
+
+    /// Typing should not rebuild the Git history or copy file-tree snapshots.
+    fn refresh_search_panel(&self, cx: &mut Context<Self>) {
+        if let Some(space) = self.current_space()
+            && let Some(panel) = self.tool_panels.get(ToolKind::Search.index())
+        {
+            let data = self.search_tool_data(space);
+            panel.update(cx, |panel, cx| panel.set_search(data, cx));
+        }
+    }
+
     fn refresh_tool_panels(&mut self, cx: &mut Context<Self>) {
         let Some(space) = self.current_space() else {
             // A disconnected host has no live workspace; an old host's rows
@@ -23795,18 +24116,7 @@ impl DeckApp {
             return;
         };
         let files = self.files_tool_data(space, cx);
-        let search = SearchToolData {
-            ws_id: self.active_ws.clone(),
-            input: space.search_input.clone(),
-            query: space.search.query.clone(),
-            mode: space.search_mode,
-            options: space.search_options,
-            status: search_status(space, space.search_mode),
-            searching: space.search.searching,
-            error: space.search.error.clone(),
-            hits: space.search.names.clone(),
-            files: space.search.content.clone(),
-        };
+        let search = self.search_tool_data(space);
         let git = GitToolData {
             more_history: space.git.more_history,
             loading_history: space.git.loading_history,
@@ -24421,6 +24731,10 @@ impl DeckApp {
         };
         let input = prompt.input.clone();
         let error = prompt.error.clone();
+        let new_tab_kind = match &prompt.kind {
+            PromptKind::NewTab { kind } => Some(*kind),
+            _ => None,
+        };
         v_flex()
             .id("v1-prompt-card")
             .occlude()
@@ -24428,6 +24742,24 @@ impl DeckApp {
             .gap_3()
             .pt_4()
             .child(Input::new(&input))
+            .children(new_tab_kind.map(|kind| {
+                RadioGroup::horizontal("v1-new-tab-kind")
+                    .selected_index(Some(if kind == NewTabKind::Chat { 1 } else { 0 }))
+                    .child(Radio::new("v1-new-tab-kind-terminal").label(tr("终端")))
+                    .child(Radio::new("v1-new-tab-kind-chat").label(tr("聊天")))
+                    .on_click(cx.listener(|this, index: &usize, _window, cx| {
+                        if let Some(prompt) = &mut this.prompt
+                            && let PromptKind::NewTab { kind } = &mut prompt.kind
+                        {
+                            *kind = if *index == 1 {
+                                NewTabKind::Chat
+                            } else {
+                                NewTabKind::Terminal
+                            };
+                            cx.notify();
+                        }
+                    }))
+            }))
             .children(error.map(|error| Label::new(error).text_xs().text_color(danger)))
             .child(
                 h_flex()
@@ -25172,7 +25504,7 @@ fn settings_view(
     }
     let mut chat_options = vec![(
         SharedString::from("auto"),
-        SharedString::from(tr("自动选择首个已安装的对话 Agent")),
+        SharedString::from(tr("默认")),
     )];
     chat_options.extend(agent_views.iter().filter_map(|entry| {
         let definition = &entry.view.agent.definition;
@@ -25693,6 +26025,18 @@ fn settings_view(
                         app.clone(),
                         "prev_tab",
                         tr("上一个标签页"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "find_files",
+                        tr("快速打开文件"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "search_workspace",
+                        tr("搜索工作区内容"),
                         recording.as_deref(),
                     ),
                     shortcut_item(
@@ -26398,3 +26742,6 @@ fn terminal_font_options() -> Vec<(SharedString, SharedString)> {
         })
         .collect()
 }
+
+#[cfg(test)]
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/search-capture.rs"));

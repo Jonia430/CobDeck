@@ -10,4 +10,8 @@ rust-version.workspace = true
 cob-brand.workspace = true
 cob-fs.workspace = true
 regex.workspace = true
+regex-syntax.workspace = true
 ignore.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

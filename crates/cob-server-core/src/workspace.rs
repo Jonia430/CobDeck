@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use cob_fs::LocalFs;
+use cob_search::SearchIndex;
 use cob_server_protocol::{
     CloseWorkspaceParams, CloseWorkspaceResult, CreateFileParams, DeleteFileParams,
     DownloadBeginParams, DownloadCancelParams, DownloadChunkParams, DownloadEventState,
@@ -581,7 +582,7 @@ impl Core {
             .lock_inner()
             .workspaces
             .iter()
-            .map(|w| (w.id.clone(), w.fs.0.clone()))
+            .map(|w| (w.id.clone(), w.fs.local.clone()))
             .collect();
         self.lock_transfers()
             .restore(dir.join("transfers"), self.transfer_idle_timeout, &roots)?;
@@ -1107,7 +1108,9 @@ impl Core {
                 let params: WriteFileParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
+                    let changed = [params.path.clone()];
                     let result = files::write(&workspace.id, &workspace.fs, params)?;
+                    workspace.fs.invalidate_search(&changed);
                     workspace.state.invalidate_git_status();
                     Ok(result)
                 })?;
@@ -1117,7 +1120,9 @@ impl Core {
                 let params: CreateFileParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
+                    let changed = [params.path.clone()];
                     let result = files::create(&workspace.id, &workspace.fs, params)?;
+                    workspace.fs.invalidate_search(&changed);
                     workspace.state.invalidate_git_status();
                     Ok(result)
                 })?;
@@ -1127,7 +1132,9 @@ impl Core {
                 let params: TransferFileParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
+                    let changed = [params.from.clone(), params.to.clone()];
                     let result = files::rename(&workspace.fs, params)?;
+                    workspace.fs.invalidate_search(&changed);
                     workspace.state.invalidate_git_status();
                     Ok(result)
                 })?;
@@ -1137,7 +1144,9 @@ impl Core {
                 let params: TransferFileParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
+                    let changed = [params.to.clone()];
                     let result = files::copy(&workspace.fs, params)?;
+                    workspace.fs.invalidate_search(&changed);
                     workspace.state.invalidate_git_status();
                     Ok(result)
                 })?;
@@ -1147,7 +1156,9 @@ impl Core {
                 let params: DeleteFileParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
+                    let changed = [params.path.clone()];
                     let result = files::delete(&workspace.fs, params)?;
+                    workspace.fs.invalidate_search(&changed);
                     workspace.state.invalidate_git_status();
                     Ok(result)
                 })?;
@@ -1157,7 +1168,9 @@ impl Core {
                 let params: RestoreTrashParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
+                    let changed = [params.path.clone()];
                     let result = files::restore_trash(&workspace.fs, params)?;
+                    workspace.fs.invalidate_search(&changed);
                     workspace.state.invalidate_git_status();
                     Ok(result)
                 })?;
@@ -1167,7 +1180,7 @@ impl Core {
                 let params: FilesSearchParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
-                    search::search(&workspace.id, &workspace.root, params, cancel)
+                    search::search(&workspace.id, &workspace.fs.search_index(), params, cancel)
                 })?;
                 to_value(&result)
             }
@@ -1175,7 +1188,7 @@ impl Core {
                 let params: FilesFindParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
-                    search::find(&workspace.id, &workspace.root, params, cancel)
+                    search::find(&workspace.id, &workspace.fs.search_index(), params, cancel)
                 })?;
                 to_value(&result)
             }
@@ -1490,6 +1503,7 @@ impl Core {
             .map_err(ProtocolError::from)?;
         let result = transfer::finish_upload(session).map_err(ProtocolError::from)?;
         workspace.state.invalidate_git_status();
+        workspace.fs.invalidate_search(std::slice::from_ref(&result.path));
         let event = UploadProgressEvent {
             workspace_id: result.workspace_id.clone(),
             upload_id: params.upload_id,
@@ -1763,6 +1777,7 @@ impl Core {
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let outcome = run(&workspace);
         if outcome.is_ok() {
+            workspace.fs.invalidate_search(&[]);
             // A successful mutation changes repository state immediately;
             // publish the event instead of waiting for the file watcher.
             let events = workspace.state.publish_git_change();
@@ -2207,22 +2222,47 @@ enum WatchMessage {
 /// Opening an external file should never start a watcher. Both hosts hold
 /// a separate subscription for the desired lifetime.
 #[derive(Clone)]
-pub struct NativeWorkspace(LocalFs);
+pub struct NativeWorkspace {
+    local: LocalFs,
+    // The watcher owns the index. An unwatched workspace must not reuse
+    // snapshots across searches (e.g. after hiding the local file dock).
+    search: Arc<Mutex<std::sync::Weak<SearchIndex>>>,
+}
 
 impl std::ops::Deref for NativeWorkspace {
     type Target = LocalFs;
     fn deref(&self) -> &LocalFs {
-        &self.0
+        &self.local
     }
 }
 
 impl NativeWorkspace {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, cob_fs::FsError> {
-        LocalFs::new(root).map(Self)
+        Ok(Self {
+            local: LocalFs::new(root)?,
+            search: Arc::default(),
+        })
     }
+
+    pub fn search_index(&self) -> Arc<SearchIndex> {
+        self.search.lock().unwrap_or_else(|p| p.into_inner()).upgrade()
+            .unwrap_or_else(|| Arc::new(SearchIndex::new(self.root())))
+    }
+
+    /// Publish known changes before returning a successful mutation. Empty
+    /// paths signal an unbounded change such as switching branches.
+    pub fn invalidate_search(&self, paths: &[String]) {
+        if let Some(index) = self.search.lock().unwrap_or_else(|p| p.into_inner()).upgrade() {
+            index.invalidate(paths, true, paths.is_empty());
+        }
+    }
+
     /// The sink runs on the coalescing worker, outside the notify callback.
     pub fn watch(&self, sink: impl FnMut(WatchBatch) + Send + 'static) -> Option<WorkspaceWatcher> {
-        start_watcher(self.root(), sink)
+        let index = Arc::new(SearchIndex::new(self.root()));
+        let watcher = start_watcher(self.root(), index.clone(), sink)?;
+        *self.search.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&index);
+        Some(watcher)
     }
 }
 
@@ -2242,11 +2282,27 @@ impl Drop for WorkspaceWatcher {
 
 fn start_watcher(
     root: &Path,
+    index: Arc<SearchIndex>,
     sink: impl FnMut(WatchBatch) + Send + 'static,
 ) -> Option<WorkspaceWatcher> {
     let (msg_tx, msg_rx) = mpsc::channel();
     let callback_tx = msg_tx.clone();
-    let mut watcher = match notify::recommended_watcher(move |result| {
+    let index_root = root.to_path_buf();
+    let mut watcher = match notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        // Invalidate before the 350 ms UI debounce, even during sustained writes.
+        match &result {
+            Ok(event) if event.need_rescan() => index.invalidate(&[], false, true),
+            Ok(event) if !matches!(event.kind, notify::EventKind::Access(_)) => {
+                let structural = !matches!(event.kind,
+                    notify::EventKind::Modify(notify::event::ModifyKind::Data(_)));
+                let paths: Vec<_> = event.paths.iter()
+                    .filter_map(|path| path.strip_prefix(&index_root).ok())
+                    .map(|path| path.to_string_lossy().replace('\\', "/")).collect();
+                index.invalidate(&paths, structural, paths.is_empty());
+            }
+            Err(_) => index.invalidate(&[], false, true),
+            _ => {}
+        }
         let _ = callback_tx.send(WatchMessage::Event(result));
     }) {
         Ok(watcher) => watcher,
@@ -2307,7 +2363,7 @@ fn run_watch_loop(
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WatchBatch {
     pub paths: Vec<String>,
     pub tree_paths: Vec<String>,
@@ -2766,6 +2822,47 @@ mod tests {
         assert!(core.close_workspace(&first.id));
         assert!(!core.close_workspace(&first.id));
         assert!(core.list_workspaces().is_empty());
+    }
+
+    #[test]
+    fn search_index_follows_workspace_writes_renames_and_external_edits() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("old.txt"), "alpha").unwrap();
+        let core = Core::new();
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let workspace = core.workspace(&info.id).unwrap();
+        let index = workspace.fs.search_index();
+        assert!(Arc::ptr_eq(&index, &workspace.fs.clone().search_index()));
+        let hits = |method: &str, query: &str| {
+            let result = core.call(method, &json!({
+                "workspace_id": info.id, "query": query,
+                "options": { "fuzzy": true, "limit": 1 }
+            })).unwrap();
+            assert_eq!(result["truncated"], false);
+            result["hits"].as_array().unwrap().clone()
+        };
+        assert_eq!(hits(METHOD_FILES_SEARCH, "alpha").len(), 1);
+        core.call(METHOD_FILES_WRITE, &json!({
+            "workspace_id": info.id, "path": "old.txt", "text": "bravo", "force": true
+        })).unwrap();
+        assert!(hits(METHOD_FILES_SEARCH, "alpha").is_empty());
+        assert_eq!(hits(METHOD_FILES_SEARCH, "bravo").len(), 1);
+        core.call(METHOD_FILES_RENAME, &json!({
+            "workspace_id": info.id, "from": "old.txt", "to": "SearchModel.rs"
+        })).unwrap();
+        assert!(hits(METHOD_FILES_FIND, "old.txt").is_empty());
+        assert_eq!(hits(METHOD_FILES_FIND, "smdl")[0]["path"], "SearchModel.rs");
+        assert_eq!(hits(METHOD_FILES_SEARCH, "bravo")[0]["path"], "SearchModel.rs");
+
+        let events = core.event_stream();
+        std::fs::write(dir.path().join("SearchModel.rs"), "delta").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hits(METHOD_FILES_SEARCH, "delta").is_empty() {
+            assert!(Instant::now() < deadline, "watcher did not invalidate cached text");
+            let _ = wait_for_events(&events, Duration::from_millis(100));
+        }
+        assert!(hits(METHOD_FILES_SEARCH, "bravo").is_empty());
     }
 
     #[test]

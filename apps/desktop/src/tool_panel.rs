@@ -39,7 +39,9 @@ use crate::prefs::Prefs;
 use crate::app::repository::{Intent, Section};
 use crate::backend::RepoCommand;
 use cob_server_protocol::{ConflictResolution, GitAction, GitIntegrationAction};
-use crate::search_model::{ContentFileRow, SearchMode, SearchQueryOptions, SearchToggle};
+use crate::search_model::{ContentFileRow, SearchMode, SearchQueryOptions};
+
+mod search;
 
 const GIT_GRAPH_HEIGHT: f32 = 180.0;
 
@@ -172,6 +174,7 @@ fn git_label_rank(label: char) -> u8 {
 
 #[derive(Clone)]
 pub(crate) struct SearchToolData {
+    pub width: f32,
     pub ws_id: String,
     pub input: Entity<InputState>,
     /// The query these rows belong to. The panel resets per-file folding when
@@ -181,11 +184,12 @@ pub(crate) struct SearchToolData {
     pub options: SearchQueryOptions,
     pub status: SharedString,
     pub searching: bool,
+    pub elapsed: Option<std::time::Duration>,
     pub error: Option<SharedString>,
     /// File-name matches, painted when `mode == Names`.
-    pub hits: Vec<FindHit>,
+    pub hits: Arc<Vec<FindHit>>,
     /// Grouped content matches, painted when `mode == Content`.
-    pub files: Vec<ContentFileRow>,
+    pub files: Arc<Vec<ContentFileRow>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1034,8 +1038,7 @@ pub struct ToolPanel {
     git_collapsed_dirs: HashSet<(bool, String)>,
     git_view_mode: GitViewMode,
     git_selected_file: Option<GitFileSelection>,
-    search_collapsed_files: HashSet<String>,
-    search_context: Option<(String, SearchMode, String)>,
+    search_list: search::SearchList,
 }
 
 impl ToolPanel {
@@ -1071,8 +1074,7 @@ impl ToolPanel {
             git_collapsed_dirs: HashSet::new(),
             git_view_mode: GitViewMode::default(),
             git_selected_file: None,
-            search_collapsed_files: HashSet::new(),
-            search_context: None,
+            search_list: search::SearchList::default(),
         }
     }
 
@@ -1082,11 +1084,7 @@ impl ToolPanel {
     }
 
     pub fn set_search(&mut self, data: SearchToolData, cx: &mut Context<Self>) {
-        let context = (data.ws_id.clone(), data.mode, data.query.clone());
-        if self.search_context.as_ref() != Some(&context) {
-            self.search_collapsed_files.clear();
-            self.search_context = Some(context);
-        }
+        self.search_list.update(self.search.as_ref(), &data);
         self.search = Some(data);
         cx.notify();
     }
@@ -1116,8 +1114,7 @@ impl ToolPanel {
         self.git = None;
         self.git_collapsed_dirs.clear();
         self.git_selected_file = None;
-        self.search_collapsed_files.clear();
-        self.search_context = None;
+        self.search_list = search::SearchList::default();
         if let Some(list) = &self.git_commits {
             list.update(cx, |list, cx| {
                 let delegate = list.delegate_mut();
@@ -1150,6 +1147,9 @@ impl ToolPanel {
         let searching = self.kind == ToolKind::Search;
         let showing_results = searching && self.search.as_ref()
             .is_some_and(|search| !search.input.read(cx).value().trim().is_empty());
+        let groups_folded = self.search_groups_folded();
+        let has_groups = showing_results && self.search.as_ref().is_some_and(|s| !s.files.is_empty());
+        let panel = cx.entity().downgrade();
         let menu = self.files_menu_context(data);
         let context = menu.clone();
         let search = self.owner.clone();
@@ -1191,10 +1191,14 @@ impl ToolPanel {
                 Button::new("files-collapse")
                     .ghost()
                     .small()
-                    .icon(IconName::ListCollapse)
-                    .tooltip(tr("全部折叠"))
-                    .disabled(showing_results || !data.rows.iter().any(|row| row.expanded))
+                    .icon(if groups_folded { IconName::ListTree } else { IconName::ListCollapse })
+                    .tooltip(if groups_folded { tr("全部展开") } else { tr("全部折叠") })
+                    .disabled(if showing_results { !has_groups } else { !data.rows.iter().any(|row| row.expanded) })
                     .on_click(move |_, window, cx| {
+                        if has_groups {
+                            let _ = panel.update(cx, |panel, cx| panel.toggle_search_groups(window, cx));
+                            return;
+                        }
                         let collapse = collapse.clone();
                         window.defer(cx, move |_, cx| {
                             let _ = collapse.update(cx, |app, cx| app.collapse_files(cx));
@@ -1213,7 +1217,7 @@ impl ToolPanel {
                             let _ = refresh.update(cx, |app, cx| {
                                 app.reload_files(window, cx);
                                 if showing_results {
-                                    app.run_search(cx);
+                                    app.refresh_search(cx);
                                 }
                             });
                         });
@@ -1492,363 +1496,6 @@ impl ToolPanel {
                         .vertical_scrollbar(&scroll_handle),
                 ),
             )
-            .into_any_element()
-    }
-
-    fn search_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(data) = &self.search else {
-            return div().size_full().into_any_element();
-        };
-        let muted = cx.theme().muted_foreground;
-        let accent = cx.theme().accent;
-        let danger = cx.theme().danger;
-        let weak = self.owner.clone();
-        let ws_id = data.ws_id.clone();
-        let input = data.input.clone();
-        let mode = data.mode;
-        let options = data.options;
-
-        let mode_button = |label: SharedString, target: SearchMode, id: &'static str| {
-            let weak = weak.clone();
-            let button = Button::new(id)
-                .xsmall()
-                .label(label)
-                .on_click(move |_, window, cx| {
-                    let weak = weak.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.set_search_mode(target, window, cx);
-                        });
-                    });
-                });
-            if mode == target {
-                button.primary()
-            } else {
-                button.ghost()
-            }
-        };
-
-        let option_button = |id: &'static str,
-                             icon: gpui_kit::assets::IconName,
-                             label: SharedString,
-                             active: bool,
-                             toggle: SearchToggle| {
-            let weak = weak.clone();
-            let button = Button::new(id)
-                .xsmall()
-                .icon(Icon::new(icon))
-                .tooltip(label.clone())
-                .accessibility_label(label)
-                .toggled(active);
-            let button = if active {
-                button.primary()
-            } else {
-                button.ghost()
-            };
-            button.on_click(move |_, window, cx| {
-                let weak = weak.clone();
-                window.defer(cx, move |_, cx| {
-                    let _ = weak.update(cx, |this, cx| this.toggle_search_option(toggle, cx));
-                });
-            })
-        };
-
-        let mut results = v_flex()
-            .id("v1-search-hits")
-            .flex_1()
-            .min_h_0()
-            .gap_1()
-            .overflow_y_scrollbar();
-
-        match mode {
-            SearchMode::Names => {
-                results = results.children(data.hits.iter().enumerate().map(|(ix, hit)| {
-                    let weak = weak.clone();
-                    let ws_id = ws_id.clone();
-                    let path = hit.path.clone();
-                    let name = hit.name.clone();
-                    let folder = hit.path.rsplit_once('/').map(|(f, _)| f.to_string());
-                    v_flex()
-                        .id(("v1-hit", ix))
-                        .px_2()
-                        .py_1()
-                        .gap_0p5()
-                        .rounded_md()
-                        .hover(move |this| this.bg(accent))
-                        .cursor_pointer()
-                        .child(
-                            Label::new(folder.unwrap_or_default())
-                                .text_xs()
-                                .text_color(muted),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(Icon::new(gpui_kit::assets::IconName::FileCode).xsmall())
-                                .child(Label::new(name).text_sm()),
-                        )
-                        .on_click(move |_, window, cx| {
-                            let ws_id = ws_id.clone();
-                            let path = path.clone();
-                            let weak = weak.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.open_file(&ws_id, &path, window, cx);
-                                });
-                            });
-                        })
-                }));
-            }
-            SearchMode::Content => {
-                for (file_ix, file) in data.files.iter().enumerate() {
-                    let weak = weak.clone();
-                    let ws_id = ws_id.clone();
-                    let path = file.path.clone();
-                    let name = file.name().to_string();
-                    let folder = file.folder().to_string();
-                    let count = file.hits.len();
-                    let collapsed = self.search_collapsed_files.contains(&file.path);
-                    results = results.child(
-                        v_flex()
-                            .id(("v1-search-file", file_ix))
-                            .px_2()
-                            .pt_2()
-                            .gap_0p5()
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "v1-search-file-toggle-{file_ix}"
-                                                    )))
-                                                    .w(px(14.0))
-                                                    .h(px(16.0))
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .child(
-                                                        Icon::new(if collapsed {
-                                                            gpui_kit::assets::IconName::ChevronRight
-                                                        } else {
-                                                            gpui_kit::assets::IconName::ChevronDown
-                                                        })
-                                                        .xsmall(),
-                                                    )
-                                                    .on_click(cx.listener({
-                                                        let path = file.path.clone();
-                                                        move |this, _, _, cx| {
-                                                            if !this
-                                                                .search_collapsed_files
-                                                                .remove(&path)
-                                                            {
-                                                                this.search_collapsed_files
-                                                                    .insert(path.clone());
-                                                            }
-                                                            cx.stop_propagation();
-                                                            cx.notify();
-                                                        }
-                                                    })),
-                                            )
-                                            .child(
-                                                Label::new(if folder.is_empty() {
-                                                    name.clone()
-                                                } else {
-                                                    format!("{folder}/{name}")
-                                                })
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis(),
-                                            ),
-                                    )
-                                    .children((!collapsed).then(|| {
-                                        Label::new(tr_args(
-                                            "{count} 个匹配",
-                                            &[("count", count.to_string())],
-                                        ))
-                                        .pl(px(16.0))
-                                        .text_xs()
-                                        .text_color(muted)
-                                    })),
-                            )
-                            .on_click({
-                                // The rows below still need `weak` and
-                                // `ws_id` for their own handlers, so the
-                                // click closure captures copies.
-                                let weak = weak.clone();
-                                let ws_id = ws_id.clone();
-                                let path = path.clone();
-                                move |_, window, cx| {
-                                    let ws_id = ws_id.clone();
-                                    let path = path.clone();
-                                    let weak = weak.clone();
-                                    window.defer(cx, move |window, cx| {
-                                        let _ = weak.update(cx, |this, cx| {
-                                            this.open_file(&ws_id, &path, window, cx);
-                                        });
-                                    });
-                                }
-                            }),
-                    );
-                    let rows: Vec<_> = file
-                        .hits
-                        .iter()
-                        .enumerate()
-                        .map(|(hit_ix, hit)| {
-                            let weak = weak.clone();
-                            let ws_id = ws_id.clone();
-                            let path = file.path.clone();
-                            let preview = hit.preview.clone();
-                            let line = hit.line;
-                            h_flex()
-                                .id(("v1-search-hit", file_ix * 1000 + hit_ix))
-                                .px_2()
-                                .py_0p5()
-                                .gap_2()
-                                .items_center()
-                                .rounded_md()
-                                .hover(move |this| this.bg(accent))
-                                .cursor_pointer()
-                                .child(Label::new(line.to_string()).text_xs().text_color(muted))
-                                .child(
-                                    Label::new(preview)
-                                        .text_xs()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis(),
-                                )
-                                .on_click(move |_, window, cx| {
-                                    let ws_id = ws_id.clone();
-                                    let path = path.clone();
-                                    let weak = weak.clone();
-                                    window.defer(cx, move |window, cx| {
-                                        let _ = weak.update(cx, |this, cx| {
-                                            this.open_file_at(
-                                                &ws_id,
-                                                &path,
-                                                Some(line),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    });
-                                })
-                                .into_any_element()
-                        })
-                        .collect();
-                    if !collapsed {
-                        results = results.child(v_flex().gap_0p5().children(rows));
-                    }
-                }
-            }
-        }
-
-        v_flex()
-            .size_full()
-            .p_3()
-            .gap_2()
-            .child(Input::new(&input))
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_1()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(mode_button(
-                                SearchMode::Names.label().into(),
-                                SearchMode::Names,
-                                "v1-search-mode-names",
-                            ))
-                            .child(mode_button(
-                                SearchMode::Content.label().into(),
-                                SearchMode::Content,
-                                "v1-search-mode-content",
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_0p5()
-                            .items_center()
-                            .child(option_button(
-                                "v1-search-option-case",
-                                gpui_kit::assets::IconName::CaseSensitive,
-                                tr("区分大小写").into(),
-                                options.case_sensitive,
-                                SearchToggle::CaseSensitive,
-                            ))
-                            .child(option_button(
-                                "v1-search-option-word",
-                                gpui_kit::assets::IconName::WholeWord,
-                                tr("全字匹配").into(),
-                                options.whole_word,
-                                SearchToggle::WholeWord,
-                            ))
-                            .child(option_button(
-                                "v1-search-option-regex",
-                                gpui_kit::assets::IconName::Regex,
-                                tr("使用正则表达式").into(),
-                                options.regex,
-                                SearchToggle::Regex,
-                            )),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Label::new(data.status.clone())
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(muted),
-                    )
-                    .children(data.searching.then(|| {
-                        let weak = weak.clone();
-                        Button::new("v1-search-cancel")
-                            .xsmall()
-                            .label(tr("取消"))
-                            .on_click(move |_, window, cx| {
-                                let weak = weak.clone();
-                                window.defer(cx, move |_, cx| {
-                                    let _ = weak.update(cx, |this, cx| {
-                                        this.cancel_search_now(cx);
-                                    });
-                                });
-                            })
-                    })),
-            )
-            .children(
-                data.error
-                    .as_ref()
-                    .map(|error| Label::new(error.clone()).text_xs().text_color(danger)),
-            )
-            .child(if data.input.read(cx).value().trim().is_empty() {
-                div().flex_1().min_h_0().child(self.files_panel(cx)).into_any_element()
-            } else {
-                results.into_any_element()
-            })
             .into_any_element()
     }
 

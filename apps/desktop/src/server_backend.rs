@@ -5,13 +5,8 @@
 //! translates between the desktop `cob-fs`/`cob-search` models and the
 //! protocol DTOs and returns results through [`FsReply`].
 //!
-//! Search cancellation is client-side only: the desktop protocol client has
-//! no public per-request cancel call, and the server runs `files.search` /
-//! `files.find` synchronously without observing protocol `Cancel`. A cancelled
-//! search therefore stops waiting immediately, but the server-side walk keeps
-//! running until it finishes or its own `timeout_ms` expires; its late reply
-//! is discarded. The desktop `timeout` argument is written into
-//! `options.timeout_ms` before the request, matching the local backend.
+//! Search runs on the workspace host. Superseded requests send protocol
+//! Cancel with their own id, leaving the SSH connection available for other RPCs.
 //!
 //! Git write wrappers send the existing `git.*` mutation RPCs through the
 //! same request/error channel. They always send `idempotency_key: None` (the
@@ -43,7 +38,6 @@ use cob_fs::{
 };
 use cob_git::CommitOptions;
 use cob_search::SearchOptions;
-use cob_search::plan::RemoteContentHit;
 use cob_server_bootstrap::{BootstrapError, ServerInstall, open_stdio_stream_with_ttl};
 use cob_server_client::{Client, ClientError, ClientIdentity, EventView};
 use cob_server_protocol::{
@@ -51,7 +45,7 @@ use cob_server_protocol::{
     DownloadBeginResult, ErrorCode, EventsSinceParams, EventsSinceResult,
     FileBytes as ProtocolFileBytes, FileContent as ProtocolFileContent,
     FileEntry as ProtocolFileEntry, FileFindHit, FileKind, FileListing, FilePathParams,
-    FileSearchHit, FileWriteResult, FilesFindParams, FilesFindResult, FilesSearchParams,
+    FileWriteResult, FilesFindParams, FilesFindResult, FilesSearchParams,
     FilesSearchResult, GitBranchDeleteParams, GitBranchParams, GitBranchesParams,
     GitBranchesResult, GitCommitParams, GitCommitResult, GitDiffParams, GitDiffResult,
     GitDiscardParams, GitLogParams, GitLogResult, GitPathsParams, GitPushParams, GitShowParams,
@@ -390,8 +384,7 @@ impl ServerFs {
     /// Covers the same outcome flags as the local backend: a cancelled
     /// search returns an empty result, a client-side RPC timeout returns an
     /// empty result with `timed_out` set, and a server-returned `timed_out` /
-    /// `truncated` flag is preserved. As noted in the module docs, cancel
-    /// stops the wait but cannot abort the server-side walk.
+    /// `truncated` flag is preserved.
     pub(crate) fn find_names(
         &self,
         query: &str,
@@ -414,13 +407,14 @@ impl ServerFs {
                 query: query.clone(),
                 options,
             };
-            let request = request_typed_with_timeout::<_, FilesFindResult>(
+            let request = search_request::<_, FilesFindResult>(
                 &backend.client,
                 METHOD_FILES_FIND,
                 &params,
                 timeout,
+                cancel.as_ref(),
             );
-            match wait_for_request(request, cancel.as_ref()).await {
+            match request.await {
                 None => Ok(NameSearchResult::default()),
                 Some(Ok(result)) => Ok(name_search_result_from_protocol(result)),
                 Some(Err(ClientError::Timeout)) => Ok(NameSearchResult {
@@ -434,11 +428,7 @@ impl ServerFs {
 
     /// Content search through the server's `files.search` RPC.
     ///
-    /// Hits are grouped into the same [`ContentFileRow`] model as the remote
-    /// grep backend, keeping first-seen file order and each file's line order.
-    /// Cancellation and timeout semantics match [`Self::find_names`].
-    ///
-    /// [`ContentFileRow`]: crate::search_model::ContentFileRow
+    /// Preserve first-seen file order and exact occurrence ranges.
     pub(crate) fn search_content(
         &self,
         query: &str,
@@ -461,13 +451,14 @@ impl ServerFs {
                 query: query.clone(),
                 options,
             };
-            let request = request_typed_with_timeout::<_, FilesSearchResult>(
+            let request = search_request::<_, FilesSearchResult>(
                 &backend.client,
                 METHOD_FILES_SEARCH,
                 &params,
                 timeout,
+                cancel.as_ref(),
             );
-            match wait_for_request(request, cancel.as_ref()).await {
+            match request.await {
                 None => Ok(RemoteContentResult::default()),
                 Some(Ok(result)) => Ok(remote_content_result_from_protocol(result)),
                 Some(Err(ClientError::Timeout)) => Ok(RemoteContentResult {
@@ -1284,49 +1275,47 @@ where
     FsReply::Pending(rx)
 }
 
-/// Send one typed RPC with an explicit client deadline. A timeout sends the
-/// protocol `Cancel` message through the client, but server search handlers
-/// are synchronous and do not observe it.
-async fn request_typed_with_timeout<P: Serialize, R: DeserializeOwned>(
+/// Allow time for the final response over SSH after the host hits its scan
+/// budget. The host can then return useful partial results with timed_out.
+async fn search_request<P: Serialize, R: DeserializeOwned>(
     client: &Client,
     method: &str,
     params: &P,
     timeout: Duration,
-) -> Result<R, ClientError> {
-    let params = serde_json::to_value(params)
-        .map_err(|error| ClientError::Malformed(format!("invalid {method} params: {error}")))?;
-    let value = client.request_with_timeout(method, params, timeout).await?;
-    serde_json::from_value(value)
-        .map_err(|error| ClientError::Malformed(format!("invalid {method} result: {error}")))
+    cancel: Option<&Cancellation>,
+) -> Option<Result<R, ClientError>> {
+    let params = match serde_json::to_value(params) {
+        Ok(params) => params,
+        Err(error) => return Some(Err(ClientError::Malformed(format!("invalid {method} params: {error}")))),
+    };
+    let deadline = timeout.saturating_add((timeout / 5).min(Duration::from_secs(2)));
+    let value = match client.request_cancellable(method, params, deadline, cancellation(cancel)).await {
+        Ok(value) => value?,
+        Err(error) => return Some(Err(error)),
+    };
+    Some(serde_json::from_value(value)
+        .map_err(|error| ClientError::Malformed(format!("invalid {method} result: {error}"))))
 }
 
-/// Await `future` while polling the cooperative cancellation token; returns
-/// `None` as soon as the token is cancelled. The client protocol has no
-/// public per-request cancel call, so dropping the future only stops the local
-/// wait.
+async fn cancellation(cancel: Option<&Cancellation>) {
+    let Some(token) = cancel else { return std::future::pending().await };
+    while !token.is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Transfers have a separate session-level cancellation protocol.
 async fn wait_for_request<F: std::future::Future>(
     future: F,
     cancel: Option<&Cancellation>,
 ) -> Option<F::Output> {
-    tokio::pin!(future);
-    let Some(cancel) = cancel else {
-        return Some(future.await);
-    };
-    if cancel.is_cancelled() {
+    if cancel.is_some_and(Cancellation::is_cancelled) {
         return None;
     }
-    let mut poll = tokio::time::interval(Duration::from_millis(10));
-    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            biased;
-            output = &mut future => return Some(output),
-            _ = poll.tick() => {
-                if cancel.is_cancelled() {
-                    return None;
-                }
-            }
-        }
+    tokio::select! {
+        biased;
+        output = future => Some(output),
+        _ = cancellation(cancel) => None,
     }
 }
 
@@ -1336,6 +1325,8 @@ fn timeout_millis(timeout: Duration) -> u64 {
 
 fn search_options_to_protocol(options: SearchOptions) -> SearchOptionsParams {
     SearchOptionsParams {
+        fuzzy: options.fuzzy,
+        refresh_index: options.refresh_index,
         case_sensitive: options.case_sensitive,
         regex: options.regex,
         whole_word: options.whole_word,
@@ -1371,19 +1362,8 @@ fn name_search_result_from_protocol(result: FilesFindResult) -> NameSearchResult
 }
 
 fn remote_content_result_from_protocol(result: FilesSearchResult) -> RemoteContentResult {
-    let hits: Vec<RemoteContentHit> = result
-        .hits
-        .into_iter()
-        .map(|hit: FileSearchHit| RemoteContentHit {
-            path: hit.path,
-            line: hit.line,
-            preview: hit.preview,
-            context_before: hit.context_before,
-            context_after: hit.context_after,
-        })
-        .collect();
     RemoteContentResult {
-        files: group_remote_hits(&hits),
+        files: group_remote_hits(result.hits),
         truncated: result.truncated,
         timed_out: result.timed_out,
     }
@@ -1618,6 +1598,7 @@ fn parse_conflict_details(message: &str) -> Option<(String, u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    use cob_server_protocol::FileSearchHit;
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -3477,6 +3458,8 @@ mod tests {
 
     fn sample_search_options() -> SearchOptions {
         SearchOptions {
+            fuzzy: true,
+            refresh_index: true,
             case_sensitive: true,
             regex: true,
             whole_word: true,
@@ -3496,6 +3479,8 @@ mod tests {
 
     fn expected_search_options() -> SearchOptionsParams {
         SearchOptionsParams {
+            fuzzy: true,
+            refresh_index: true,
             case_sensitive: true,
             regex: true,
             whole_word: true,
@@ -3568,6 +3553,8 @@ mod tests {
         assert_eq!(result.files[0].hits.len(), 2);
         assert_eq!(result.files[0].hits[0].line, 1);
         assert_eq!(result.files[0].hits[0].preview, "alpha needle");
+        assert_eq!(result.files[0].hits[0].location().range, 6..12);
+        assert_eq!(result.files[0].hits[0].location().matched, "needle");
         assert_eq!(result.files[0].hits[1].line, 7);
         assert_eq!(result.files[0].hits[1].preview, "second needle");
         assert_eq!(result.files[1].path, "src/b.rs");

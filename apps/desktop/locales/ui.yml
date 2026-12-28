@@ -925,9 +925,6 @@ _version: 2
 "新建目录":
   en: "New folder"
   zh-CN: "新建目录"
-"新建终端标签页":
-  en: "New terminal tab"
-  zh-CN: "新建终端标签页"
 "新建终端":
   en: "New Terminal"
   zh-CN: "新建终端"
@@ -961,9 +958,9 @@ _version: 2
 "标签名称":
   en: "Tab name"
   zh-CN: "标签名称"
-"新建终端（Ctrl+Shift+T）":
-  en: "New terminal (Ctrl+Shift+T)"
-  zh-CN: "新建终端（Ctrl+Shift+T）"
+"新建标签页（Ctrl+Shift+T）":
+  en: "New tab (Ctrl+Shift+T)"
+  zh-CN: "新建标签页（Ctrl+Shift+T）"
 "新的名称":
   en: "New name"
   zh-CN: "新的名称"
@@ -1204,6 +1201,9 @@ _version: 2
 "终端":
   en: "Terminal"
   zh-CN: "终端"
+"聊天":
+  en: "Chat"
+  zh-CN: "聊天"
 "终端字体":
   en: "Terminal font"
   zh-CN: "终端字体"
@@ -1999,12 +1999,9 @@ _version: 2
 "在右侧新建对话":
   en: "New chat on the right"
   zh-CN: "在右侧新建对话"
-"在终端中打开对话副本":
-  en: "Open a copy of this conversation in a terminal"
-  zh-CN: "在终端中打开对话副本"
-"在右侧启动新的 Agent 终端":
-  en: "Start a new agent terminal on the right"
-  zh-CN: "在右侧启动新的 Agent 终端"
+"在右侧新建终端":
+  en: "New terminal on the right"
+  zh-CN: "在右侧新建终端"
 "默认模型":
   en: "Default model"
   zh-CN: "默认模型"
@@ -2293,9 +2290,9 @@ _version: 2
 "更改块操作":
   en: "Hunk actions"
   zh-CN: "更改块操作"
-"自动选择首个已安装的对话 Agent":
-  en: "First installed chat agent"
-  zh-CN: "自动选择首个已安装的对话 Agent"
+"默认":
+  en: "Default"
+  zh-CN: "默认"
 "默认对话 Agent":
   en: "Default chat agent"
   zh-CN: "默认对话 Agent"
@@ -2329,3 +2326,30 @@ _version: 2
 "关闭搜索":
   en: "Close search"
   zh-CN: "关闭搜索"
+"快速打开文件":
+  en: "Quick open file"
+  zh-CN: "快速打开文件"
+"搜索工作区内容":
+  en: "Search workspace contents"
+  zh-CN: "搜索工作区内容"
+"模糊匹配文件名":
+  en: "Fuzzy file name matching"
+  zh-CN: "模糊匹配文件名"
+"没有找到匹配项":
+  en: "No matches found"
+  zh-CN: "没有找到匹配项"
+"试试更短的关键词或调整匹配选项":
+  en: "Try a shorter term or change the match options."
+  zh-CN: "试试更短的关键词或调整匹配选项"
+"{count} 个文件":
+  en: "{count} files"
+  zh-CN: "{count} 个文件"
+"全部展开":
+  en: "Expand all"
+  zh-CN: "全部展开"
+"↑↓ 选择  ·  Enter 打开":
+  en: "↑↓ Select  ·  Enter Open"
+  zh-CN: "↑↓ 选择  ·  Enter 打开"
+"正则表达式无效 · {reason}":
+  en: "Invalid regex · {reason}"
+  zh-CN: "正则表达式无效 · {reason}"

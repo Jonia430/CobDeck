@@ -329,6 +329,21 @@ impl Client {
         params: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, ClientError> {
+        self.request_cancellable(method, params, timeout, std::future::pending())
+            .await?
+            .ok_or(ClientError::Closed)
+    }
+
+    /// Cancel one in-flight request without closing the shared transport.
+    /// Complete the request frame before racing the reply against cancellation:
+    /// dropping a partially written frame would also corrupt unrelated RPCs.
+    pub async fn request_cancellable(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        cancelled: impl std::future::Future<Output = ()>,
+    ) -> Result<Option<serde_json::Value>, ClientError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(ClientError::Closed);
         }
@@ -344,16 +359,20 @@ impl Client {
             self.shared.pending.lock().await.remove(&id);
             return Err(error);
         }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(RequestError::Protocol(error)))) => Err(ClientError::Protocol(error)),
-            Ok(Ok(Err(RequestError::Closed))) | Ok(Err(_)) => Err(ClientError::Closed),
-            Err(_) => {
-                self.shared.pending.lock().await.remove(&id);
-                let _ = self.shared.send(&ClientMessage::Cancel { id }).await;
-                Err(ClientError::Timeout)
-            }
+        let result = tokio::select! {
+            biased;
+            reply = rx => return match reply {
+                Ok(Ok(value)) => Ok(Some(value)),
+                Ok(Err(RequestError::Protocol(error))) => Err(ClientError::Protocol(error)),
+                Ok(Err(RequestError::Closed)) | Err(_) => Err(ClientError::Closed),
+            },
+            _ = cancelled => Ok(None),
+            _ = tokio::time::sleep(timeout) => Err(ClientError::Timeout),
+        };
+        if self.shared.pending.lock().await.remove(&id).is_some() {
+            let _ = self.shared.send(&ClientMessage::Cancel { id }).await;
         }
+        result
     }
 
     /// Send one typed RPC request and decode its typed result.
@@ -1354,6 +1373,27 @@ mod tests {
             .await
             .unwrap();
         (client, server)
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_search_sends_its_id_and_keeps_the_stream_usable() {
+        let (sent, received) = oneshot::channel();
+        let (client, server) = scripted_client(move |mut server| async move {
+            let (id, _) = server.expect_request("files.search").await;
+            sent.send(()).unwrap();
+            assert!(matches!(server.read_client_message().await,
+                ClientMessage::Cancel { id: cancelled } if cancelled == id));
+            server.reply_ok(id, &"late").await;
+            let (next, _) = server.expect_request("files.find").await;
+            server.reply_ok(next, &"current").await;
+        }).await;
+        let result = client.request_cancellable(
+            "files.search", Value::Null, Duration::from_secs(2), async { received.await.unwrap() }
+        ).await.unwrap();
+        assert!(result.is_none());
+        assert!(client.shared.pending.lock().await.is_empty());
+        assert_eq!(client.request("files.find", Value::Null).await.unwrap(), "current");
+        server.await.unwrap();
     }
 
     fn download_status_result(

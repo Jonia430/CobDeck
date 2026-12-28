@@ -2,7 +2,7 @@ use super::*;
 use cob_server_protocol::ChatRecord;
 
 impl DeckApp {
-    pub(super) fn new_chat(&mut self, split:Option<(&str,&str)>, window:&mut Window,cx:&mut Context<Self>)->Option<Entity<ChatPane>> {
+    pub(super) fn new_chat(&mut self, split:Option<(&str,&str)>, title:Option<String>, window:&mut Window,cx:&mut Context<Self>)->Option<Entity<ChatPane>> {
         let Some(backend)=self.current_space().and_then(Space::backend).cloned() else {
             window.push_notification(Notification::info(tr("请先连接工作区")),cx);
             return None;
@@ -24,7 +24,11 @@ impl DeckApp {
             if !space.layout.split_pane(tab,source,SplitDirection::Row,id,pane.clone(),0.5) {return None;}
             space.layout.set_active_pane(tab,&pane);
         } else {
-            let tab=TabLayout::new(id,tr("Agent 对话"),pane.clone());
+            let title = title
+                .map(|title| title.trim().to_string())
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| tr("Agent 对话"));
+            let tab=TabLayout::new(id,title,pane.clone());
             space.insert_tab_after_same_kind(tab,PaneKindTag::Chat);
         }
         let chat=Self::install_chat(space,&ws,pane,backend,None,window,cx);
@@ -104,7 +108,10 @@ impl DeckApp {
                     _ if ws != this.active_ws => {}
                     ChatPaneEvent::Close => this.close_pane(&pane, window, cx),
                     ChatPaneEvent::Split => {
-                        this.new_chat(Some((&tab, &pane)), window, cx);
+                        this.new_chat(Some((&tab, &pane)), None, window, cx);
+                    }
+                    ChatPaneEvent::NewTerminal => {
+                        this.split_pane(&tab, &pane, SplitDirection::Row, false, window, cx);
                     }
                     ChatPaneEvent::Terminal { title, command } => {
                         // Only target the pane created for this click. A failed split

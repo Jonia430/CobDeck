@@ -96,18 +96,13 @@ impl ChatPane {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatPaneEvent::Split))),
             )
             .child(
-                Button::new("chat-cli")
+                Button::new("chat-new-terminal")
                     .xsmall()
                     .ghost()
                     .icon(IconName::SquareTerminal)
-                    .label("CLI")
-                    .disabled(!self.available())
-                    .tooltip(if self.fork_id().is_some() {
-                        tr("在终端中打开对话副本")
-                    } else {
-                        tr("在右侧启动新的 Agent 终端")
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.launch_terminal(cx))),
+                    .label(tr("终端"))
+                    .tooltip(tr("在右侧新建终端"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatPaneEvent::NewTerminal))),
             )
             .children(
                 self.zoom

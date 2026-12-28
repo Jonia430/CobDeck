@@ -5,11 +5,10 @@
 //! `cob_search::SearchOptions`; results use workspace-relative `/` paths and
 //! byte offsets valid for the text returned by `files.read`.
 
-use std::path::Path;
 use std::sync::Mutex;
 
 use cob_fs::{Cancellation, EntryKind};
-use cob_search::{SearchError, SearchOptions};
+use cob_search::{SearchError, SearchIndex, SearchOptions};
 use cob_server_protocol::{
     FileFindHit, FileKind, FileSearchHit, FilesFindParams, FilesFindResult, FilesSearchParams,
     FilesSearchResult, SearchOptionsParams,
@@ -27,13 +26,13 @@ pub(crate) type CancelSignal = Mutex<(bool, Option<Box<dyn FnOnce() + Send>>)>;
 
 pub(crate) fn search(
     workspace_id: &str,
-    root: &Path,
+    index: &SearchIndex,
     params: FilesSearchParams,
     cancel: Option<&CancelSignal>,
 ) -> Result<FilesSearchResult, CoreError> {
     run_cancellable(cancel, |token| {
         let options = search_options(params.options);
-        let response = cob_search::search_cancellable(root, &params.query, &options, token)
+        let response = index.search(&params.query, &options, token)
             .map_err(search_error)?;
         if token.is_some_and(Cancellation::is_cancelled) {
             return Err(cancelled_error());
@@ -67,26 +66,19 @@ pub(crate) fn search(
 
 pub(crate) fn find(
     workspace_id: &str,
-    root: &Path,
+    index: &SearchIndex,
     params: FilesFindParams,
     cancel: Option<&CancelSignal>,
 ) -> Result<FilesFindResult, CoreError> {
     run_cancellable(cancel, |token| {
-        let requested_limit = if params.options.limit == 0 {
-            200
-        } else {
-            params.options.limit.min(200)
-        };
         let options = search_options(params.options);
-        let hits = cob_search::find_files_cancellable(root, &params.query, &options, token)
-            .map_err(search_error)?;
+        let response = index.find(&params.query, &options, token).map_err(search_error)?;
         if token.is_some_and(Cancellation::is_cancelled) {
             return Err(cancelled_error());
         }
-        let truncated = hits.len() >= requested_limit;
         Ok(FilesFindResult {
             workspace_id: workspace_id.to_string(),
-            hits: hits
+            hits: response.hits
                 .into_iter()
                 .map(|hit| FileFindHit {
                     path: hit.path,
@@ -95,8 +87,8 @@ pub(crate) fn find(
                     score: hit.score,
                 })
                 .collect(),
-            truncated,
-            timed_out: false,
+            truncated: response.truncated,
+            timed_out: response.timed_out,
         })
     })
 }
@@ -150,6 +142,8 @@ fn cancelled_error() -> CoreError {
 
 fn search_options(options: SearchOptionsParams) -> SearchOptions {
     SearchOptions {
+        fuzzy: options.fuzzy,
+        refresh_index: options.refresh_index,
         case_sensitive: options.case_sensitive,
         regex: options.regex,
         whole_word: options.whole_word,
@@ -193,9 +187,8 @@ fn file_kind(kind: EntryKind) -> FileKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
-    fn temp_tree() -> (tempfile::TempDir, PathBuf) {
+    fn temp_tree() -> (tempfile::TempDir, SearchIndex) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -206,7 +199,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("README.md"), "Hello World\nHELLO again\n").unwrap();
         std::fs::write(root.join(".hidden.txt"), "hello hidden\n").unwrap();
-        (dir, root)
+        (dir, SearchIndex::new(root))
     }
 
     fn search_params(query: &str, options: SearchOptionsParams) -> FilesSearchParams {

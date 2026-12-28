@@ -7,6 +7,7 @@
 //! rules stay unit-testable.
 
 use cob_server_client::EventView;
+use cob_server_core::WatchBatch;
 use cob_server_protocol::{
     EventsLaggedPayload, EventsSinceResult, FilesChangedPayload, GitChangedPayload,
     TOPIC_EVENTS_LAGGED, TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED,
@@ -52,18 +53,24 @@ pub(crate) fn guard_is_current(
 /// Refresh work a server event asks the shell to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ServerEventAction {
-    /// Reload the loaded directories affected by `tree_paths` (or every
-    /// loaded directory on `overflow`), then refresh Git when the batch may
-    /// have changed repository state.
-    Files {
-        tree_paths: Vec<String>,
-        overflow: bool,
-        git_changed: bool,
-    },
+    /// Keep content edits as well as tree changes so a live search updates.
+    Files(WatchBatch),
     /// Refresh the GIT panel.
     Git,
     /// Rebuild the FILES tree and Git panel after a replay reset.
     ReloadAll,
+}
+
+fn files_refresh(payload: FilesChangedPayload) -> Option<ServerEventAction> {
+    if payload.paths.is_empty() && payload.tree_paths.is_empty() && !payload.overflow && !payload.git_changed {
+        return None;
+    }
+    Some(ServerEventAction::Files(WatchBatch {
+        paths: payload.paths,
+        tree_paths: payload.tree_paths,
+        overflow: payload.overflow,
+        git_changed: payload.git_changed,
+    }))
 }
 
 /// Decision for one live pushed event.
@@ -178,13 +185,7 @@ impl ServerEventCursor {
                         return self.reset_backfill(next_seq, result.generation);
                     }
                     generation = generation.max(payload.generation);
-                    if !payload.tree_paths.is_empty() || payload.overflow || payload.git_changed {
-                        actions.push(ServerEventAction::Files {
-                            tree_paths: payload.tree_paths,
-                            overflow: payload.overflow,
-                            git_changed: payload.git_changed,
-                        });
-                    }
+                    actions.extend(files_refresh(payload));
                 }
                 TOPIC_GIT_CHANGED => {
                     let Ok(payload) =
@@ -224,14 +225,7 @@ impl ServerEventCursor {
         }
         self.last_seq = seq;
         self.generation = self.generation.max(payload.generation);
-        if payload.tree_paths.is_empty() && !payload.overflow && !payload.git_changed {
-            return None;
-        }
-        Some(ServerEventAction::Files {
-            tree_paths: payload.tree_paths,
-            overflow: payload.overflow,
-            git_changed: payload.git_changed,
-        })
+        files_refresh(payload)
     }
 
     fn apply_git(&mut self, seq: u64, payload: &Value) -> bool {
@@ -351,14 +345,28 @@ mod tests {
         ));
         assert_eq!(
             decision,
-            EventDecision::Apply(ServerEventAction::Files {
+            EventDecision::Apply(ServerEventAction::Files(cob_server_core::WatchBatch {
+                paths: vec!["src/new.rs".into()],
                 tree_paths: vec!["src/new.rs".into()],
                 overflow: false,
                 git_changed: true,
-            })
+            }))
         );
         assert_eq!(cursor.last_seq, 41);
         assert_eq!(cursor.generation, 11);
+    }
+
+    #[test]
+    fn files_content_edits_without_tree_changes_reach_search() {
+        let mut cursor = cursor();
+        let mut event = files_event(41, 11, WORKSPACE, &[], false, false);
+        event.payload["paths"] = serde_json::json!(["src/edited.rs"]);
+        assert_eq!(cursor.on_event(&event), EventDecision::Apply(
+            ServerEventAction::Files(cob_server_core::WatchBatch {
+                paths: vec!["src/edited.rs".into()],
+                ..Default::default()
+            })
+        ));
     }
 
     #[test]
@@ -367,11 +375,12 @@ mod tests {
         let decision = cursor.on_event(&files_event(41, 12, WORKSPACE, &[], true, false));
         assert_eq!(
             decision,
-            EventDecision::Apply(ServerEventAction::Files {
+            EventDecision::Apply(ServerEventAction::Files(cob_server_core::WatchBatch {
+                paths: Vec::new(),
                 tree_paths: Vec::new(),
                 overflow: true,
                 git_changed: false,
-            })
+            }))
         );
         assert_eq!(cursor.last_seq, 41);
         assert_eq!(cursor.generation, 12);
@@ -538,17 +547,19 @@ mod tests {
             cursor.on_backfill(&result),
             BackfillDecision::Apply {
                 actions: vec![
-                    ServerEventAction::Files {
+                    ServerEventAction::Files(cob_server_core::WatchBatch {
+                        paths: vec!["src/a.rs".into()],
                         tree_paths: vec!["src/a.rs".into()],
                         overflow: false,
                         git_changed: true,
-                    },
+                    }),
                     ServerEventAction::Git,
-                    ServerEventAction::Files {
+                    ServerEventAction::Files(cob_server_core::WatchBatch {
+                        paths: Vec::new(),
                         tree_paths: Vec::new(),
                         overflow: true,
                         git_changed: false,
-                    },
+                    }),
                 ],
                 next_seq: 45,
             }
