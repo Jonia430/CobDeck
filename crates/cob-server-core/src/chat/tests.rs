@@ -226,3 +226,68 @@ fn acp_uses_only_advertised_modes_and_waits_for_reply(){
     p.receive(&json!({"id":9,"result":{}})).unwrap();
     assert!(matches!(&take(&mut p).1[0],Event::Modes{current,error:None,..} if current=="edit"));
 }
+
+#[test]
+fn chat_codex_waits_for_thread_before_publishing_early_models() {
+    let mut p=Protocol::new(Driver::Codex,"/work".into(),None);
+    take(&mut p);
+    p.receive(&json!({"id":5,"result":{"data":[{"id":"gpt"}]}})).unwrap();
+    p.input(ChatInput::ListSessions).unwrap();
+    assert!(take(&mut p).1.is_empty());
+    assert!(p.initializing());
+    p.receive(&json!({"id":2,"result":{"thread":{"id":"thread1"},"model":"gpt"}})).unwrap();
+    let (writes,events)=take(&mut p);
+    assert!(matches!(events.last(),Some(Event::Models{choices}) if choices[0].id=="gpt"));
+    assert_eq!(writes[0]["method"],"thread/list");
+    p.input(ChatInput::Compact).unwrap();
+    assert_eq!(take(&mut p).0[0]["method"],"thread/compact/start");
+}
+
+#[test]
+fn chat_deepseek_group_keeps_provider_id_and_efforts() {
+    let mut p=Protocol::new(Driver::Acp(&[]),"/work".into(),None);
+    let model=r#"["deepseek-official","deepseek-v4-flash"]"#;
+    p.receive(&json!({"id":2,"result":{"sessionId":"acp","configOptions":[
+        {"id":"model","category":"model","currentValue":model,"options":[{"group":"deepseek-official","options":[{"value":model,"name":"deepseek-v4-flash"}]}]},
+        {"id":"reasoning_effort","category":"thought_level","options":[{"value":"high"}]}
+    ]}})).unwrap();
+    let (_,events)=take(&mut p);
+    assert!(matches!(&events[0],Event::Models{choices} if choices[0].name=="deepseek-v4-flash" && choices[0].id==model && choices[0].efforts==["high"]));
+    p.input(ChatInput::Model{id:model.into()}).unwrap();
+    assert_eq!(take(&mut p).0[0]["params"]["value"],model);
+}
+
+#[cfg(windows)]
+#[test]
+fn chat_windows_cli_root_uses_drive_path() {
+    assert_eq!(agent_root(PathBuf::from(r"\\?\D:\my project")),PathBuf::from(r"D:\my project"));
+}
+
+#[test]
+#[ignore = "requires both CLIs and isolated CODEX_HOME and DSH_HOME"]
+fn chat_installed_cli_handshake() {
+    for key in ["CODEX_HOME","DSH_HOME"]{
+        assert!(std::env::var_os(key).is_some());
+    }
+    for id in ["codex","dsh"] {
+        let root=tempfile::tempdir().unwrap();
+        let chat=Session::open(root.path().canonicalize().unwrap(),id,None,false).unwrap();
+        chat.send(ChatInput::ListSessions).unwrap();
+        let (mut ready,mut models,mut sessions)=(false,false,false);
+        let start=Instant::now();
+        while !(ready && models && sessions){
+            let reply=chat.read();
+            for event in reply.events{
+                match event{
+                    Event::Ready{session:Some(_),..}=>ready=true,
+                    Event::Models{choices}=>models=!choices.is_empty(),
+                    Event::Sessions{error,..}=>{assert!(error.is_none(),"{id}: {error:?}");sessions=true;}
+                    Event::Error{message}=>panic!("{id} {message}"),
+                    _=>{}
+                }
+            }
+            assert!(!reply.closed && start.elapsed()<Duration::from_secs(30),"{id} ready={ready} models={models} list={sessions}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}

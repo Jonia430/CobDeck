@@ -173,7 +173,7 @@ impl ChatPane {
                     )
                     .when(checked, |row| row.child(Icon::new(IconName::Check).small()))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.running()
+                        if this.ready && !this.running()
                             && this.model.as_ref() != Some(&id)
                             && this.command(ChatInput::Model { id: id.clone() }, cx)
                         {
@@ -190,7 +190,7 @@ impl ChatPane {
                     .p_3()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(if self.can_chat() {
+                    .child(if self.can_chat() && !self.ready && self.error.is_none(){tr("正在加载…")} else if self.can_chat() {
                         tr("默认模型")
                     } else {
                         tr("此 Agent 使用终端交互")
@@ -503,7 +503,7 @@ impl Render for ChatPane {
                     .child(Label::new(self.title()).text_base().font_semibold())
                     .child(
                         Label::new(if self.can_chat() {
-                            tr("在当前工作区开始对话")
+                            if self.restored_session {format!("{} · {}",tr("继续历史会话"),self.record.session.as_deref().unwrap_or_default())}else{tr("在当前工作区开始对话")}
                         } else {
                             tr("此 Agent 使用终端交互")
                         })
@@ -599,6 +599,8 @@ impl Render for ChatPane {
                             .text_color(cx.theme().danger),
                     )
             }))
+            .children(self.notice.as_ref().map(|text|div().mx_3().py_1().child(
+                Label::new(text.clone()).id("chat-notice").selectable(true).text_xs().text_color(muted).whitespace_normal())))
             .child(self.composer(cx))
             .child(
                 h_flex()

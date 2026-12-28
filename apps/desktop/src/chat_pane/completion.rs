@@ -50,6 +50,14 @@ fn token(text: &str, cursor: usize) -> Option<&str> {
 }
 
 impl Completion {
+    pub(super) fn is_resume(&self) -> bool {
+        self.token.starts_with("/resume ")
+    }
+    pub(super) fn begin_resume(&mut self, query: &str) {
+        self.close();
+        self.token = format!("/resume {query}");
+    }
+
     pub fn open(&self) -> bool {
         !self.token.is_empty()
     }
@@ -115,10 +123,16 @@ async fn file_rows(
 
 impl ChatPane {
     pub(super) fn update_completion(&mut self, cx: &mut Context<Self>) {
-        self.completion.close();
         cx.notify();
+        let text = self.input.read(cx).value().to_string();
+        if let Some(query) = text.strip_prefix("/resume ")
+            && self.can_chat()
+        {
+            self.show_sessions(query, cx);
+            return;
+        }
+        self.completion.close();
         let input = self.input.read(cx);
-        let text = input.value().to_string();
         let Some(word) = token(&text, input.cursor()) else {
             return;
         };
@@ -161,28 +175,73 @@ impl ChatPane {
     }
 
     #[cfg(test)]
-    pub(crate) fn completion_snapshot(&self,cx:&App)->(String,usize,String,usize,usize){
-        let input=self.input.read(cx);
-        (input.value().to_string(), input.cursor(),self.completion.token.clone(), self.completion.rows.len(),self.completion.selected)
+    pub(crate) fn completion_snapshot(&self, cx: &App) -> (String, usize, String, usize, usize) {
+        let input = self.input.read(cx);
+        (
+            input.value().to_string(),
+            input.cursor(),
+            self.completion.token.clone(),
+            self.completion.rows.len(),
+            self.completion.selected,
+        )
+    }
+
+    pub(super) fn refresh_sessions(&mut self) {
+        let state = &mut self.completion;
+        let Some(query) = state.token.strip_prefix("/resume ") else {
+            return;
+        };
+        let query = query.trim().to_lowercase();
+        state.rows = self
+            .sessions
+            .items
+            .iter()
+            .filter(|item| Some(&item.id) != self.record.session.as_ref())
+            .filter(|item| {
+                item.title.to_lowercase().contains(&query)
+                    || item.id.to_lowercase().contains(&query)
+            })
+            .map(|item| CommandInfo {
+                name: item.title.clone(),
+                hint: String::new(),
+                description: item.id.clone(),
+            })
+            .collect();
+        state.error = self.sessions.error.clone();
+        state.selected = 0;
     }
 
     pub(super) fn refresh_commands(&mut self) {
-        let state = &mut self.completion;
-        if !state.token.starts_with(['/', '$']) {
+        if self.completion.is_resume() || !self.completion.token.starts_with(['/', '$']) {
             return;
         }
+        let builtins = if self.completion.token.starts_with('/') {
+            self.builtins()
+        } else {
+            vec![]
+        };
+        let state = &mut self.completion;
         let query = state.token[1..].to_lowercase();
-        state.rows = self
+        let mut rows: Vec<_> = self
             .suggestions
             .iter()
-            .filter(|s| {
-                s.name
-                    .trim_start_matches(['/', '$'])
-                    .to_lowercase()
-                    .contains(&query)
-            })
+            .filter(|s| !builtins.iter().any(|b| b.name == s.name))
             .cloned()
             .collect();
+        rows.splice(..0,builtins);
+        rows.retain(|s| {
+            s.name
+                .trim_start_matches(['/', '$'])
+                .to_lowercase()
+                .contains(&query)
+        });
+        if !query.is_empty() {
+            rows.sort_by_key(|row| {
+                let name = row.name.trim_start_matches(['/', '$']).to_lowercase();
+                (name != query, !name.starts_with(&query))
+            });
+        }
+        state.rows = rows;
         state.selected = 0;
     }
 
@@ -200,6 +259,12 @@ impl ChatPane {
 
     pub(super) fn accept_selected(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let state = &self.completion;
+        if state.is_resume() {
+            if let Some(row) = state.rows.get(state.selected) {
+                self.resume_selected(row.description.clone(), w, cx);
+            }
+            return true;
+        }
         let Some(row) = state.rows.get(state.selected) else {
             return state.pending.is_some() || matches!(state.token.as_str(), "/" | "$" | "@");
         };
@@ -214,6 +279,12 @@ impl ChatPane {
             return false;
         }
         let start = cursor - state.token.len();
+        if start == 0 && cursor == input.value().len() && state.token.starts_with('/') {
+            let name = row.name.clone();
+            if self.builtins().iter().any(|b| b.name == name) {
+                return self.run_builtin(&name, w, cx);
+            }
+        }
         let replacement = if state.token.starts_with('@') {
             let path = if row.name.contains(['"', '\\']) || row.name.contains(char::is_whitespace) {
                 serde_json::to_string(&row.name).unwrap()
@@ -249,7 +320,13 @@ impl ChatPane {
             .gap_1();
         if state.rows.is_empty() {
             let status = state.error.clone().unwrap_or_else(|| {
-                if state.pending.is_some() || (!files && !self.ready) {
+                if state.is_resume() {
+                    if self.sessions.loading {
+                        tr("正在加载…")
+                    } else {
+                        tr("未找到匹配的历史会话")
+                    }
+                } else if state.pending.is_some() || (!files && !self.ready) {
                     tr("正在加载…")
                 } else if files {
                     tr("未找到文件")
@@ -358,12 +435,16 @@ impl ChatPane {
                 }))
                 .when(!files, |panel| {
                     panel.child(
-                        Label::new(tr("命令"))
-                            .px_2()
-                            .py_1()
-                            .font_semibold()
-                            .text_xs()
-                            .text_color(muted),
+                        Label::new(if state.is_resume() {
+                            tr("历史会话")
+                        } else {
+                            tr("命令")
+                        })
+                        .px_2()
+                        .py_1()
+                        .font_semibold()
+                        .text_xs()
+                        .text_color(muted),
                     )
                 })
                 .child(div().child(list).vertical_scrollbar(&state.scroll))

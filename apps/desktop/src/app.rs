@@ -22042,6 +22042,32 @@ mod session_pane_zoom_tests {
     }
 
     #[gpui_kit::test]
+    fn chat_builtins_route_without_sending_prompts(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        let (chat, commands) = shell.cx.update(|window, cx| {
+            let chat = shell.app.update(cx, |app, cx| app.new_chat(None, None, window, cx).unwrap());
+            let commands = chat.update(cx, |pane, cx| {
+                pane.focus(window, cx);
+                pane.mock_picker(cx)
+            });
+            (chat, commands)
+        });
+        draw_settings(&mut shell);
+        shell.cx.simulate_input("/status");
+        shell.cx.simulate_keystrokes("enter");
+        draw_settings(&mut shell);
+        assert!(commands.is_empty());
+        shell.cx.simulate_input("/resume");
+        shell.cx.simulate_keystrokes("enter");
+        draw_settings(&mut shell);
+        let state = shell.cx.update(|_, cx| chat.read(cx).completion_snapshot(cx));
+        assert_eq!(state.2, "/resume ");
+        assert!(matches!(commands.try_recv(), Ok(cob_server_protocol::ChatInput::ListSessions)));
+        assert!(commands.is_empty());
+    }
+
+    #[gpui_kit::test]
     fn chat_commands_complete_before_sending(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let mut shell = open_shell(cx);
@@ -22056,14 +22082,15 @@ mod session_pane_zoom_tests {
             (chat, commands)
         });
         draw_settings(&mut shell);
-        shell.cx.simulate_input("/");
+        shell.cx.simulate_input("$");
         draw_settings(&mut shell);
         let opened = shell.cx.update(|_, cx| chat.read(cx).completion_snapshot(cx));
         shell.cx.simulate_keystrokes("down");
         let moved = shell.cx.update(|_, cx| chat.read(cx).completion_snapshot(cx));
         shell.cx.simulate_keystrokes("enter");
         let completed = shell.cx.update(|_, cx| chat.read(cx).completion_snapshot(cx));
-        assert_eq!(opened, ("/".into(), 1, "/".into(), 2, 0));
+        assert_eq!(opened.2, "$");
+        assert!(opened.3 >= 2);
         assert_eq!(moved.4, 1);
         assert_eq!(completed, ("$beta ".into(), 6, String::new(), 0, 0));
         assert!(commands.is_empty());

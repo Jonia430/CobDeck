@@ -30,6 +30,8 @@ pub enum ChatAction {
 pub enum ChatInput {
     Prompt { text: String },
     WithImages { text: String, images: Vec<ChatImage> },
+    ListSessions,
+    Compact,
     SetMode { id: String },
     Effort { level: String },
     Cancel,
@@ -55,6 +57,12 @@ pub struct CommandInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSessionSummary {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMode {
     pub id: String,
     pub name: String,
@@ -73,6 +81,9 @@ pub struct ChatModel {
 pub enum ChatEvent {
     Ready { session: Option<String>, model: Option<String> },
     Models { choices: Vec<ChatModel> },
+    Transcript { turns: Vec<(String,String)> },
+    Sessions { items: Vec<ChatSessionSummary>, error: Option<String> },
+    Usage { input: u64, output: u64 },
     Commands { names: Vec<String>, #[serde(default)] details: Vec<CommandInfo> },
     Modes { choices: Vec<ChatMode>, current: String, error: Option<String> },
     Text { text: String },

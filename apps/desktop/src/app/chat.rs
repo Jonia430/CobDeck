@@ -3,6 +3,10 @@ use cob_server_protocol::ChatRecord;
 
 impl DeckApp {
     pub(super) fn new_chat(&mut self, split:Option<(&str,&str)>, title:Option<String>, window:&mut Window,cx:&mut Context<Self>)->Option<Entity<ChatPane>> {
+        self.open_chat_record(split,title,None,window,cx)
+    }
+
+    fn open_chat_record(&mut self,split:Option<(&str,&str)>,title:Option<String>,record:Option<ChatRecord>,window:&mut Window,cx:&mut Context<Self>)->Option<Entity<ChatPane>> {
         let Some(backend)=self.current_space().and_then(Space::backend).cloned() else {
             window.push_notification(Notification::info(tr("请先连接工作区")),cx);
             return None;
@@ -31,7 +35,7 @@ impl DeckApp {
             let tab=TabLayout::new(id,title,pane.clone());
             space.insert_tab_after_same_kind(tab,PaneKindTag::Chat);
         }
-        let chat=Self::install_chat(space,&ws,pane,backend,None,window,cx);
+        let chat=Self::install_chat(space,&ws,pane,backend,record,window,cx);
         self.focus_active_tab(window,cx);
         self.reconcile_marks(cx);
         self.sync_pane_visibility(cx);
@@ -107,9 +111,25 @@ impl DeckApp {
                     }
                     _ if ws != this.active_ws => {}
                     ChatPaneEvent::Close => this.close_pane(&pane, window, cx),
-                    ChatPaneEvent::Switch(id) => {
-                        if let Some(pane)=this.new_chat(None,None,window,cx){
-                            pane.update(cx,|pane,cx|pane.choose_agent(id.clone(),cx));
+                    ChatPaneEvent::Switch(record) => {
+                        let existing=this.current_space().and_then(|space|space.panes.iter().find_map(|(id,pane)|{
+                            let open=pane.chat()?.read(cx).record();
+                            if record.session.is_some() && open.agent==record.agent && open.session==record.session {
+                                Some((space.layout.pane_tab(id)?.id.clone(),id.clone()))
+                            }else{None}
+                        }));
+                        if let Some((tab,id))=existing {
+                            this.activate_pane(&tab,&id,window,cx);
+                        } else if let Some(pane)=this.open_chat_record(None,None,Some(record.clone()),window,cx) {
+                            let switching = chat.read(cx).record().agent != record.agent;
+                            pane.update(cx, |pane, cx| {
+                                if record.session.is_some() {
+                                    pane.ensure_connected(cx);
+                                } else if switching {
+                                    pane.picker = true;
+                                }
+                                cx.notify();
+                            });
                         }
                     }
                     ChatPaneEvent::Split => {

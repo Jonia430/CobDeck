@@ -46,11 +46,11 @@ async fn remote(server:&ServerFs, record:ChatRecord, input:Receiver<ChatInput>, 
     let mut action = ChatAction::Open{agent:record.agent,resume:record.session};
     let mut busy=true;
     let result = 'connection: loop {
-        if matches!(action, ChatAction::Send{input:ChatInput::Prompt{..}}) { busy=true; }
+        if matches!(action, ChatAction::Send{input: ChatInput::Prompt{..} | ChatInput::WithImages{..} | ChatInput::Compact | ChatInput::ListSessions | ChatInput::SetMode{..} | ChatInput::Model{..}}) { busy=true; }
         let reply=match exchange(action).await {Ok(reply)=>reply,Err(error)=>break Err(error)};
         let backlog=reply.events.len()==32;
         for event in reply.events {
-            if matches!(event, ChatEvent::Finished{..}|ChatEvent::Error{..}) { busy=false; }
+            if matches!(event, ChatEvent::Finished{..}|ChatEvent::Error{..}|ChatEvent::Sessions{..}) { busy=false; }
             if output.send(event).await.is_err() {break 'connection Ok(());}
         }
         if reply.closed {return Ok(());}

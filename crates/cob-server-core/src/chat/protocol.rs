@@ -21,6 +21,9 @@ pub(super) struct Protocol {
     cwd: String,
     session: Option<String>,
     turn: Option<String>,
+    list_pending: bool,
+    acp_list: bool,
+    startup_models: Option<Value>,
     ready: bool,
     running: bool,
     cancelling: bool,
@@ -78,7 +81,7 @@ impl Protocol {
             Driver::Pi => json!({"id":"init","type":"get_state"}),
         };
         Self {
-            driver, cwd, session, turn: None, ready: false, running: false,
+            driver, cwd, session, turn: None, ready: false, list_pending:false, acp_list:false, startup_models:None, running: false,
             cancelling: false, queued: None, effort:None, effort_config:None, levels:vec![], skills:HashMap::new(), modes:vec![],mode:String::new(),pending_mode:None, streamed: false, had_text: false,
             model: None, models: Vec::new(), model_config: None, ticket: 0,
             permissions: HashMap::new(), out: vec![Output::Write(init)],
@@ -134,6 +137,10 @@ impl Protocol {
         }
         self.ready = true;
         self.emit(Event::Ready { session: self.session.clone(), model: self.model.clone() });
+        if let Some(models)=self.startup_models.take(){
+            self.models(&models,"id","displayName");
+        }
+        if std::mem::take(&mut self.list_pending){self.list_sessions();}
         if let Some((prompt,images)) = self.queued.take() {
             self.prompt(prompt,images);
         }
@@ -187,10 +194,21 @@ impl Protocol {
         }
     }
 
+    fn list_sessions(&mut self) {
+        if !self.ready {self.list_pending=true;return;}
+        match self.driver {
+            Driver::Claude=>self.emit(Event::Sessions{items:super::sessions::claude(&self.cwd),error:None}),
+            Driver::Codex=>self.write(rpc(10,"thread/list",json!({"cwd":self.cwd,"limit":100,"sortKey":"updated_at","modelProviders":[]}))),
+            Driver::Acp(_) if self.acp_list=>self.write(rpc(10,"session/list",json!({"cwd":self.cwd}))),
+            _=>self.emit(Event::Sessions{items:vec![],error:None}),
+        }
+    }
+
     fn models(&mut self, list: &Value, key: &str, label: &str) {
         let Some(list) = list.as_array() else { return };
         let choices: Vec<_> = list
             .iter()
+            .flat_map(|entry|entry["options"].as_array().map(Vec::as_slice).unwrap_or_else(||std::slice::from_ref(entry)))
             .filter_map(|item| {
                 let id = item[key].as_str()?;
                 if id.is_empty() || id.len() > 256 {
@@ -226,6 +244,17 @@ impl Protocol {
 
     pub(super) fn input(&mut self, input: ChatInput) -> Result<(), String> {
         match input {
+            ChatInput::ListSessions=>self.list_sessions(),
+            ChatInput::Compact=>{
+                if !self.ready || self.running {return Err("Agent not ready".into());}
+                match self.driver {
+                    Driver::Codex=>self.write(rpc(11,"thread/compact/start",json!({"threadId":self.session}))),
+                    Driver::Pi=>self.write(json!({"type":"compact"})),
+                    Driver::Claude=>self.prompt("/compact".into(),vec![]),
+                    _=>return Err("Compaction unavailable".into()),
+                }
+                self.running=true;
+            }
             ChatInput::SetMode{id}=>self.set_mode(id),
             ChatInput::Effort { level } => {
                 let valid = self
@@ -301,7 +330,7 @@ impl Protocol {
                 }
             }
             ChatInput::Model { id } => {
-                if self.running || !self.models.iter().any(|m| m.id == id) {
+                if !self.ready || self.running || !self.models.iter().any(|m| m.id == id) {
                     return Err("Unavailable model".into());
                 }
                 let change = match self.driver {
@@ -452,6 +481,10 @@ impl Protocol {
                 let id = &msg["id"];
                 if !method.is_empty() && !id.is_null() {
                     self.request(method, id, &msg["params"]);
+                } else if *id==10 {
+                    let items=super::sessions::from_rpc(&msg["result"], &self.cwd, self.driver==Driver::Codex);
+                    let error=(!msg["error"].is_null()).then(||short(str_at(msg,"/error/message"),512));
+                    self.emit(Event::Sessions{items,error});
                 } else if *id==9 && matches!(self.driver,Driver::Acp(_)) {
                     self.mode_response((!msg["error"].is_null()).then(||short(str_at(msg,"/error/message"),512)));
                 } else if !msg["error"].is_null() {
@@ -500,6 +533,8 @@ impl Protocol {
         match msg["id"].as_u64() {
             Some(1) => {
                 if result["protocolVersion"] != 1 { return Err("Unsupported ACP version".into()); }
+                self.acp_list=result.pointer("/agentCapabilities/sessionCapabilities/list").is_some_and(Value::is_object)
+                    && (result["agentCapabilities"]["loadSession"]==true || result.pointer("/agentCapabilities/sessionCapabilities/resume").is_some_and(Value::is_object));
                 let mut params = json!({"cwd":self.cwd, "mcpServers":[]});
                 let method = if let Some(id) = &self.session {
                     params["sessionId"] = json!(id);
@@ -586,6 +621,10 @@ impl Protocol {
             Some(2) => {
                 let id = str_at(result,"/thread/id");
                 if !valid_session_id(id) { return Err("Invalid Codex thread id".into()); }
+                if self.session.as_deref()==Some(id){
+                    let turns=super::sessions::codex_transcript(&result["thread"],&self.cwd);
+                    if !turns.is_empty(){self.emit(Event::Transcript{turns});}
+                }
                 self.ready(id, str_at(result,"/model"));
             }
             Some(8)=>{
@@ -605,7 +644,14 @@ impl Protocol {
                 let names=details.iter().map(|d|d.name.clone()).collect();
                 self.emit(Event::Commands{names,details});
             }
+            Some(5) if !self.ready => self.startup_models=Some(result["data"].clone()),
             Some(5) => self.models(&result["data"], "id", "displayName"),
+            _ if method=="thread/tokenUsage/updated"=>{
+                let usage=&p["tokenUsage"]["total"];
+                if let (Some(input),Some(output))=(usage["inputTokens"].as_u64(),usage["outputTokens"].as_u64()){
+                    self.emit(Event::Usage{input,output});
+                }
+            }
             Some(3) | None if method == "turn/started" || msg["id"] == 3 => {
                 if self.running && self.turn.is_none() {
                     self.turn = result.pointer("/turn/id").or_else(||p.pointer("/turn/id")).and_then(Value::as_str).map(String::from);
@@ -653,6 +699,10 @@ impl Protocol {
                     return Err(short(&msg["response"]["error"].to_string(), 4096));
                 }
                 if msg["response"]["request_id"] == "init" {
+                    if let Some(id)=self.session.as_deref(){
+                        let turns=super::sessions::claude_transcript(&self.cwd,id);
+                        if !turns.is_empty(){self.emit(Event::Transcript{turns});}
+                    }
                     self.commands(&msg["response"]["response"]["commands"]);
                     self.models(&msg["response"]["response"]["models"], "value", "displayName");
                     self.ready("", "");
@@ -688,6 +738,9 @@ impl Protocol {
                 self.streamed = false;
             }
             "result" => {
+                if let (Some(input),Some(output))=(msg["usage"]["input_tokens"].as_u64(),msg["usage"]["output_tokens"].as_u64()){
+                    self.emit(Event::Usage{input,output});
+                }
                 if msg["is_error"] == true && !self.cancelling {
                     return Err(short(&msg["result"].as_str().map(String::from).unwrap_or_else(||msg["errors"].to_string()), 4096));
                 }
@@ -719,6 +772,7 @@ impl Protocol {
             "response" if msg["success"] == false => {
                 return Err(short(str_at(msg, "/error"), 4096));
             }
+            "response" if msg["command"]=="compact"=>self.finish(false),
             "response" if msg["command"] == "get_state" => {
                 self.write(json!({"type":"get_commands"}));
                 self.write(json!({"type":"get_available_models"}));

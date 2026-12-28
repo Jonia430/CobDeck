@@ -1,6 +1,18 @@
 //! Long-lived stdio agent on the workspace host. No terminal screen parsing,
 //! no login secrets in the wire protocol, and no execution on layout restore.
 mod protocol;
+mod sessions;
+
+// cmd.exe treats a verbatim drive path as a UNC share and silently changes
+// directory to Windows. Use the same drive path for both the CLI and its RPCs.
+fn agent_root(root: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(path) = root.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+        && path.as_bytes().get(1..3)==Some(b":\\") {
+        return PathBuf::from(path);
+    }
+    root
+}
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +43,7 @@ impl Session {
     /// Only the worker touches the subprocess. Resolving paths, starting a
     /// program and writing pipes must not block the UI or the server loop.
     pub fn open(root: PathBuf, id: &str, resume: Option<String>, remote: bool) -> Result<Self, CoreError> {
+        let root = agent_root(root);
         let driver = chat::driver(id).ok_or_else(||CoreError::invalid_params("Agent has no chat protocol"))?;
         if resume.as_deref().is_some_and(|s| !chat::valid_session_id(s)) {
             return Err(CoreError::invalid_params("Invalid conversation id"));

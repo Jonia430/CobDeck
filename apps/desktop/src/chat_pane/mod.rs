@@ -2,6 +2,7 @@
 //! transport and permission queue, independent of terminal focus and layout.
 mod attachments;
 mod completion;
+mod commands;
 mod transport;
 use gpui_kit::component::input::InputState;
 use attachments::Attachment;
@@ -30,7 +31,7 @@ pub(crate) enum ChatPaneEvent {
     Terminal { title: String, command: String },
     NewTerminal,
     Split,
-    Switch(String),
+    Switch(ChatRecord),
 
 }
 
@@ -50,6 +51,8 @@ struct History {
     workspace: String,
     root: String,
     agent: String,
+    #[serde(default)]
+    session: Option<String>,
     turns: Vec<Turn>,
 }
 
@@ -82,12 +85,15 @@ pub(crate) struct ChatPane {
     error: Option<String>,
     model: Option<String>,
     models: Vec<ChatModel>,
-    picker: bool,
+    pub(crate) picker: bool,
     search: Entity<InputState>,
     _search_sub: Subscription,
     effort: Option<String>,
     suggestions: Vec<cob_server_protocol::CommandInfo>,
     completion: completion::Completion,
+    sessions: commands::Sessions,
+    notice: Option<String>,
+    usage: Option<(u64,u64)>,
     permissions: completion::Permissions,
     ready: bool,
     attachments: Vec<Attachment>,
@@ -234,12 +240,14 @@ impl ChatPane {
             visible: false,
             unread: false,
             branch: "".into(),
+            sessions:Default::default(), notice:None, usage:None,
             completion:Default::default(), permissions:Default::default(), ready:false,
             drag: None,
             zoom: None,
             zoomed: false,
             saves,
         };
+        if pane.restored_session && !pane.turns.is_empty(){pane.save();}
         pane.discover(cx);
         pane
     }
@@ -292,6 +300,7 @@ impl ChatPane {
                     {
                         this.record.agent = id.to_owned();
                     }
+                    if this.picker && this.can_chat(){this.ensure_connected(cx);}
                     cx.emit(ChatPaneEvent::Changed);
                     cx.notify();
                 });
@@ -391,25 +400,27 @@ impl ChatPane {
         // Persist only the local transcript. Authentication, permissions and
         // pending input do not belong in layout snapshots or the history file.
         #[derive(Serialize)]
-        struct Snapshot<'a> { workspace:&'a str,root:&'a str,agent:&'a str,turns:&'a [Turn] }
+        struct Snapshot<'a> { workspace:&'a str,root:&'a str,agent:&'a str,session:&'a Option<String>,turns:&'a [Turn] }
         let mut size=0;
         let count=self.turns.iter().rev().take_while(|t|{
             size+=t.prompt.len()+t.reply.len()+t.activities.iter().map(String::len).sum::<usize>();
             size<=2*1024*1024
         }).count();
-        if let Ok(bytes)=serde_json::to_vec(&Snapshot{workspace:&self.workspace, root:&self.root,agent:&self.record.agent,
+        if let Ok(bytes)=serde_json::to_vec(&Snapshot{workspace:&self.workspace, root:&self.root,agent:&self.record.agent,session:&self.record.session,
             turns:&self.turns[self.turns.len()-count..]}) {
             let _=self.saves.try_send(bytes);
         }
     }
 
     pub(super) fn choose_agent(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.running() || self.record.agent == id && self.available() {
+        if self.running(){return;}
+        if self.record.agent == id && self.available() {
+            if self.can_chat(){self.ensure_connected(cx);}
             return;
         }
         if !self.turns.is_empty() || self.restored_session {
             self.picker = false;
-            cx.emit(ChatPaneEvent::Switch(id));
+            self.open_session(id,None,None,cx);
         } else {
             self.disconnect();
             self.record.session = None;
@@ -448,7 +459,7 @@ impl ChatPane {
         rx
     }
 
-    fn ensure_connected(&mut self,cx:&mut Context<Self>) {
+    pub(crate) fn ensure_connected(&mut self,cx:&mut Context<Self>) {
         if self.commands.is_some() {return;}
         self.generation=self.generation.wrapping_add(1);
         let generation=self.generation;
@@ -487,6 +498,9 @@ impl ChatPane {
         if self.processing > 0 {
             return;
         }
+        let draft=self.input.read(cx).value().to_string();
+        if self.run_builtin(draft.trim(),window,cx){return;}
+        self.notice=None;
         let text = self.composed_text(cx);
         if text.trim().is_empty() {
             return;
@@ -557,6 +571,9 @@ impl ChatPane {
         self.effort=None;
         self.suggestions.clear();
         self.ready=false;
+        self.sessions=Default::default();
+        self.notice=None;
+        self.usage=None;
         self.permissions=Default::default();
         self.completion.close();
         self.approvals.clear();
@@ -570,7 +587,12 @@ impl ChatPane {
 
     fn finish(&mut self,cancelled:bool,cx:&mut Context<Self>) {
         if self.busy_since.take().is_some() {
-            if let Some(turn)=self.turns.last_mut(){turn.interrupted=cancelled;}
+            if let Some(turn)=self.turns.last_mut(){
+                turn.interrupted=cancelled;
+                if !cancelled && turn.prompt=="/compact" && turn.reply.is_empty(){
+                    turn.reply=tr("已压缩会话上下文");
+                }
+            }
             self.unread = !self.visible;
             self.save();
         }
@@ -582,9 +604,23 @@ impl ChatPane {
 
     fn receive(&mut self,event:ChatEvent,cx:&mut Context<Self>) {
         match event {
+            ChatEvent::Transcript{turns}=>{
+                // Keep the richer CobDeck history when available. A queued
+                // first message can already be visible during startup.
+                if self.turns.len()==usize::from(self.running()) && self.restored_session{
+                    self.turns.splice(..0,turns.into_iter().map(|(prompt,reply)|Turn{prompt,reply,..Default::default()}));
+                    self.scroll.scroll_to_bottom();
+                    self.save();
+                }
+            }
+            ChatEvent::Sessions{items,error}=>self.session_results(items,error,cx),
+            ChatEvent::Usage{input,output}=>self.usage=Some((input,output)),
             ChatEvent::Ready{session,model}=>{
                 self.ready=true;
-                self.record.session=session;
+                if self.record.session!=session{
+                    self.record.session=session;
+                    if !self.turns.is_empty(){self.save();}
+                }
                 self.model=model;
                 cx.emit(ChatPaneEvent::Changed);
             }
