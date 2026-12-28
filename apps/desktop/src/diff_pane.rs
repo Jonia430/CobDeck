@@ -15,7 +15,7 @@ use gpui_kit::component::diff::{
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
-    button::{Button, ButtonGroup, ButtonVariants as _},
+    button::{Button, ButtonVariants as _},
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -851,7 +851,13 @@ impl DiffPane {
     }
 
     fn mode_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mode = self.mode;
+        use gpui_kit::assets::IconName;
+        let (mode, icon, tooltip) = if self.mode == DiffMode::Split {
+            (DiffMode::Unified, IconName::Rows2, tr("切换到统一视图"))
+        } else {
+            (DiffMode::Split, IconName::Columns2, tr("切换到分栏视图"))
+        };
+        let dirty = self.editor().is_some_and(|e| e.read(cx).is_dirty());
         let find_open = self.find_open;
         let drag_area = crate::pane_dock::attach_pane_drag(
             div()
@@ -879,34 +885,20 @@ impl DiffPane {
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
+            .child(self.review_tools(cx))
+            .child(drag_area)
             .child(
-                ButtonGroup::new("v1-diff-mode")
-                    .outline()
-                    .small()
-                    .compact()
-                    .child(
-                        Button::new("v1-diff-unified")
-                            .label(tr("Unified"))
-                            .when(self.editor().is_some_and(|e| e.read(cx).is_dirty()), |b| {
-                                b.disabled(true).tooltip(tr("文件有未保存的编辑，请先保存"))
-                            })
-                            .selected(mode == DiffMode::Unified)
-                            .toggled(mode == DiffMode::Unified),
-                    )
-                    .child(
-                        Button::new("v1-diff-split")
-                            .label(tr("Split"))
-                            .selected(mode == DiffMode::Split)
-                            .toggled(mode == DiffMode::Split),
-                    )
-                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
-                        let mode = if clicks.contains(&1) {
-                            DiffMode::Split
-                        } else if clicks.contains(&0) {
-                            DiffMode::Unified
-                        } else {
-                            return;
-                        };
+                Button::new("v1-diff-mode")
+                    .ghost()
+                    .xsmall()
+                    .icon(icon)
+                    .disabled(dirty)
+                    .tooltip(if dirty {
+                        tr("文件有未保存的编辑，请先保存")
+                    } else {
+                        tooltip
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_mode(mode, cx);
                         if this.mode != mode {
                             return;
@@ -916,8 +908,6 @@ impl DiffPane {
                         });
                     })),
             )
-            .child(self.review_tools(cx))
-            .child(drag_area)
             .child(
                 Button::new("v1-diff-previous-change")
                     .ghost()
@@ -2073,8 +2063,9 @@ mod tests {
             assert_eq!(right.read(cx).cursor(), offset + "新增 ".len());
             assert_eq!(pane.read(cx).find_matches.len(), 2);
             assert!(find_all(window, &[], &("hunk-stage", 0usize).into()).is_empty());
-            let unified = find_all(window, &[], &"v1-diff-unified".into());
-            assert_eq!(unified[0].disabled(), Some(true));
+            let toggle = find_all(window, &[], &"v1-diff-mode".into());
+            assert_eq!(toggle.len(), 1);
+            assert_eq!(toggle[0].disabled(), Some(true));
         });
         cx.simulate_keystrokes("ctrl-z");
         paint(cx);
@@ -2101,6 +2092,13 @@ mod tests {
         cx.simulate_keystrokes("escape");
         paint(cx);
         cx.update(|_, cx| assert!(!pane.read(cx).find_open));
+        for expected in [DiffViewMode::Unified, DiffViewMode::Split] {
+            click(cx, "v1-diff-mode");
+            cx.update(|_, cx| {
+                assert_eq!(pane.read(cx).mode, kit_diff_mode(expected));
+                assert_eq!(cx.global::<Prefs>().diff_mode, expected);
+            });
+        }
     }
 
     #[gpui_kit::test]
