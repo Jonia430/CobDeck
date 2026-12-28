@@ -116,13 +116,14 @@ pub fn list_dirs(path: &str) -> Result<HostListDirsResult, CoreError> {
 
 /// Discover the built-in agents installed on the server host, preserving
 /// registry order.
-pub fn discover_agents() -> AgentDiscoveryResult {
-    let registry = resolve_registry(&[], &[]);
+pub fn discover_agents(params: cob_server_protocol::AgentDiscoveryParams) -> AgentDiscoveryResult {
+    let views = if params.for_chat {
+        cob_agent::chat::discover_launchers()
+    } else {
+        discover_local(&resolve_registry(&[], &[]), DiscoveryOptions::default())
+    };
     AgentDiscoveryResult {
-        agents: discover_local(&registry, DiscoveryOptions::default())
-            .into_iter()
-            .map(discovery_entry)
-            .collect(),
+        agents: views.into_iter().map(discovery_entry).collect(),
     }
 }
 

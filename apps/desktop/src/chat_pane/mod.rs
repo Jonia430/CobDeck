@@ -20,6 +20,7 @@ use crate::terminal_pane::PaneStatus;
 use crate::{prefs, runtime};
 
 pub(crate) enum ChatPaneEvent {
+    Close,
     Changed,
     Finished,
     Terminal { title: String, command: String },
@@ -61,6 +62,8 @@ pub(crate) struct ChatPane {
     record: ChatRecord,
     catalog: Vec<AgentDefinition>,
     installed: HashSet<String>,
+    scanning: bool,
+    preserve_agent: bool,
     turns: Vec<Turn>,
     input: Entity<TextareaState>,
     _input_sub: Subscription,
@@ -85,102 +88,253 @@ pub(crate) struct ChatPane {
 
 impl EventEmitter<ChatPaneEvent> for ChatPane {}
 
+pub(crate) fn remote_agent_available(entry: &cob_server_protocol::AgentDiscoveryEntry) -> bool {
+    // The registry also recognizes dsh-tui as a process alias. Only the
+    // separate dsh executable can launch this agent's ACP session.
+    entry.installed
+        && !(entry.id == "dsh"
+            && entry.path.as_deref().is_some_and(|path| {
+                path.rsplit(['/', '\\'])
+                    .next()
+                    .and_then(|name| name.split('.').next())
+                    .is_some_and(|bin| bin.eq_ignore_ascii_case("dsh-tui"))
+            }))
+}
+
+fn initial_agent<'a>(
+    catalog: &'a [AgentDefinition],
+    installed: &HashSet<String>,
+    preference: &str,
+) -> Option<&'a str> {
+    let usable = |agent: &&AgentDefinition| agent.enabled && installed.contains(&agent.id);
+    let native = |agent: &&AgentDefinition| usable(agent) && chat::driver(&agent.id).is_some();
+    catalog
+        .iter()
+        .find(|agent| native(agent) && agent.id == preference)
+        .or_else(|| catalog.iter().find(native))
+        .or_else(|| catalog.iter().find(usable))
+        .map(|agent| agent.id.as_str())
+}
+
 impl ChatPane {
-    #[cfg(test)]
-    pub(crate) fn draft(&self, cx: &App) -> String { self.input.read(cx).value().to_string() }
-    pub(crate) fn new(backend:Backend, workspace:String, saved:Option<ChatRecord>, window:&mut Window, cx:&mut Context<Self>) -> Self {
-        let catalog=builtin_catalog();
-        let record=saved.filter(|s| uuid::Uuid::parse_str(&s.history_id).is_ok() &&
-            catalog.iter().any(|agent| agent.id == s.agent) &&
-            s.session.as_deref().is_none_or(chat::valid_session_id)).unwrap_or_else(||ChatRecord{
-                agent:"codex".into(),session:None,history_id:uuid::Uuid::new_v4().to_string()
-            });
-        let root=match &backend {
-            Backend::Local(fs)=>fs.root().to_string_lossy().into_owned(),
-            Backend::Server(fs)=>fs.root().to_owned(),
+    pub(crate) fn new(
+        backend: Backend,
+        workspace: String,
+        saved: Option<ChatRecord>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let catalog = builtin_catalog();
+        let saved = saved.filter(|s| {
+            uuid::Uuid::parse_str(&s.history_id).is_ok()
+                && catalog.iter().any(|agent| agent.id == s.agent)
+                && s.session.as_deref().is_none_or(chat::valid_session_id)
+        });
+        let preserve_agent = saved.is_some();
+        let record = saved.unwrap_or_else(|| ChatRecord {
+            agent: catalog[0].id.clone(),
+            session: None,
+            history_id: uuid::Uuid::new_v4().to_string(),
+        });
+        let root = match &backend {
+            Backend::Local(fs) => fs.root().to_string_lossy().into_owned(),
+            Backend::Server(fs) => fs.root().to_owned(),
         };
-        let history_path=prefs::state_dir().join("chats").join(format!("{}.json",record.history_id));
-        let turns=std::fs::metadata(&history_path).ok().filter(|m|m.len()<=4*1024*1024)
-            .and_then(|_|std::fs::read(&history_path).ok())
-            .and_then(|bytes|serde_json::from_slice::<History>(&bytes).ok())
-            .filter(|h|h.workspace==workspace && h.root==root && h.agent==record.agent)
-            .map(|h|h.turns).unwrap_or_default();
+        let history_path = prefs::state_dir()
+            .join("chats")
+            .join(format!("{}.json", record.history_id));
+        let turns = std::fs::metadata(&history_path)
+            .ok()
+            .filter(|m| m.len() <= 4 * 1024 * 1024)
+            .and_then(|_| std::fs::read(&history_path).ok())
+            .and_then(|bytes| serde_json::from_slice::<History>(&bytes).ok())
+            .filter(|h| h.workspace == workspace && h.root == root && h.agent == record.agent)
+            .map(|h| h.turns)
+            .unwrap_or_default();
         // Serialize writes so an earlier snapshot cannot replace the final one.
-        let (saves,rx)=async_channel::unbounded::<Vec<u8>>();
+        let (saves, rx) = async_channel::unbounded::<Vec<u8>>();
         runtime::runtime().spawn(async move {
-            while let Ok(mut bytes)=rx.recv().await {
-                while let Ok(next)=rx.try_recv() { bytes=next; }
-                let path=history_path.clone();
-                let _=tokio::task::spawn_blocking(move || {
-                    if let Some(dir)=path.parent() {let _=std::fs::create_dir_all(dir);}
-                    if let Err(error)=cob_persist::write_atomic(&path,&bytes){ log::warn!("chat history: {error}"); }
-                }).await;
+            while let Ok(mut bytes) = rx.recv().await {
+                while let Ok(next) = rx.try_recv() {
+                    bytes = next;
+                }
+                let path = history_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    if let Err(error) = cob_persist::write_atomic(&path, &bytes) {
+                        log::warn!("chat history: {error}");
+                    }
+                })
+                .await;
             }
         });
-        let input=cx.new(|cx| TextareaState::new(window,cx)
-            .auto_grow(2,8).submit_on_enter(true)
-            .placeholder(tr("输入任务，或从文件树拖入路径…")));
-        let sub=cx.subscribe_in(&input,window,|this,_,event:&InputEvent,window,cx|{
-            match event {
-                InputEvent::PressEnter{shift:false,..}=>this.submit(window,cx),
-                InputEvent::Change=>cx.notify(),
-                _=>{}
-            }
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 8)
+                .submit_on_enter(true)
+                .placeholder(tr("输入任务，或从文件树拖入路径…"))
         });
-        let scan=backend.clone();
-        let (tx,rx)=async_channel::bounded(1);
+        let sub =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                },
+            );
+        let scroll = ScrollHandle::new();
+        scroll.scroll_to_bottom();
+        let mut pane = Self {
+            backend,
+            workspace,
+            root,
+            record,
+            catalog,
+            installed: HashSet::new(),
+            turns,
+            input,
+            _input_sub: sub,
+            scroll,
+            scanning: false,
+            preserve_agent,
+            commands: None,
+            generation: 0,
+            busy_since: None,
+            stopping: false,
+            approvals: VecDeque::new(),
+            error: None,
+            model: None,
+            models: vec![],
+            visible: false,
+            unread: false,
+            branch: "".into(),
+            files: vec![],
+            drag: None,
+            zoom: None,
+            zoomed: false,
+            saves,
+        };
+        pane.discover(cx);
+        pane
+    }
+
+    fn discover(&mut self, cx: &mut Context<Self>) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        let scan = self.backend.clone();
+        let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
-            let found:HashSet<String>=match scan {
-                Backend::Local(_)=>tokio::task::spawn_blocking(||builtin_catalog().into_iter()
-                    .filter(|agent| chat::executable(agent,chat::driver(&agent.id).is_some()).is_some())
-                    .map(|a|a.id).collect()).await.unwrap_or_default(),
-                Backend::Server(fs)=>fs.client().agent_discover().await.ok().into_iter()
-                    .flat_map(|result|result.agents).filter(|a|a.installed).map(|a|a.id).collect(),
+            let found: HashSet<String> = match scan {
+                Backend::Local(_) => tokio::task::spawn_blocking(|| {
+                    chat::discover_launchers()
+                        .into_iter()
+                        .filter(|view| view.installed && view.enabled())
+                        .map(|view| view.agent.definition.id)
+                        .collect()
+                })
+                .await
+                .unwrap_or_default(),
+                Backend::Server(fs) => fs
+                    .client()
+                    .agent_discover_for_chat()
+                    .await
+                    .ok()
+                    .into_iter()
+                    .flat_map(|result| result.agents)
+                    .filter(remote_agent_available)
+                    .map(|a| a.id)
+                    .collect(),
             };
-            let _=tx.send(found).await;
+            let _ = tx.send(found).await;
         });
-        cx.spawn(async move |this,cx| {
-            if let Ok(found)=rx.recv().await {
-                let _=this.update(cx,|this,cx|{
-                    this.installed=found;
-                    this.catalog.sort_by_key(|agent|(!this.installed.contains(&agent.id),chat::driver(&agent.id).is_none()));
+        cx.spawn(async move |this, cx| {
+            if let Ok(found) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.scanning = false;
+                    this.installed = found;
+                    let keep = this.preserve_agent && this.installed.contains(&this.record.agent);
+                    if !keep
+                        && !this.locked()
+                        && let Some(id) = initial_agent(
+                            &this.catalog,
+                            &this.installed,
+                            &cx.global::<prefs::Prefs>().default_chat_agent,
+                        )
+                    {
+                        this.record.agent = id.to_owned();
+                    }
+                    cx.emit(ChatPaneEvent::Changed);
                     cx.notify();
                 });
             }
-        }).detach();
-        let scroll=ScrollHandle::new();
-        scroll.scroll_to_bottom();
-        Self {
-            backend, workspace, root, record, catalog, installed:HashSet::new(),turns,input,_input_sub:sub,scroll,
-            commands:None,generation:0,busy_since:None,stopping:false,approvals:VecDeque::new(),
-            error:None,model:None,models:vec![],visible:false,unread:false,branch:"".into(),files:vec![],
-            drag:None,zoom:None,zoomed:false,saves,
-        }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn locked(&self) -> bool {
+        self.running() || self.record.session.is_some() || !self.turns.is_empty()
+    }
+
+    fn available(&self) -> bool {
+        self.installed.contains(&self.record.agent)
     }
 
     fn agent(&self) -> &AgentDefinition {
-        self.catalog.iter().find(|a|a.id==self.record.agent).expect("validated agent")
+        self.catalog
+            .iter()
+            .find(|a| a.id == self.record.agent)
+            .expect("validated agent")
     }
 
     pub(crate) fn title(&self) -> SharedString {
+        if !self.locked() && !self.available() {
+            return tr("Agent 对话").into();
+        }
         self.agent().name.clone().into()
     }
 
     pub(crate) fn topic(&self) -> String {
-        self.turns.first().and_then(|t|t.prompt.lines().next()).map(|line|line.chars().take(38).collect())
-            .unwrap_or_else(||self.agent().name.clone())
+        self.turns
+            .first()
+            .and_then(|t| t.prompt.lines().next())
+            .map(|line| line.chars().take(38).collect())
+            .unwrap_or_else(|| self.title().to_string())
     }
 
-    pub(crate) fn record(&self) -> ChatRecord { self.record.clone() }
-    pub(crate) fn running(&self) -> bool { self.busy_since.is_some() }
-    pub(crate) fn accepts_review(&self) -> bool { chat::driver(&self.record.agent).is_some() }
+    pub(crate) fn record(&self) -> ChatRecord {
+        self.record.clone()
+    }
+    pub(crate) fn running(&self) -> bool {
+        self.busy_since.is_some()
+    }
+    fn can_chat(&self) -> bool {
+        self.available() && chat::driver(&self.record.agent).is_some()
+    }
 
-    pub(crate) fn status(&self)->PaneStatus {
-        let status=if !self.approvals.is_empty() { SessionStatus::Waiting }
-            else if self.error.is_some(){ SessionStatus::Error }
-            else if self.running(){ SessionStatus::Working } else {SessionStatus::Idle};
-        PaneStatus{status, agent:Some(self.title()),agent_id:Some(self.record.agent.clone().into()),
-            visible:self.visible,finished_unread:self.unread}
+    pub(crate) fn status(&self) -> PaneStatus {
+        let status = if !self.approvals.is_empty() {
+            SessionStatus::Waiting
+        } else if self.error.is_some() {
+            SessionStatus::Error
+        } else if self.running() {
+            SessionStatus::Working
+        } else {
+            SessionStatus::Idle
+        };
+        PaneStatus {
+            status,
+            agent: Some(self.title()),
+            agent_id: (self.locked() || self.available()).then(|| self.record.agent.clone().into()),
+            visible: self.visible,
+            finished_unread: self.unread,
+        }
     }
 
     pub(crate) fn set_visible(&mut self, visible:bool) {
@@ -258,7 +412,7 @@ impl ChatPane {
     }
 
     fn submit(&mut self,window:&mut Window,cx:&mut Context<Self>) {
-        if self.running() || !self.accepts_review() {return;}
+        if self.running() || !self.can_chat() {return;}
         let text=self.input.read(cx).value().to_string();
         if text.trim().is_empty() {return;}
         if text.len()>MAX_PROMPT_BYTES {
@@ -312,7 +466,7 @@ impl ChatPane {
     fn finish(&mut self,cancelled:bool,cx:&mut Context<Self>) {
         if self.busy_since.take().is_some() {
             if let Some(turn)=self.turns.last_mut(){turn.interrupted=cancelled;}
-            self.unread=!self.visible;
+            self.unread = !self.visible;
             self.save();
         }
         self.stopping=false;
@@ -329,9 +483,13 @@ impl ChatPane {
                 cx.emit(ChatPaneEvent::Changed);
             }
             ChatEvent::Models{choices}=>self.models=choices,
-            ChatEvent::Text{text}=>if let Some(turn)=self.turns.last_mut(){
-                if turn.reply.len() < 1024*1024 { turn.reply.push_str(&text); }
-            },
+            ChatEvent::Text { text } => {
+                if let Some(turn) = self.turns.last_mut()
+                    && turn.reply.len() < 1024 * 1024
+                {
+                    turn.reply.push_str(&text);
+                }
+            }
             ChatEvent::Activity{title}=>if let Some(turn)=self.turns.last_mut() && turn.activities.last()!=Some(&title) {
                 if turn.activities.len()>=100 {turn.activities.remove(0);}
                 turn.activities.push(title);
@@ -354,14 +512,77 @@ impl ChatPane {
         }
     }
 
-    fn launch_terminal(&self,cx:&mut Context<Self>) {
-        let fork=self.fork_id();
-        if let Some(command)=chat::terminal_command(self.agent(),fork) {
-            cx.emit(ChatPaneEvent::Terminal{title:self.agent().name.clone(),command});
+    fn launch_terminal(&self, cx: &mut Context<Self>) {
+        if !self.available() {
+            return;
+        }
+        let fork = self.fork_id();
+        if let Some(command) = chat::terminal_command(self.agent(), fork) {
+            cx.emit(ChatPaneEvent::Terminal {
+                title: self.agent().name.clone(),
+                command,
+            });
         }
     }
 
     fn fork_id(&self) -> Option<&str> {
         self.record.session.as_deref().filter(|_|matches!(self.record.agent.as_str(),"claude"|"codex"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_chats_prefer_a_usable_default_then_catalog_order() {
+        let mut catalog = builtin_catalog();
+        let installed = ["gemini", "codex"]
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        assert_eq!(
+            initial_agent(&catalog, &installed, "gemini"),
+            Some("gemini")
+        );
+        assert_eq!(initial_agent(&catalog, &installed, "claude"), Some("codex"));
+        assert_eq!(initial_agent(&catalog, &installed, ""), Some("codex"));
+        catalog
+            .iter_mut()
+            .find(|agent| agent.id == "codex")
+            .unwrap()
+            .enabled = false;
+        assert_eq!(initial_agent(&catalog, &installed, "codex"), Some("gemini"));
+        assert_eq!(initial_agent(&catalog, &HashSet::new(), "claude"), None);
+    }
+
+    #[test]
+    fn terminal_only_alias_does_not_select_a_missing_remote_chat_executable() {
+        let mut entry = cob_server_protocol::AgentDiscoveryEntry {
+            id: "dsh".into(),
+            installed: true,
+            version: None,
+            path: Some("/usr/bin/dsh-tui".into()),
+            health: cob_server_protocol::AgentHealthDto::Ok,
+        };
+        assert!(!remote_agent_available(&entry));
+        entry.path = Some(r"C:\Tools\dsh-tui.exe".into());
+        assert!(!remote_agent_available(&entry));
+        entry.path = Some("/usr/bin/dsh".into());
+        assert!(remote_agent_available(&entry));
+    }
+
+    #[test]
+    fn chat_capable_agents_take_priority_over_terminal_only_entries() {
+        let catalog = builtin_catalog();
+        let cli = &catalog
+            .iter()
+            .find(|a| a.enabled && chat::driver(&a.id).is_none())
+            .unwrap()
+            .id;
+        let mut installed = HashSet::from([cli.clone()]);
+        assert_eq!(initial_agent(&catalog, &installed, ""), Some(cli.as_str()));
+        installed.insert("codex".into());
+        assert_eq!(initial_agent(&catalog, &installed, cli), Some("codex"));
     }
 }

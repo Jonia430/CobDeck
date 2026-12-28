@@ -1,7 +1,9 @@
 //! Git review using KIT for patch rendering and selection, host-verified
 //! hunk commands, and the regular file editor for the writable working copy.
 
+mod model;
 mod review;
+mod split;
 
 use std::{cell::Cell, ops::Range, rc::Rc};
 
@@ -12,7 +14,7 @@ use gpui_kit::component::diff::{
     Diff, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
@@ -71,15 +73,14 @@ fn preference_diff_mode(mode: DiffMode) -> DiffViewMode {
     }
 }
 
-gpui_kit::actions!(diff_find, [OpenFind]);
+gpui_kit::actions!(diff_find, [OpenFind, NextChange, PreviousChange]);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiffPaneEvent {
     OpenFile(String),
-    Edit(usize),
+    EditorAttached,
     Pin,
     Hunk(cob_server_protocol::GitAction),
-    Draft(String),
     CommitAction { operation: String, hash: String },
 }
 
@@ -106,16 +107,25 @@ struct CommitHeader {
 enum DiffDocument {
     Empty,
     Patch(String),
-    Review { patch: String, revision: String },
+    Review {
+        patch: String,
+        revision: Option<String>,
+        source: Option<std::sync::Arc<model::Source>>,
+    },
     Binary,
     Truncated,
-    Commit { header: CommitHeader, patch: String },
+    Commit {
+        header: CommitHeader,
+        patch: String,
+    },
 }
 
 impl DiffDocument {
     fn patch_text(&self) -> Option<&str> {
         match self {
-            Self::Patch(patch) | Self::Review { patch, .. } | Self::Commit { patch, .. } => Some(patch),
+            Self::Patch(patch) | Self::Review { patch, .. } | Self::Commit { patch, .. } => {
+                Some(patch)
+            }
             _ => None,
         }
     }
@@ -138,7 +148,7 @@ fn diff_document(diff: Option<FileDiff>) -> DiffDocument {
     if diff.truncated {
         return DiffDocument::Truncated;
     }
-    cob_git::unified_patch(&diff)
+    cob_git::full_context_patch(&diff)
         .map(DiffDocument::Patch)
         .unwrap_or(DiffDocument::Empty)
 }
@@ -227,7 +237,9 @@ pub struct DiffPane {
 
 impl DiffPane {
     #[cfg(test)]
-    pub(crate) fn patch_contains(&self, text: &str) -> bool { self.patch_text.contains(text) }
+    pub(crate) fn patch_contains(&self, text: &str) -> bool {
+        self.patch_text.contains(text)
+    }
     pub fn new(
         backend: Backend,
         path: String,
@@ -307,7 +319,9 @@ impl DiffPane {
         );
         let mut this = Self {
             review: review::Review::default(),
-            stash: commit.as_deref().is_some_and(|hash| hash.starts_with("stash:")),
+            stash: commit
+                .as_deref()
+                .is_some_and(|hash| hash.starts_with("stash:")),
             backend,
             path,
             orig_path,
@@ -400,10 +414,14 @@ impl DiffPane {
         if self.mode == mode {
             return;
         }
+        if self.editor().is_some_and(|e| e.read(cx).is_dirty()) {
+            return;
+        }
         self.mode = mode;
-        if let Some(state) = &self.state && self.editor().is_none() {
+        if let Some(state) = &self.state {
             state.update(cx, |state, cx| state.set_mode(mode, cx));
         }
+        self.focus_on_load = true;
         cx.notify();
     }
 
@@ -412,6 +430,12 @@ impl DiffPane {
     }
 
     fn move_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.mode == DiffMode::Split
+            && let Some(split) = &mut self.review.split
+        {
+            split.move_change(forward, cx);
+            return;
+        }
         let Some(state) = &self.state else {
             return;
         };
@@ -435,12 +459,12 @@ impl DiffPane {
         self.find_open = false;
         self.find_matches.clear();
         self.find_index = 0;
+        if let Some(split) = &self.review.split {
+            split.highlight(&[], 0, cx);
+        }
         self.find
             .update(cx, |input, cx| input.set_value("", window, cx));
-        if let Some(state) = &self.state {
-            let handle = state.read(cx).focus_handle(cx);
-            handle.focus(window, cx);
-        }
+        self.focus(window, cx);
         cx.notify();
     }
 
@@ -453,16 +477,37 @@ impl DiffPane {
     }
 
     fn refresh_find(&mut self, cx: &mut Context<Self>) {
+        self.refresh_find_results(true, cx);
+    }
+
+    fn refresh_find_results(&mut self, reveal: bool, cx: &mut Context<Self>) {
         let query = self.find.read(cx).value().to_string();
         self.find_matches.clear();
-        self.find_index = 0;
         if !query.is_empty()
             && let Some(state) = &self.state
         {
             let state = state.read(cx);
-            self.find_matches = diff_find_matches(&self.patch_text, state.files(), &query);
+            self.find_matches = if self.mode == DiffMode::Split
+                && let Some(split) = &self.review.split
+                && let [file] = state.files()
+            {
+                split.find_matches(file.path(), &query)
+            } else {
+                diff_find_matches(&self.patch_text, state.files(), &query)
+            };
         }
-        self.reveal_active_match(cx);
+        if reveal {
+            self.find_index = 0;
+            self.reveal_active_match(cx);
+        } else {
+            // Repaint matches after an edit without stealing the user's caret.
+            self.find_index = self
+                .find_index
+                .min(self.find_matches.len().saturating_sub(1));
+            if let Some(split) = &self.review.split {
+                split.highlight(&self.find_matches, self.find_index, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -476,7 +521,12 @@ impl DiffPane {
         cx.notify();
     }
 
-    fn reveal_active_match(&self, cx: &mut Context<Self>) {
+    fn reveal_active_match(&mut self, cx: &mut Context<Self>) {
+        if self.mode == DiffMode::Split
+            && let Some(split) = &self.review.split
+        {
+            split.highlight(&self.find_matches, self.find_index, cx);
+        }
         let Some(position) = self
             .find_matches
             .get(self.find_index)
@@ -484,7 +534,11 @@ impl DiffPane {
         else {
             return;
         };
-        if let Some(state) = &self.state {
+        if self.mode == DiffMode::Split
+            && let Some(split) = &mut self.review.split
+        {
+            split.reveal_match(&position, &self.find_matches[self.find_index].span, cx);
+        } else if let Some(state) = &self.state {
             state.update(cx, |state, cx| state.scroll_to_line(position, cx));
         }
     }
@@ -494,10 +548,16 @@ impl DiffPane {
     /// while there is no viewer (loading or an error) so the shell can keep
     /// the window's root focus instead.
     pub(crate) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |editor,cx|editor.focus(window, cx));
+        if self.mode == DiffMode::Split
+            && let Some(split) = &self.review.split
+        {
+            split.focus(window, cx);
             self.focus_on_load = false;
             return true;
+        }
+        if self.mode == DiffMode::Split && self.review.pending.is_some() {
+            self.focus_on_load = true;
+            return false;
         }
         let Some(state) = &self.state else {
             // The patch is still loading; take focus when the viewer appears.
@@ -516,6 +576,10 @@ impl DiffPane {
     /// patch keeps it (scroll, selection, highlighting) untouched.
     pub(crate) fn load(&mut self, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
+        self.review.reload_when_clean = self.editor().is_some_and(|e| e.read(cx).is_dirty());
+        if self.review.reload_when_clean {
+            return;
+        }
         let generation = self.load_generation;
         let path = self.path.clone();
         let orig_path = self.orig_path.clone();
@@ -526,12 +590,24 @@ impl DiffPane {
         let (tx, rx) = async_channel::bounded(1);
         let backend = self.backend.clone();
         runtime::runtime().spawn(async move {
+            let mut content = None;
             let result = if let Some(revision) = commit {
                 if stash {
-                    backend.git_stash_show(revision.trim_start_matches("stash:").into()).resolve().await
-                        .map(|result| if result.truncated { DiffDocument::Truncated } else { commit_document(commit_detail_from_protocol(result)) })
+                    backend
+                        .git_stash_show(revision.trim_start_matches("stash:").into())
+                        .resolve()
+                        .await
+                        .map(|result| {
+                            if result.truncated {
+                                DiffDocument::Truncated
+                            } else {
+                                commit_document(commit_detail_from_protocol(result))
+                            }
+                        })
                         .map_err(|error| error.to_string())
-                } else { load_git_commit(&backend, &revision).await }
+                } else {
+                    load_git_commit(&backend, &revision).await
+                }
             } else if let Some(left) = comparison_left {
                 match backend {
                     Backend::Local(fs) => tokio::task::spawn_blocking(move || {
@@ -545,29 +621,45 @@ impl DiffPane {
                         .map(diff_document),
                 }
             } else {
-                load_git_diff(&backend, &path, orig_path.as_deref(), staged).await
+                let document = load_git_diff(&backend, &path, orig_path.as_deref(), staged).await;
+                if let Ok(doc) = &document {
+                    content = working_copy(&backend, &path, staged, doc).await;
+                }
+                document
             };
-            let _ = tx.send(result).await;
+            let _ = tx.send((result, content)).await;
         });
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
+            let Ok((result, content)) = rx.recv().await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
                 if this.load_generation == generation {
-                    this.finish_load(result, cx);
+                    this.finish_load(result, content, cx);
                 }
             });
         })
         .detach();
     }
 
-    fn finish_load(&mut self, result: Result<DiffDocument, String>, cx: &mut Context<Self>) {
-        self.review.update_revision(result.as_ref().ok(), cx);
+    fn finish_load(
+        &mut self,
+        result: Result<DiffDocument, String>,
+        content: Option<cob_fs::FileContent>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor().is_some_and(|e| e.read(cx).is_dirty()) {
+            self.review.reload_when_clean = true;
+            return;
+        }
+        let same = self
+            .review
+            .update_document(result.as_ref().ok(), content, cx);
         if self.state.is_some()
+            && same
             && let Ok(document) = &result
             && let Some(patch) = document.patch_text()
-            && patch == &self.patch_text
+            && patch == self.patch_text
             && document.commit_header() == self.commit_header.as_ref()
         {
             return;
@@ -716,7 +808,9 @@ impl DiffPane {
                 cx.notify();
                 return;
             }
-            DiffDocument::Review { patch, .. } | DiffDocument::Patch(patch) | DiffDocument::Commit { patch, .. } => patch,
+            DiffDocument::Review { patch, .. }
+            | DiffDocument::Patch(patch)
+            | DiffDocument::Commit { patch, .. } => patch,
         };
         let language = if self.is_commit() {
             String::new()
@@ -745,14 +839,19 @@ impl DiffPane {
         };
         self.review.index_patch(&patch, &files);
         self.patch_text = patch;
-        let mode = self.effective_mode();
-        self.state = Some(cx.new(|cx| DiffState::new(files, cx).with_mode(mode)));
-        self.refresh_find(cx);
+        self.state = Some(cx.new(|cx| {
+            DiffState::new(files, cx)
+                .with_mode(self.mode)
+                .with_context_lines((!self.review.expanded).then_some(3))
+        }));
+        if self.mode != DiffMode::Split || self.review.pending.is_none() {
+            self.refresh_find(cx);
+        }
         cx.notify();
     }
 
     fn mode_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mode = self.effective_mode();
+        let mode = self.mode;
         let find_open = self.find_open;
         let drag_area = crate::pane_dock::attach_pane_drag(
             div()
@@ -780,13 +879,17 @@ impl DiffPane {
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
-            .when(self.editor().is_none(), |bar| bar.child(
+            .child(
                 ButtonGroup::new("v1-diff-mode")
                     .outline()
+                    .small()
                     .compact()
                     .child(
                         Button::new("v1-diff-unified")
                             .label(tr("Unified"))
+                            .when(self.editor().is_some_and(|e| e.read(cx).is_dirty()), |b| {
+                                b.disabled(true).tooltip(tr("文件有未保存的编辑，请先保存"))
+                            })
                             .selected(mode == DiffMode::Unified)
                             .toggled(mode == DiffMode::Unified),
                     )
@@ -805,11 +908,14 @@ impl DiffPane {
                             return;
                         };
                         this.set_mode(mode, cx);
+                        if this.mode != mode {
+                            return;
+                        }
                         prefs::update(cx, |prefs| {
                             prefs.diff_mode = preference_diff_mode(mode);
                         });
                     })),
-            ))
+            )
             .child(self.review_tools(cx))
             .child(drag_area)
             .child(
@@ -1049,6 +1155,35 @@ fn load_local_comparison(
     )))
 }
 
+/// Only the file API supplies the original encoding and the version
+/// precondition for saving. A partial patch or a concurrent write leaves
+/// the review readable without exposing a stale editable buffer.
+async fn working_copy(
+    fs: &Backend,
+    path: &str,
+    staged: bool,
+    document: &DiffDocument,
+) -> Option<cob_fs::FileContent> {
+    let DiffDocument::Review {
+        source: Some(source),
+        ..
+    } = document
+    else {
+        return None;
+    };
+    if staged || !source.exists[1] {
+        return None;
+    }
+    fs.read_file(path).resolve().await.ok().filter(|file| {
+        file.path == path
+            && !file.etag.is_empty()
+            && !file.binary
+            && !file.truncated
+            && !file.image
+            && file.text == source.text[1]
+    })
+}
+
 async fn load_git_diff(
     fs: &Backend,
     path: &str,
@@ -1069,6 +1204,16 @@ async fn load_git_diff(
     if diff.text.is_empty() {
         return Ok(DiffDocument::Empty);
     }
+    if let Some(context) = diff.context {
+        let patch = context.patch.unwrap_or(diff.text);
+        let source = model::Source::parse(&patch, [context.old_final_lf, context.new_final_lf])
+            .map(std::sync::Arc::new);
+        return Ok(DiffDocument::Review {
+            patch,
+            revision: diff.review_id,
+            source,
+        });
+    }
     // Local patches already passed the native per-side byte and line limits.
     // Applying the wire cap again would hide valid large replacements.
     let document = if fs.is_remote() {
@@ -1077,7 +1222,11 @@ async fn load_git_diff(
         DiffDocument::Patch(diff.text)
     };
     Ok(match (document, diff.review_id) {
-        (DiffDocument::Patch(patch), Some(revision)) => DiffDocument::Review { patch, revision },
+        (DiffDocument::Patch(patch), Some(revision)) => DiffDocument::Review {
+            patch,
+            revision: Some(revision),
+            source: None,
+        },
         (other, _) => other,
     })
 }
@@ -1272,6 +1421,7 @@ fn horizontal_selection_autoscroll_delta(
 
 impl Render for DiffPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_split(window, cx);
         if self.focus_on_load && self.state.is_some() {
             self.focus(window, cx);
         }
@@ -1281,9 +1431,28 @@ impl Render for DiffPane {
         let warning = cx.theme().warning;
 
         let mut body = v_flex()
+            .key_context("FileDiff")
             .size_full()
             .bg(bg)
             .text_color(fg)
+            .on_action(cx.listener(|this, _: &NextChange, _, cx| this.move_change(true, cx)))
+            .on_action(cx.listener(|this, _: &PreviousChange, _, cx| this.move_change(false, cx)))
+            // The two embedded editors each have a native Search binding.
+            // Route that action to the shared cross-side search UI.
+            .capture_action(cx.listener(
+                |this, _: &gpui_kit::component::input::Search, window, cx| {
+                    this.open_find(window, cx);
+                    cx.stop_propagation();
+                },
+            ))
+            .capture_action(cx.listener(
+                |this, _: &gpui_kit::component::input::Escape, window, cx| {
+                    if this.find_open && this.find.read(cx).focus_handle(cx).is_focused(window) {
+                        this.close_find(window, cx);
+                        cx.stop_propagation();
+                    }
+                },
+            ))
             .on_action(cx.listener(|this, _: &OpenFind, window, cx| {
                 this.open_find(window, cx);
             }));
@@ -1292,7 +1461,7 @@ impl Render for DiffPane {
             body = body.child(banner);
         }
         body = body.child(self.mode_toolbar(cx));
-        body = body.children(self.review_bars(cx));
+        body = body.children(self.review_message(cx));
         if self.find_open {
             body = body.child(self.find_bar(cx));
         }
@@ -1308,6 +1477,9 @@ impl Render for DiffPane {
             );
         }
 
+        if self.mode == DiffMode::Split && self.review.split.is_some() {
+            return body.child(self.render_split(cx));
+        }
         let highlights = self.find_highlights(cx);
         let content: AnyElement = if let Some(state) = &self.state {
             // The kit component renders its own file header (name, status,
@@ -1406,18 +1578,13 @@ impl Render for DiffPane {
             );
 
         let viewer = div()
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .child(content)
-                .child(selection_scroll_overlay);
-        if let Some(editor) = self.editor() {
-            body.child(h_flex().flex_1().min_h_0().w_full().items_stretch().child(viewer)
-                .child(div().flex_1().min_w_0().h_full().border_l_1().border_color(cx.theme().border).child(editor.clone())))
-        } else {
-            body.child(viewer)
-        }
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(content)
+            .child(selection_scroll_overlay);
+        body.child(viewer)
     }
 }
 
@@ -1694,10 +1861,230 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn split_diff_expands_real_context_and_keeps_rows_in_sync(cx: &mut TestAppContext) {
+        use gpui_kit::base::test_support::find_all;
+        use std::time::{Duration, Instant};
+        fn paint(cx: &mut VisualTestContext) {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                for _ in 0..4 {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                }
+            });
+        }
+        fn click(cx: &mut VisualTestContext, id: impl Into<ElementId>) {
+            let id = id.into();
+            let center = cx.update(|window, _| {
+                find_all(window, &[], &id)
+                    .first()
+                    .unwrap_or_else(|| panic!("missing {id:?}"))
+                    .bounds()
+                    .center()
+            });
+            cx.simulate_click(center, Modifiers::default());
+            paint(cx);
+        }
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::app::bind_keys(cx);
+            prefs::install(cx);
+            cx.global_mut::<Prefs>().diff_mode = DiffViewMode::Split;
+            cx.global_mut::<Prefs>().auto_save = prefs::AutoSaveMode::Off;
+        });
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "--quiet"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        let base = (0..120)
+            .map(|i| match i {
+                1 => "fn example() {\n".to_owned(),
+                117 => "}\n".to_owned(),
+                _ => format!("// 第 {i} 行\n"),
+            })
+            .collect::<String>();
+        let work = base
+            .replace(
+                "// 第 11 行\n",
+                &format!("// 新增一行\n// {}\n", "长行 ".repeat(95)),
+            )
+            .replace("// 第 86 行\n", "// 编辑后\n");
+        fs::write(root.join("lib.rs"), &base).unwrap();
+        git(root, &["add", "lib.rs"]);
+        fs::write(root.join("lib.rs"), &work).unwrap();
+        let backend = Backend::local(root).unwrap();
+        let slot = Rc::new(std::cell::RefCell::new(None));
+        let view = slot.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let pane =
+                cx.new(|cx| DiffPane::new(backend, "lib.rs".into(), None, false, window, cx));
+            *view.borrow_mut() = Some(pane.clone());
+            let harness = cx.new(|_| DiffPaneHarness { pane });
+            gpui_kit::base::Root::new(harness, window, cx)
+        });
+        cx.simulate_resize(gpui_kit::size(px(1320.), px(760.)));
+        let pane = slot.borrow_mut().take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let [left, right] = loop {
+            paint(cx);
+            if let Some(states) = cx.update(|_, cx| pane.read(cx).split_states()) {
+                break states;
+            }
+            assert!(Instant::now() < deadline, "split view has not loaded");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let aligned = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let l = left.read(cx).display_map();
+                let r = right.read(cx).display_map();
+                for (a, b) in [(0, 0), (11, 11), (12, 13), (86, 87), (119, 120)] {
+                    assert_eq!(
+                        l.buffer_line_to_display_row(a),
+                        r.buffer_line_to_display_row(b),
+                        "line pair {a}/{b}"
+                    );
+                }
+            })
+        };
+        cx.update(|window, cx| {
+            assert_eq!(left.read(cx).text().to_string(), base);
+            assert_eq!(right.read(cx).text().to_string(), work);
+            for state in [&left, &right] {
+                assert_eq!(state.read(cx).display_map().folded_ranges().len(), 3);
+            }
+            for (index, line) in [(0, 11), (1, 87)] {
+                let rail =
+                    find_all(window, &[], &("hunk-stage", index as usize).into())[0].bounds();
+                let row = right.read(cx).row_bounds(line).unwrap();
+                assert!(
+                    (rail.center().y - row.center().y).abs() < px(3.),
+                    "rail {rail:?} and row {row:?}"
+                );
+            }
+        });
+        aligned(cx);
+        click(cx, ("diff-expand", 1usize));
+        cx.update(|_, cx| {
+            for state in [&left, &right] {
+                let map = state.read(cx).display_map();
+                assert_eq!(map.folded_ranges().len(), 2);
+                assert!(map.buffer_line_to_display_row_range(55).is_some());
+            }
+        });
+        click(cx, "diff-context");
+        cx.update(|_, cx| {
+            for state in [&left, &right] {
+                assert!(state.read(cx).display_map().folded_ranges().is_empty());
+            }
+            right.update(cx, |s, cx| s.set_scroll_y_f64(-700., cx));
+        });
+        paint(cx);
+        cx.update(|_, cx| {
+            assert!(right.read(cx).scroll_y_f64() < -600.);
+            assert!((left.read(cx).scroll_y_f64() - right.read(cx).scroll_y_f64()).abs() < 1.);
+        });
+        click(cx, "diff-wrap");
+        paint(cx);
+        aligned(cx);
+        click(cx, "diff-context");
+        cx.update(|window, cx| pane.update(cx, |pane, cx| pane.focus(window, cx)));
+        cx.simulate_keystrokes("ctrl-f");
+        paint(cx);
+        cx.update(|window, cx| {
+            assert!(pane.read(cx).find_open);
+            assert!(
+                pane.read(cx)
+                    .find
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+        cx.simulate_input("第 55 行");
+        paint(cx);
+        cx.update(|_, cx| {
+            assert_eq!(pane.read(cx).find_matches.len(), 1);
+            assert!(left.read(cx).row_bounds(55).is_some());
+            assert!(right.read(cx).row_bounds(56).is_some());
+        });
+        aligned(cx);
+        // Edit a line that was initially hidden. A live diff must not move
+        // the insertion point back to the first hit in the open find bar.
+        let offset = cx.update(|window, cx| {
+            right.update(cx, |s, cx| {
+                use gpui_kit::component::input::RopeExt as _;
+                let offset = s.text().line_start_offset(56);
+                s.focus(window, cx);
+                s.set_selected_range(offset..offset, cx);
+                offset
+            })
+        });
+        cx.simulate_input("新增 ");
+        paint(cx);
+        cx.background_executor
+            .advance_clock(Duration::from_millis(200));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            paint(cx);
+            if cx.update(|_, cx| {
+                pane.read(cx)
+                    .review
+                    .split
+                    .as_ref()
+                    .unwrap()
+                    .source
+                    .hunks
+                    .len()
+                    == 3
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the new edit should create a third hunk"
+            );
+        }
+        cx.update(|window, cx| {
+            assert_eq!(right.read(cx).cursor(), offset + "新增 ".len());
+            assert_eq!(pane.read(cx).find_matches.len(), 2);
+            assert!(find_all(window, &[], &("hunk-stage", 0usize).into()).is_empty());
+            let unified = find_all(window, &[], &"v1-diff-unified".into());
+            assert_eq!(unified[0].disabled(), Some(true));
+        });
+        cx.simulate_keystrokes("ctrl-z");
+        paint(cx);
+        cx.update(|window, cx| {
+            assert_eq!(right.read(cx).text().to_string(), work);
+            assert_eq!(
+                pane.read(cx)
+                    .review
+                    .split
+                    .as_ref()
+                    .unwrap()
+                    .source
+                    .hunks
+                    .len(),
+                2
+            );
+            assert_eq!(pane.read(cx).find_matches.len(), 1);
+            pane.read(cx)
+                .find
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        });
+        cx.simulate_keystrokes("escape");
+        paint(cx);
+        cx.update(|_, cx| assert!(!pane.read(cx).find_open));
+    }
+
+    #[gpui_kit::test]
     fn dragging_a_diff_selection_past_the_right_edge_scrolls_and_extends(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             prefs::install(cx);
+            cx.global_mut::<Prefs>().diff_mode = DiffViewMode::Unified;
         });
         // Git completes on the desktop runtime, which may wake GPUI from another thread.
         cx.executor().allow_parking();
@@ -1760,7 +2147,7 @@ mod tests {
             window.render_frame(cx);
         });
         draw(cx);
-        let initially_selected = cx.update(|window, cx| TextSelection::selected_text(window, cx));
+        let initially_selected = cx.update(TextSelection::selected_text);
         assert!(
             !initially_selected.is_empty(),
             "no selection from {start:?} to {edge:?}; source={source:?}, body={body:?}"
@@ -1779,7 +2166,7 @@ mod tests {
                 .any(|(before, after)| after < before),
             "the held selection must scroll the code: {before:?} -> {after:?}"
         );
-        let selected = cx.update(|window, cx| TextSelection::selected_text(window, cx));
+        let selected = cx.update(TextSelection::selected_text);
         assert!(
             selected.len() > initially_selected.len(),
             "the selection must extend into revealed text: {} -> {} bytes",
@@ -1933,6 +2320,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_edits_require_complete_context_and_matching_file_metadata() {
+        use cob_server_protocol::{FileContent, LineEnding, METHOD_FILES_READ, TextEncoding};
+        let (server, requests, _task) = open_server_fs(|method, params| {
+            let path = params["path"].as_str().unwrap();
+            match method {
+                METHOD_GIT_DIFF => {
+                    let mut result = serde_json::json!({
+                        "workspace_id":"ws-7", "path":path, "staged":false, "generation":4,
+                        "text":"--- a/f\n+++ b/f\n@@ -2,1 +2,1 @@\n-old\n+new\n",
+                        "review_id":"example", "binary":false, "truncated":false,
+                    });
+                    if path != "legacy" {
+                        result["context"] = serde_json::json!({
+                            "patch":"--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n top\n-old\n+new\n end\n",
+                            "old_final_lf":true, "new_final_lf":false,
+                        });
+                    }
+                    Ok(result)
+                }
+                METHOD_FILES_READ => Ok(serde_json::to_value(FileContent {
+                    workspace_id: "ws-7".into(),
+                    path: if path == "different" {
+                        "elsewhere".into()
+                    } else {
+                        path.into()
+                    },
+                    etag: "checked".into(),
+                    mtime: 2,
+                    size: 16,
+                    line_count: 3,
+                    language: "text".into(),
+                    binary: false,
+                    image: false,
+                    truncated: path == "partial",
+                    encoding: TextEncoding::Utf8Bom,
+                    eol: LineEnding::Crlf,
+                    text: if path == "changed" {
+                        "later".into()
+                    } else {
+                        "top\nnew\nend".into()
+                    },
+                })
+                .unwrap()),
+                other => panic!("unexpected request {other}"),
+            }
+        })
+        .await;
+        let fs = Backend::Server(server);
+        for path in ["legacy", "changed", "partial", "different", "current"] {
+            let document = load_git_diff(&fs, path, None, false).await.unwrap();
+            assert!(document.patch_text().unwrap().contains("+new"));
+            assert!(working_copy(&fs, path, true, &document).await.is_none());
+            let file = working_copy(&fs, path, false, &document).await;
+            if path == "current" {
+                let file = file.unwrap();
+                assert_eq!(file.text, "top\nnew\nend");
+                assert_eq!(file.etag, "checked");
+                assert_eq!(file.encoding, cob_fs::TextEncoding::Utf8Bom);
+                assert_eq!(file.eol, cob_fs::LineEnding::Crlf);
+            } else {
+                assert!(file.is_none(), "{path}");
+            }
+        }
+        // Staged comparisons and legacy reviews never fetch an editable file.
+        assert_eq!(recorded_params(&requests, METHOD_FILES_READ).len(), 4);
+    }
+
+    #[tokio::test]
     async fn server_diff_documents_map_empty_text_binary_and_truncated() {
         const PATCH: &str =
             "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n";
@@ -1941,6 +2396,7 @@ mod tests {
             let params: GitDiffParams = serde_json::from_value(params).unwrap();
             let result = match params.path.as_str() {
                 "empty.txt" => GitDiffResult {
+                    context: None,
                     review_id: None,
                     workspace_id: params.workspace_id,
                     generation: 4,
@@ -1951,6 +2407,7 @@ mod tests {
                     truncated: false,
                 },
                 "text.txt" | "renamed.txt" => GitDiffResult {
+                    context: None,
                     review_id: None,
                     workspace_id: params.workspace_id,
                     generation: 4,
@@ -1961,6 +2418,7 @@ mod tests {
                     truncated: false,
                 },
                 "binary.bin" => GitDiffResult {
+                    context: None,
                     review_id: None,
                     workspace_id: params.workspace_id,
                     generation: 4,
@@ -1971,6 +2429,7 @@ mod tests {
                     truncated: false,
                 },
                 "truncated.txt" => GitDiffResult {
+                    context: None,
                     review_id: None,
                     workspace_id: params.workspace_id,
                     generation: 4,

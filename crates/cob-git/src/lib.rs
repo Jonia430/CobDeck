@@ -79,16 +79,30 @@ fn pinned_command(root: &Path) -> Command {
 /// Draining on separate threads keeps a large diff from filling a pipe and
 /// deadlocking before the deadline.
 fn wait_with_timeout(
+    child: std::process::Child,
+    input: Option<String>,
+    timeout: Duration,
+) -> Result<Output, GitError> {
+    wait_with_output_limit(child, input, timeout, u64::MAX)
+}
+
+fn wait_with_output_limit(
     mut child: std::process::Child,
     input: Option<String>,
     timeout: Duration,
+    output_limit: u64,
 ) -> Result<Output, GitError> {
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let stdout_reader = std::thread::spawn(move || {
         let mut buffer = Vec::new();
         if let Some(pipe) = stdout.as_mut() {
-            let _ = pipe.read_to_end(&mut buffer);
+            let _ = (&mut *pipe).take(output_limit).read_to_end(&mut buffer);
+            // Never close a full-context Git pipe mid-write. Keep draining
+            // without retaining data beyond the preview budget.
+            if buffer.len() as u64 == output_limit {
+                let _ = std::io::copy(pipe, &mut std::io::sink());
+            }
         }
         buffer
     });
@@ -915,6 +929,16 @@ impl FileDiff {
 /// view Git would produce. Returns `None` when there is nothing to show
 /// (unchanged, binary, or truncated) so callers can pick their own message.
 pub fn unified_patch(diff: &FileDiff) -> Option<String> {
+    render_patch(diff, false)
+}
+
+/// Same hunk boundaries and ordering as the actionable patch, including the
+/// unchanged source between hunks so a viewer can expand it without I/O.
+pub fn full_context_patch(diff: &FileDiff) -> Option<String> {
+    render_patch(diff, true)
+}
+
+fn render_patch(diff: &FileDiff, full: bool) -> Option<String> {
     if diff.binary || diff.truncated || diff.hunks.is_empty() {
         return None;
     }
@@ -933,11 +957,20 @@ pub fn unified_patch(diff: &FileDiff) -> Option<String> {
     // A plain `---`/`+++` pair is enough for the viewer's parser and avoids
     // the ambiguity a `diff --git` line has for paths containing spaces.
     patch.push_str(&format!("--- {old_name}\n+++ {new_name}\n"));
-    for hunk in &diff.hunks {
-        let rows = diff
-            .rows
-            .get(hunk.first_row()..hunk.last_row())
-            .filter(|rows| !rows.is_empty())?;
+    for (index, hunk) in diff.hunks.iter().enumerate() {
+        let start = if full && index == 0 {
+            0
+        } else {
+            hunk.first_row()
+        };
+        let end = if full {
+            diff.hunks
+                .get(index + 1)
+                .map_or(diff.rows.len(), DiffHunk::first_row)
+        } else {
+            hunk.last_row()
+        };
+        let rows = diff.rows.get(start..end).filter(|rows| !rows.is_empty())?;
         let mut body = String::new();
         let mut old_lines = 0usize;
         let mut new_lines = 0usize;
@@ -982,12 +1015,12 @@ pub fn unified_patch(diff: &FileDiff) -> Option<String> {
         // A side that does not exist names line zero, matching `git diff`'s
         // `-0,0` / `+0,0` convention; a present side is one-based.
         let old_start = if diff.old_exists {
-            hunk.old_start() + 1
+            rows[0].old_pos + 1
         } else {
             0
         };
         let new_start = if diff.new_exists {
-            hunk.new_start() + 1
+            rows[0].new_pos + 1
         } else {
             0
         };
@@ -1047,6 +1080,23 @@ mod unified_patch_tests {
             patch.contains(" line 1\n-line 2\n+LINE 2\n line 3\n"),
             "{patch}"
         );
+    }
+
+    #[test]
+    fn only_touching_three_line_context_windows_merge() {
+        let old: String = (1..=25).map(|n| format!("line {n}\n")).collect();
+        for (gap, expected) in [(6, 1), (7, 2), (12, 2)] {
+            let second = 5 + gap + 1;
+            let new = old
+                .replace("line 5\n", "first\n")
+                .replace(&format!("line {second}\n"), "second\n");
+            let patch = patch(Some(old.as_bytes()), Some(new.as_bytes())).unwrap();
+            assert_eq!(
+                patch.matches("@@ -").count(),
+                expected,
+                "gap {gap}: {patch}"
+            );
+        }
     }
 
     #[test]
@@ -1639,9 +1689,9 @@ fn build_aligned_diff(old: &[String], new: &[String]) -> (Vec<DiffRow>, Vec<Diff
         let start = row.saturating_sub(CONTEXT_LINES);
         let end = (row + 1 + CONTEXT_LINES).min(rows.len());
         match ranges.last_mut() {
-            // Merge hunks whose unchanged gap is at most twice the context,
-            // like Git does, so one edit does not produce a wall of hunks.
-            Some(last) if start <= last.1 + CONTEXT_LINES * 2 => {
+            // Both half-open ranges already include their context. Git
+            // merges them only when those expanded ranges touch or overlap.
+            Some(last) if start <= last.1 => {
                 last.1 = last.1.max(end);
             }
             _ => ranges.push((start, end)),
@@ -1654,11 +1704,7 @@ fn build_aligned_diff(old: &[String], new: &[String]) -> (Vec<DiffRow>, Vec<Diff
         let old_end = last.old_pos + usize::from(last.consumes_old());
         let new_start = first.new_pos;
         let new_end = last.new_pos + usize::from(last.consumes_new());
-        let first_change_row = changed
-            .iter()
-            .copied()
-            .find(|&row| row >= start && row < end)
-            .unwrap_or(start);
+        let first_change_row = changed[changed.partition_point(|&row| row < start)];
         let change_rows = (start..end)
             .filter(|&row| rows[row].kind != DiffRowKind::Context)
             .count();
@@ -2488,18 +2534,24 @@ impl GitRepo {
         // `git stash show <commit>` accepts the stash commit itself, so this
         // works even when another stash shifts `stash@{n}` in the meantime.
         let reference = self.stash_reference(commit)?;
-        match self.run(&[
+        match self.run_expandable_patch(&[
             "stash",
             "show",
             "--patch",
             "--include-untracked",
             "--no-color",
+            "--no-ext-diff",
             reference.as_str(),
         ]) {
             Ok(output) => Ok(output),
-            Err(error) if error.is_unsupported_stash_option() => {
-                self.run(&["stash", "show", "--patch", "--no-color", reference.as_str()])
-            }
+            Err(error) if error.is_unsupported_stash_option() => self.run_expandable_patch(&[
+                "stash",
+                "show",
+                "--patch",
+                "--no-color",
+                "--no-ext-diff",
+                reference.as_str(),
+            ]),
             Err(error) => Err(error),
         }
     }
@@ -2594,8 +2646,32 @@ impl GitRepo {
         let root = self.root.to_string_lossy();
         let command = cob_gitcmd::show_commit(&root, revision)
             .map_err(|error| GitError::new(error.to_string()))?;
-        let output = self.run_command(&command)?;
+        let args = command.args();
+        let refs: Vec<_> = args.iter().map(String::as_str).collect();
+        let output = self.run_expandable_patch(&refs)?;
         Ok(parse_commit_detail(&output))
+    }
+
+    /// History and stash views use KIT's own foldable patch. Keep compact
+    /// patches available for large commits where the unchanged context alone
+    /// would otherwise cause a previously viewable diff to be truncated.
+    fn run_expandable_patch(&self, args: &[&str]) -> Result<String, GitError> {
+        let mut command = pinned_command(&self.root);
+        command
+            .arg("-c")
+            .arg(format!("diff.context={MAX_DIFF_LINES}"))
+            .args(args);
+        let child = command
+            .spawn()
+            .map_err(|error| GitError::io(format!("git not available: {error}")))?;
+        let output = wait_with_output_limit(child, None, COMMAND_TIMEOUT, FILE_LIMIT as u64 + 1)?;
+        if !output.status.success() {
+            return Err(git_failure(&output));
+        }
+        if output.stdout.len() > FILE_LIMIT {
+            return self.run(args);
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     /// Run a command built by the shared `cob-gitcmd` layer. The same value

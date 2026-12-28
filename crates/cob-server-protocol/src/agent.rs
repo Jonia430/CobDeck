@@ -25,7 +25,7 @@
 //!   server clears the latch in the session tracker and the resulting
 //!   [`AgentSnapshot`] change is pushed on [`TOPIC_AGENT_CHANGED`]. An unknown
 //!   session is `not_found`.
-//! - `agent.discover` takes no parameters and returns [`AgentDiscoveryResult`]:
+//! - `agent.discover` takes optional [`AgentDiscoveryParams`] and returns [`AgentDiscoveryResult`]:
 //!   the server host's local agent discovery in registry order, with one
 //!   [`AgentDiscoveryEntry`] per registry agent. `installed` is true when the
 //!   agent executable was found, `path` is that executable, `version` is the
@@ -54,7 +54,7 @@ pub const METHOD_AGENT_RESPOND: &str = "agent.respond";
 /// unknown session is `not_found`; malformed parameters map to
 /// `invalid_params`.
 pub const METHOD_AGENT_SEEN: &str = "agent.seen";
-/// `agent.discover` takes no parameters and returns [`AgentDiscoveryResult`]:
+/// `agent.discover` takes optional [`AgentDiscoveryParams`] and returns [`AgentDiscoveryResult`],
 /// local agent discovery on the server host in registry order.
 pub const METHOD_AGENT_DISCOVER: &str = "agent.discover";
 
@@ -170,6 +170,14 @@ pub enum AgentHealthDto {
     Ok,
     Missing,
     ProbeFailed,
+}
+
+/// An empty request still probes versions for the settings page. The
+/// picker needs only the executable that the chat launcher would use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDiscoveryParams {
+    #[serde(default)]
+    pub for_chat: bool,
 }
 
 /// One agent discovered on the server host.

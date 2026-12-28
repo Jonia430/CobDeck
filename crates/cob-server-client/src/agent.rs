@@ -64,6 +64,16 @@ impl Client {
         decode_result(METHOD_AGENT_DISCOVER, value)
     }
 
+    /// Ask for launchers without version probes. Older servers ignore
+    /// the extra field and return their normal discovery result.
+    pub async fn agent_discover_for_chat(&self) -> Result<AgentDiscoveryResult, ClientError> {
+        self.request_typed(
+            METHOD_AGENT_DISCOVER,
+            &cob_server_protocol::AgentDiscoveryParams { for_chat: true },
+        )
+        .await
+    }
+
     /// `agent.seen` RPC: acknowledge the session's `finished_unread` latch.
     ///
     /// The server clears the latch and pushes the resulting snapshot change on

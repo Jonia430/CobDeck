@@ -987,7 +987,8 @@ impl Core {
                 to_value(&HostDirResult { path: result })
             }
             METHOD_AGENT_DISCOVER => {
-                let result = host::discover_agents();
+                let params: Option<cob_server_protocol::AgentDiscoveryParams> = parse_params(params)?;
+                let result = host::discover_agents(params.unwrap_or_default());
                 to_value(&result)
             }
             cob_server_protocol::METHOD_CHAT => {
@@ -2645,6 +2646,13 @@ mod tests {
             .collect();
         let actual: Vec<String> = result.agents.iter().map(|entry| entry.id.clone()).collect();
         assert_eq!(actual, expected);
+        let chat: AgentDiscoveryResult = serde_json::from_value(
+            core.call(METHOD_AGENT_DISCOVER, &serde_json::json!({"for_chat": true}))
+                .unwrap(),
+        )
+        .unwrap();
+        let launchers: Vec<_> = chat.agents.into_iter().map(|entry| entry.id).collect();
+        assert_eq!(launchers, expected);
         for entry in &result.agents {
             if entry.installed {
                 assert!(

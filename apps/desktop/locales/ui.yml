@@ -2167,48 +2167,15 @@ _version: 2
 "完成":
   en: "Done"
   zh-CN: "完成"
-"请先保存或撤销编辑，再退出编辑模式":
-  en: "Save or undo your changes before leaving edit mode"
-  zh-CN: "请先保存或撤销编辑，再退出编辑模式"
-"写下审查意见，按 Enter 添加":
-  en: "Write a review comment and press Enter to add it"
-  zh-CN: "写下审查意见，按 Enter 添加"
 "未暂存":
   en: "Unstaged"
   zh-CN: "未暂存"
-"请审查 {scope} 的改动，指出具体位置、风险和建议。":
-  en: "Review the changes in {scope}. Identify specific locations, risks and recommendations."
-  zh-CN: "请审查 {scope} 的改动，指出具体位置、风险和建议。"
-"审查":
-  en: "Review"
-  zh-CN: "审查"
-"在此处编辑工作区文件":
-  en: "Edit the working copy here"
-  zh-CN: "在此处编辑工作区文件"
-"将审查意见放入 Agent 草稿":
-  en: "Add review comments to the agent draft"
-  zh-CN: "将审查意见放入 Agent 草稿"
-"添加意见":
-  en: "Add comment"
-  zh-CN: "添加意见"
-"移除意见":
-  en: "Remove comment"
-  zh-CN: "移除意见"
 "取消暂存此块":
   en: "Unstage hunk"
   zh-CN: "取消暂存此块"
 "暂存此块":
   en: "Stage hunk"
   zh-CN: "暂存此块"
-"确认还原此块":
-  en: "Confirm discard"
-  zh-CN: "确认还原此块"
-"还原此块":
-  en: "Discard hunk"
-  zh-CN: "还原此块"
-"编辑此处":
-  en: "Edit here"
-  zh-CN: "编辑此处"
 "储藏差异":
   en: "Stash diff"
   zh-CN: "储藏差异"
@@ -2275,3 +2242,75 @@ _version: 2
 "远程 Server 不支持 Agent 对话，请更新 Server":
   en: "The remote Server does not support agent chat; update the Server"
   zh-CN: "远程 Server 不支持 Agent 对话，请更新 Server"
+"未安装 · 对话和终端":
+  en: "Not installed · Chat and terminal"
+  zh-CN: "未安装 · 对话和终端"
+"未安装 · 仅终端":
+  en: "Not installed · Terminal only"
+  zh-CN: "未安装 · 仅终端"
+"此主机尚未安装该会话的 Agent":
+  en: "The agent for this chat is not installed on this host"
+  zh-CN: "此主机尚未安装该会话的 Agent"
+"未检测到已安装的 Agent，请安装后重新检测":
+  en: "No agents found. Install one and scan again."
+  zh-CN: "未检测到已安装的 Agent，请安装后重新检测"
+"重新检测":
+  en: "Scan again"
+  zh-CN: "重新检测"
+"展开 {count} 行未更改的内容":
+  en: "Show {count} unchanged lines"
+  zh-CN: "展开 {count} 行未更改的内容"
+"暂存区":
+  en: "Index"
+  zh-CN: "暂存区"
+"丢弃此块将删除这个未跟踪的文件，无法撤销。":
+  en: "Discarding this hunk permanently deletes the untracked file."
+  zh-CN: "丢弃此块将删除这个未跟踪的文件，无法撤销。"
+"将用暂存区内容还原此块，其他更改将保留。":
+  en: "Restore this hunk from the index and keep your other changes."
+  zh-CN: "将用暂存区内容还原此块，其他更改将保留。"
+"丢弃此块？":
+  en: "Discard this hunk?"
+  zh-CN: "丢弃此块？"
+"丢弃此块":
+  en: "Discard hunk"
+  zh-CN: "丢弃此块"
+"折叠未更改行":
+  en: "Collapse unchanged lines"
+  zh-CN: "折叠未更改行"
+"展开未更改行":
+  en: "Expand unchanged lines"
+  zh-CN: "展开未更改行"
+"更改块操作":
+  en: "Hunk actions"
+  zh-CN: "更改块操作"
+"自动选择首个已安装的对话 Agent":
+  en: "First installed chat agent"
+  zh-CN: "自动选择首个已安装的对话 Agent"
+"默认对话 Agent":
+  en: "Default chat agent"
+  zh-CN: "默认对话 Agent"
+"用于新建对话。当前主机未安装所选 Agent 时，自动使用列表中首个可对话的 Agent。":
+  en: "Applies to new chats. If this agent is unavailable on the current host, use the first installed agent that supports chat."
+  zh-CN: "用于新建对话。当前主机未安装所选 Agent 时，自动使用列表中首个可对话的 Agent。"
+"展开 {count} 行":
+  en: "Show {count} lines"
+  zh-CN: "展开 {count} 行"
+"Agent 仍在处理任务。关闭此窗格会中断当前对话。":
+  en: "The agent is still working. Closing this pane will interrupt the chat."
+  zh-CN: "Agent 仍在处理任务。关闭此窗格会中断当前对话。"
+"关闭标签页会中断 {count} 个正在处理任务的 Agent 对话。":
+  en: "Closing these tabs will interrupt {count} active agent chats."
+  zh-CN: "关闭标签页会中断 {count} 个正在处理任务的 Agent 对话。"
+"还会终止 {count} 个终端中的程序。":
+  en: "Programs in {count} terminals will also stop."
+  zh-CN: "还会终止 {count} 个终端中的程序。"
+"还会丢弃 {count} 个文件中未保存的修改。":
+  en: "Unsaved changes in {count} files will also be lost."
+  zh-CN: "还会丢弃 {count} 个文件中未保存的修改。"
+"Agent 正在运行":
+  en: "Agent is running"
+  zh-CN: "Agent 正在运行"
+"关闭窗口会中断 {count} 个正在处理任务的 Agent 对话。":
+  en: "Closing this window will interrupt {count} active Agent chats."
+  zh-CN: "关闭窗口会中断 {count} 个正在处理任务的 Agent 对话。"

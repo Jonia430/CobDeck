@@ -58,6 +58,30 @@ pub fn executable(agent: &AgentDefinition, chat: bool) -> Option<PathBuf> {
         .find(|path| path.is_absolute())
 }
 
+/// Resolve the chat picker on the current host without starting any CLI.
+/// Keep registry order, including launchers that only support a terminal.
+pub fn discover_launchers() -> Vec<crate::AgentView> {
+    crate::resolve_registry(&[], &[])
+        .into_iter()
+        .map(|agent| {
+            let definition = &agent.definition;
+            let path = executable(definition, driver(&definition.id).is_some());
+            let installed = path.is_some();
+            crate::AgentView {
+                agent,
+                installed,
+                path,
+                version: None,
+                health: if installed {
+                    crate::AgentHealth::Ok
+                } else {
+                    crate::AgentHealth::Missing
+                },
+            }
+        })
+        .collect()
+}
+
 /// Only opaque ids are allowed in command arguments. In particular a server
 /// or provider cannot supply options, file paths or a shell expression.
 pub fn valid_session_id(id: &str) -> bool {

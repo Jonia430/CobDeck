@@ -960,6 +960,62 @@ impl FilesMenuContext {
     }
 }
 
+fn git_commit_menu(mut menu: PopupMenu, owner: &WeakEntity<DeckApp>, ws: &str) -> PopupMenu {
+    use gpui_kit::assets::IconName;
+    menu = menu.min_w(px(190.));
+    for (index, (label, icon, action)) in [
+        (tr("提交"), IconName::Check, Intent::Commit { push: false }),
+        (
+            tr("提交并推送"),
+            IconName::CircleCheck,
+            Intent::Commit { push: true },
+        ),
+        (
+            tr("抓取"),
+            IconName::RefreshCw,
+            Intent::Run(RepoCommand::Action(GitAction::Fetch)),
+        ),
+        (
+            tr("快进拉取"),
+            IconName::ArrowDown,
+            Intent::Run(RepoCommand::Action(GitAction::Pull)),
+        ),
+        (
+            tr("推送"),
+            IconName::ArrowUp,
+            Intent::Run(RepoCommand::Push),
+        ),
+        (
+            tr("储藏"),
+            IconName::Inbox,
+            Intent::Manage(Section::Stashes),
+        ),
+        (
+            tr("工作树"),
+            IconName::GitBranch,
+            Intent::Manage(Section::Worktrees),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if matches!(index, 2 | 5) {
+            menu = menu.item(PopupMenuItem::separator());
+        }
+        let owner = owner.clone();
+        let ws = ws.to_owned();
+        menu = menu.item(PopupMenuItem::new(label).icon(Icon::new(icon)).on_click(
+            move |_, window, cx| {
+                let (owner, ws, action) = (owner.clone(), ws.clone(), action.clone());
+                window.defer(cx, move |window, cx| {
+                    let _ = owner.update(cx, |app, cx| app.git_intent(&ws, action, window, cx));
+                });
+            },
+        ));
+    }
+    menu
+}
+
 pub struct ToolPanel {
     owner: WeakEntity<DeckApp>,
     kind: ToolKind,
@@ -1702,14 +1758,7 @@ impl ToolPanel {
     }
 
     fn repo_toolbar(&self, data:&GitToolData, cx:&mut Context<Self>) -> AnyElement {
-        let row = h_flex().w_full().min_w_0().gap_1()
-            .child(self.repo_button(data,"git-fetch",tr("抓取"),Intent::Run(RepoCommand::Action(GitAction::Fetch))))
-            .child(self.repo_button(data,"git-pull",tr("拉取"),Intent::Run(RepoCommand::Action(GitAction::Pull))).tooltip(tr("快进拉取")))
-            .child(self.repo_button(data,"git-push",tr("推送"),Intent::Run(RepoCommand::Push)))
-            .child(div().flex_1())
-            .child(self.repo_button(data,"git-stashes",tr("储藏"),Intent::Manage(Section::Stashes)))
-            .child(self.repo_button(data,"git-worktrees",tr("工作树"),Intent::Manage(Section::Worktrees)));
-        let mut bar = v_flex().px_2().pb_2().gap_1().child(row);
+        let mut bar = v_flex().px_3().pb_2().gap_1();
         if let Some(label) = &data.running {
             bar = bar.child(Label::new(format!("{label}…")).text_xs().text_color(cx.theme().muted_foreground));
         }
@@ -2230,7 +2279,10 @@ impl ToolPanel {
                             }))
                     }),
             )
-            .children(data.repo.then(||self.repo_toolbar(data,cx)))
+            .children(
+                (data.repo && (data.running.is_some() || !data.operation.is_empty()))
+                    .then(|| self.repo_toolbar(data, cx)),
+            )
             .children(data.error.as_ref().map(|error| {
                 div()
                     .px_3()
@@ -2266,6 +2318,7 @@ impl ToolPanel {
                             .child(div().flex_1().min_w_0().child({
                                 let button_weak = weak.clone();
                                 let menu_weak = weak.clone();
+                                let menu_ws = ws_id.clone();
                                 DropdownButton::new("v1-git-commit-actions")
                                     .w_full()
                                     .button(
@@ -2287,32 +2340,7 @@ impl ToolPanel {
                                     .disabled(committing || data.running.is_some() || !data.repo)
                                     .menu_accessibility_label(tr("更多提交选项"))
                                     .dropdown_menu(move |menu, _, _| {
-                                        let commit_weak = menu_weak.clone();
-                                        let push_weak = menu_weak.clone();
-                                        menu.item(
-                                            PopupMenuItem::new(tr("提交"))
-                                                .disabled(committing)
-                                                .on_click(move |_, window, cx| {
-                                                    let weak = commit_weak.clone();
-                                                    window.defer(cx, move |window, cx| {
-                                                        let _ = weak.update(cx, |this, cx| {
-                                                            this.commit_git(false, window, cx);
-                                                        });
-                                                    });
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(tr("提交并推送"))
-                                                .disabled(committing)
-                                                .on_click(move |_, window, cx| {
-                                                    let weak = push_weak.clone();
-                                                    window.defer(cx, move |window, cx| {
-                                                        let _ = weak.update(cx, |this, cx| {
-                                                            this.commit_git(true, window, cx);
-                                                        });
-                                                    });
-                                                }),
-                                        )
+                                        git_commit_menu(menu, &menu_weak, &menu_ws)
                                     })
                             }))
                             .children(

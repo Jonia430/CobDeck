@@ -103,6 +103,10 @@ impl PaneDockContent {
     fn dirty(&self, cx: &App) -> bool {
         match self {
             Self::Editor(pane) => pane.read(cx).is_dirty(),
+            Self::Diff(pane) => pane
+                .read(cx)
+                .editor()
+                .is_some_and(|editor| editor.read(cx).is_dirty()),
             _ => false,
         }
     }

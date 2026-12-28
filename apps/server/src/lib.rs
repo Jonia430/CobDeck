@@ -924,7 +924,7 @@ impl Connection {
                 None
             }
             other if other == METHOD_AGENT_DISCOVER => {
-                self.spawn_agent_discovery(id);
+                self.spawn_agent_discovery(id, params);
                 None
             }
             other if is_git_query(other) => {
@@ -981,8 +981,9 @@ impl Connection {
     /// cancel that arrived before the worker started skips discovery; a cancel
     /// while it runs is answered by the connection loop and the late result is
     /// dropped.
-    fn spawn_agent_discovery(&mut self, id: u64) {
+    fn spawn_agent_discovery(&mut self, id: u64, params: &serde_json::Value) {
         let core = Arc::clone(&self.core);
+        let params = params.clone();
         self.spawn_job(id, JobKind::AgentDiscovery, move |token| {
             if token.is_cancelled() {
                 return Err(ProtocolError::new(
@@ -990,7 +991,7 @@ impl Connection {
                     "request cancelled",
                 ));
             }
-            core.call(METHOD_AGENT_DISCOVER, &serde_json::json!({}))
+            core.call(METHOD_AGENT_DISCOVER, &params)
         });
     }
 
@@ -4461,6 +4462,29 @@ done
             json!({ "path": root.join("missing").display().to_string() }),
         );
         assert_eq!(error.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn chat_discovery_returns_launchers_without_version_probes() {
+        let mut connection = Connection::with_core(session_config(), Arc::new(Core::new()));
+        let mut out = Vec::new();
+        connection.on_message(hello(), &mut out).unwrap();
+        let immediate = connection.handle_request(2, METHOD_AGENT_DISCOVER, &json!({"for_chat": true}));
+        assert!(immediate.is_none());
+        wait_for_jobs(&mut connection, &mut out);
+
+        let replies = messages(&out);
+        let index = response_index(&replies, 2).expect("chat discovery response");
+        let ServerMessage::Response { result: Some(value), error: None, .. } = &replies[index] else {
+            panic!("chat discovery failed: {:?}", replies[index]);
+        };
+        let result: AgentDiscoveryResult = serde_json::from_value(value.clone()).unwrap();
+        assert!(!result.agents.is_empty());
+        for entry in result.agents {
+            assert_eq!(entry.version, None, "{}", entry.id);
+            assert_eq!(entry.installed, entry.path.is_some(), "{}", entry.id);
+            assert_ne!(entry.health, AgentHealthDto::ProbeFailed, "{}", entry.id);
+        }
     }
 
     #[test]

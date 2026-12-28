@@ -67,8 +67,8 @@ impl GitRepo {
             return Err(GitError::new("resolve the file conflict first"));
         }
         if discard {
-            if !diff.old_exists {
-                return Err(GitError::new("use file discard to remove an untracked file"));
+            if !diff.old_exists && diff.hunks.len() != 1 {
+                return Err(GitError::new("expected one whole-file hunk"));
             }
             if !diff.new_exists {
                 // Let Git restore the correct mode, encoding and checkout filters.

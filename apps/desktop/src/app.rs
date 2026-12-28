@@ -181,7 +181,13 @@ pub fn bind_keys(cx: &mut App) {
         // enclosing dialog's Confirm binding must not swallow it.
         KeyBinding::new("enter", gpui_kit::NoAction, Some("SettingsCard")),
         KeyBinding::new("ctrl-a", SelectAllFiles, Some("Tree")),
-        KeyBinding::new("ctrl-f", OpenFind, Some("Diff")),
+        KeyBinding::new("ctrl-f", OpenFind, Some("FileDiff")),
+        KeyBinding::new("f7", crate::diff_pane::NextChange, Some("FileDiff")),
+        KeyBinding::new(
+            "shift-f7",
+            crate::diff_pane::PreviousChange,
+            Some("FileDiff"),
+        ),
     ]);
     cob_term_gpui::bind_terminal_keys(cx);
 }
@@ -780,9 +786,9 @@ impl PaneItem {
             dirty_files: usize::from(self.is_dirty(cx)),
             running_terminals: usize::from(
                 self.terminal()
-                    .is_some_and(|terminal| terminal.read(cx).has_running_process())
-                    || self.chat().is_some_and(|chat| chat.read(cx).running()),
+                    .is_some_and(|terminal| terminal.read(cx).has_running_process()),
             ),
+            running_chats: usize::from(self.chat().is_some_and(|chat| chat.read(cx).running())),
         }
     }
 }
@@ -791,17 +797,23 @@ impl PaneItem {
 struct CloseRisk {
     dirty_files: usize,
     running_terminals: usize,
+    running_chats: usize,
 }
 
 impl CloseRisk {
     fn requires_confirmation(self) -> bool {
-        self.dirty_files > 0 || self.running_terminals > 0
+        self.dirty_files > 0 || self.running()
+    }
+
+    fn running(self) -> bool {
+        self.running_terminals > 0 || self.running_chats > 0
     }
 
     fn add(self, other: Self) -> Self {
         Self {
             dirty_files: self.dirty_files + other.dirty_files,
             running_terminals: self.running_terminals + other.running_terminals,
+            running_chats: self.running_chats + other.running_chats,
         }
     }
 }
@@ -813,6 +825,28 @@ enum CloseTarget {
 }
 
 fn close_running_message(target: &CloseTarget, risk: CloseRisk) -> String {
+    if risk.running_chats > 0 {
+        if matches!(target, CloseTarget::Pane(_)) {
+            return tr("Agent 仍在处理任务。关闭此窗格会中断当前对话。");
+        }
+        let mut warnings = vec![tr_args(
+            "关闭标签页会中断 {count} 个正在处理任务的 Agent 对话。",
+            &[("count", risk.running_chats.to_string())],
+        )];
+        if risk.running_terminals > 0 {
+            warnings.push(tr_args(
+                "还会终止 {count} 个终端中的程序。",
+                &[("count", risk.running_terminals.to_string())],
+            ));
+        }
+        if risk.dirty_files > 0 {
+            warnings.push(tr_args(
+                "还会丢弃 {count} 个文件中未保存的修改。",
+                &[("count", risk.dirty_files.to_string())],
+            ));
+        }
+        return warnings.join("\n");
+    }
     match target {
         CloseTarget::Pane(_) => {
             tr("当前终端窗格中仍有程序正在运行。关闭窗格会终止该程序及其子进程。")
@@ -848,14 +882,21 @@ mod close_guard_tests {
         assert!(
             CloseRisk {
                 dirty_files: 1,
-                running_terminals: 0,
+                ..Default::default()
             }
             .requires_confirmation()
         );
         assert!(
             CloseRisk {
-                dirty_files: 0,
                 running_terminals: 1,
+                ..Default::default()
+            }
+            .requires_confirmation()
+        );
+        assert!(
+            CloseRisk {
+                running_chats: 1,
+                ..Default::default()
             }
             .requires_confirmation()
         );
@@ -6387,6 +6428,14 @@ mod session_tree;
 #[cfg(test)]
 mod ssh_acceptance;
 
+#[derive(Clone)]
+struct SettingsAgent {
+    view: AgentView,
+    // Settings can detect extra commands in the project folder. New chats
+    // use the host's own executable lookup, outside the project.
+    chat_available: bool,
+}
+
 pub struct DeckApp {
     collaboration: collaboration::Collaboration,
     tree: Option<session_tree::Tree>,
@@ -6546,7 +6595,7 @@ pub struct DeckApp {
     /// Generation whose focus goal was last applied.
     settings_focus_applied: Option<u64>,
     /// Resolved agent catalog and the PATH probe result shown in Settings.
-    agent_views: Vec<AgentView>,
+    agent_views: Vec<SettingsAgent>,
     agents_scanning: bool,
     /// Latest background/manual release lookup. This is display-only state;
     /// failures never propagate into the workspace lifecycle.
@@ -8375,12 +8424,12 @@ impl DeckApp {
                     return false;
                 }
                 let titles = this.dirty_editor_titles(cx);
-                let running_terminals = this.running_terminal_count(cx);
+                let risk = this.window_close_risk(cx);
                 this.pending_window_close = true;
                 let view = cx.entity().downgrade();
                 window.defer(cx, move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.confirm_window_close(titles, running_terminals, window, cx);
+                        this.confirm_window_close(titles, risk, window, cx);
                     });
                 });
                 cx.notify();
@@ -8390,7 +8439,7 @@ impl DeckApp {
         });
     }
 
-    fn running_terminal_count(&self, cx: &App) -> usize {
+    fn window_close_risk(&self, cx: &App) -> CloseRisk {
         self.spaces
             .values()
             .chain(
@@ -8399,8 +8448,8 @@ impl DeckApp {
                     .flat_map(|slot| slot.state.spaces.values()),
             )
             .flat_map(|space| space.panes.values())
-            .filter(|pane| pane.close_risk(cx).running_terminals>0)
-            .count()
+            .map(|pane| pane.close_risk(cx))
+            .fold(CloseRisk::default(), CloseRisk::add)
     }
 
     fn dirty_editor_titles(&self, cx: &App) -> Vec<SharedString> {
@@ -8433,14 +8482,14 @@ impl DeckApp {
     fn confirm_window_close(
         &mut self,
         titles: Vec<SharedString>,
-        running_terminals: usize,
+        risk: CloseRisk,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let body = window_close_body(&titles, running_terminals);
-        let title = window_close_title(&titles, running_terminals);
+        let body = window_close_body(&titles, risk.running_terminals, risk.running_chats);
+        let title = window_close_title(&titles, risk.running_terminals, risk.running_chats);
         let installing = self.pending_install.is_some();
-        let confirm = window_close_confirm_label(&titles, running_terminals, installing);
+        let confirm = window_close_confirm_label(&titles, risk.running(), installing);
         let last_window = cx.windows().len() <= 1;
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, _cx| {
@@ -10099,6 +10148,11 @@ impl DeckApp {
         for (pane_id, terminal) in terminals {
             Self::add_terminal_item(space, pane_id, terminal, window, cx);
         }
+        for pane in space.panes.values_mut() {
+            if let PaneKind::Chat(chat) = &pane.kind {
+                pane._sub = Some(Self::chat_subscription(chat, window, cx));
+            }
+        }
         let editors: Vec<(String, Entity<EditorPane>)> = space
             .panes
             .iter()
@@ -10532,9 +10586,15 @@ impl DeckApp {
                             .is_some_and(|pending| pending.entity_id() == editor.entity_id());
                         if waiting {
                             this.pending_close = None;
+                            if editor.read(cx).is_dirty() {
+                                cx.notify();
+                                return;
+                            }
                             let editor = editor.clone();
                             cx.defer_in(window, move |this, window, cx| {
-                                this.close_editor_tab(&editor, window, cx);
+                                if !editor.read(cx).is_dirty() {
+                                    this.close_editor_tab(&editor, window, cx);
+                                }
                             });
                         }
                     }
@@ -10547,7 +10607,7 @@ impl DeckApp {
                             this.pending_close = None;
                         }
                     }
-                    EditorEvent::Changed => {}
+                    EditorEvent::Changed | EditorEvent::Reloaded => {}
                 }
                 cx.notify();
             },
@@ -10563,7 +10623,7 @@ impl DeckApp {
     ) {
         if let Some(editor) = diff.read(cx).editor().cloned() {
             let sub = Self::editor_subscription(&editor, window, cx);
-            diff.update(cx, |pane,cx| pane.set_editor(editor, sub, cx));
+            diff.update(cx, |pane, _| pane.set_editor_subscription(sub));
         }
         let sub = cx.subscribe_in(&diff, window, Self::on_diff_event);
         space.panes.insert(
@@ -10784,7 +10844,7 @@ impl DeckApp {
             return;
         };
         let risk = self.close_risk_for_tabs(std::slice::from_ref(&tab_id), cx);
-        if risk.running_terminals > 0 {
+        if risk.running() {
             // A split tab can contain both a running terminal and an editor
             // with unsaved changes. One dialog must disclose both risks.
             if !window.has_active_dialog(cx) {
@@ -10839,7 +10899,7 @@ impl DeckApp {
             self.close_tabs_now(&tab_ids, window, cx);
             return;
         }
-        if risk.running_terminals > 0 {
+        if risk.running() {
             if !window.has_active_dialog(cx) {
                 self.confirm_close_running(CloseTarget::Tabs(tab_ids), risk, window, cx);
             }
@@ -10907,12 +10967,17 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let body = close_running_message(&target, risk);
+        let title = if risk.running_chats > 0 {
+            tr("Agent 正在运行")
+        } else {
+            tr("终端仍在运行")
+        };
         let this = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, _cx| {
             let close = this.clone();
             let action_target = target.clone();
             dialog
-                .title(tr("终端仍在运行"))
+                .title(title.clone())
                 .w(px(480.0))
                 .child(Label::new(body.clone()).text_sm())
                 .footer(
@@ -11116,18 +11181,16 @@ impl DeckApp {
     }
 
     fn close_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let running_terminal = self
+        let risk = self
             .current_space()
             .and_then(|space| space.panes.get(pane_id))
-            .is_some_and(|pane| pane.close_risk(cx).running_terminals > 0);
-        if running_terminal {
+            .map(|pane| pane.close_risk(cx))
+            .unwrap_or_default();
+        if risk.running() {
             if !window.has_active_dialog(cx) {
                 self.confirm_close_running(
                     CloseTarget::Pane(pane_id.to_string()),
-                    CloseRisk {
-                        dirty_files: 0,
-                        running_terminals: 1,
-                    },
+                    risk,
                     window,
                     cx,
                 );
@@ -12817,6 +12880,9 @@ impl DeckApp {
         let preview_generation = space.preview_open_generation;
         let existing = self.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
+                if pane.diff().is_some() && !pane.is_dirty(cx) {
+                    return None;
+                }
                 pane.editor(cx)
                     .filter(|editor| editor.read(cx).path().as_ref() == path)
                     .map(|editor| (pane_id.clone(), editor.clone()))
@@ -15600,6 +15666,19 @@ impl DeckApp {
                     extra_path: None,
                 },
             );
+            let views = views
+                .into_iter()
+                .map(|view| {
+                    let agent = &view.agent.definition;
+                    let chat_available = view.installed
+                        && cob_agent::chat::driver(&agent.id).is_some()
+                        && cob_agent::chat::executable(agent, true).is_some();
+                    SettingsAgent {
+                        view,
+                        chat_available,
+                    }
+                })
+                .collect::<Vec<_>>();
             let _ = tx.send_blocking(views);
         });
         cx.spawn(async move |this, cx| {
@@ -15656,15 +15735,19 @@ impl DeckApp {
                         let entry = result
                             .iter()
                             .find(|entry| entry.id == agent.definition.id)?;
-                        Some(AgentView {
-                            agent,
-                            installed: entry.installed,
-                            path: entry.path.as_ref().map(PathBuf::from),
-                            version: entry.version.clone(),
-                            health: match entry.health {
-                                AgentHealthDto::Ok => AgentHealth::Ok,
-                                AgentHealthDto::Missing => AgentHealth::Missing,
-                                AgentHealthDto::ProbeFailed => AgentHealth::ProbeFailed,
+                        Some(SettingsAgent {
+                            chat_available: crate::chat_pane::remote_agent_available(entry)
+                                && cob_agent::chat::driver(&entry.id).is_some(),
+                            view: AgentView {
+                                agent,
+                                installed: entry.installed,
+                                path: entry.path.as_ref().map(PathBuf::from),
+                                version: entry.version.clone(),
+                                health: match entry.health {
+                                    AgentHealthDto::Ok => AgentHealth::Ok,
+                                    AgentHealthDto::Missing => AgentHealth::Missing,
+                                    AgentHealthDto::ProbeFailed => AgentHealth::ProbeFailed,
+                                },
                             },
                         })
                     })
@@ -15847,7 +15930,7 @@ impl DeckApp {
             self.launch_downloaded_update(path, window, cx);
             return;
         }
-        let running_terminals = self.running_terminal_count(cx);
+        let risk = self.window_close_risk(cx);
 
         self.pending_install = Some(path);
         self.pending_window_close = true;
@@ -15855,7 +15938,7 @@ impl DeckApp {
         let view = cx.entity().downgrade();
         window.defer(cx, move |window, cx| {
             let _ = view.update(cx, |this, cx| {
-                this.confirm_window_close(titles, running_terminals, window, cx);
+                this.confirm_window_close(titles, risk, window, cx);
             });
         });
     }
@@ -21232,7 +21315,218 @@ mod session_pane_zoom_tests {
     }
 
     #[gpui_kit::test]
-    fn review_editor_saves_stages_and_prepares_a_chat_without_sending(cx: &mut TestAppContext) {
+    fn agent_settings_offer_installed_chat_agents_after_discovery(cx: &mut TestAppContext) {
+        use crate::i18n::tr;
+        use gpui_kit::base::test_support::{find, snapshots};
+        let mut shell = open_shell(cx);
+        shell
+            .cx
+            .simulate_resize(gpui_kit::size(gpui_kit::px(1380.), gpui_kit::px(840.)));
+        shell.cx.update(|window, cx| {
+            cx.global_mut::<Prefs>().default_chat_agent = "gemini".into();
+            shell.app.update(cx, |app, cx| {
+                app.agents_scanning = true;
+                app.open_settings(window, cx);
+            });
+        });
+        draw_settings(&mut shell);
+        shell.cx.simulate_keystrokes("ctrl-5");
+        draw_settings(&mut shell);
+        let title = tr("默认对话 Agent");
+        let picker = |window: &gpui_kit::Window| {
+            snapshots(window)
+                .into_iter()
+                .find(|entry| entry.label().is_some_and(|label| label.starts_with(&title)))
+                .expect("the default agent dropdown is visible")
+        };
+        shell.cx.update(|window, cx| {
+            assert!(
+                picker(window)
+                    .label()
+                    .unwrap()
+                    .ends_with(&tr("自动选择首个已安装的对话 Agent"))
+            );
+            shell.app.update(cx, |app, cx| {
+                app.agent_views = super::resolve_registry(&[], &[])
+                    .into_iter()
+                    .map(|agent| {
+                        let installed =
+                            matches!(agent.definition.id.as_str(), "claude" | "codex" | "gemini");
+                        super::SettingsAgent {
+                            chat_available: installed && agent.definition.id != "claude",
+                            view: super::AgentView {
+                                agent,
+                                installed,
+                                path: None,
+                                version: None,
+                                health: if installed {
+                                    super::AgentHealth::Ok
+                                } else {
+                                    super::AgentHealth::Missing
+                                },
+                            },
+                        }
+                    })
+                    .collect();
+                app.agents_scanning = false;
+                cx.notify();
+            });
+        });
+        draw_settings(&mut shell);
+        let button = shell.cx.update(|window, _| {
+            let button = picker(window);
+            assert!(button.label().unwrap().ends_with("Gemini CLI"));
+            button.bounds().center()
+        });
+        shell
+            .cx
+            .simulate_mouse_down(button, gpui_kit::MouseButton::Left, Default::default());
+        draw_settings(&mut shell);
+        shell.cx.update(|window, _| {
+            let menu = find(window, &[], &"popup-menu".into()).expect("agent dropdown menu");
+            for (index, label) in [
+                tr("自动选择首个已安装的对话 Agent"),
+                "Codex".into(),
+                "Gemini CLI".into(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let item = find(window, menu.path(), &index.into()).unwrap();
+                assert_eq!(item.label(), Some(label.as_str()));
+                assert_eq!(item.checked().unwrap_or(false), index == 2);
+            }
+            assert!(find(window, menu.path(), &3usize.into()).is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn git_panel_groups_repository_actions_in_the_commit_menu(cx: &mut TestAppContext) {
+        use crate::i18n::tr;
+        use gpui_kit::base::test_support::{find, scope};
+        let mut shell = open_shell(cx);
+        shell
+            .cx
+            .simulate_resize(gpui_kit::size(gpui_kit::px(1380.), gpui_kit::px(800.)));
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.current_space_mut().unwrap().git.repo = true;
+                app.tool_visible = true;
+                app.init_tool_dock(window, cx);
+                app.set_tool_tab(super::ToolKind::Git, cx);
+                app.refresh_tool_panels(cx);
+                cx.notify();
+            })
+        });
+        draw_settings(&mut shell);
+        shell.cx.background_executor.advance_clock(
+            super::TOOL_DOCK_TRANSITION_DURATION + std::time::Duration::from_millis(50),
+        );
+        draw_settings(&mut shell);
+        let popup = shell.cx.update(|window, _| {
+            for id in [
+                "git-fetch",
+                "git-pull",
+                "git-push",
+                "git-stashes",
+                "git-worktrees",
+            ] {
+                assert!(
+                    find(window, &[], &id.into()).is_none(),
+                    "{id} must not have a duplicate toolbar button"
+                );
+            }
+            assert!(find(window, &[], &"v1-git-commit".into()).is_some());
+            let commit = scope(window, &[], &"v1-git-commit-actions".into());
+            let button = find(window, &commit, &"popup".into()).unwrap();
+            assert!(
+                button.visible()
+                    && button.disabled() != Some(true)
+                    && button.bounds().center().x < window.viewport_size().width,
+                "{button:?}"
+            );
+            button.bounds().center()
+        });
+        shell
+            .cx
+            .simulate_mouse_down(popup, gpui_kit::MouseButton::Left, Default::default());
+        draw_settings(&mut shell);
+        shell.cx.update(|window, _| {
+            let menu = find(window, &[], &"popup-menu".into()).expect("commit dropdown menu");
+            let mut top = gpui_kit::px(0.);
+            for (index, action) in [
+                (0usize, tr("提交")),
+                (1, tr("提交并推送")),
+                (3, tr("抓取")),
+                (4, tr("快进拉取")),
+                (5, tr("推送")),
+                (7, tr("储藏")),
+                (8, tr("工作树")),
+            ] {
+                let item = find(window, menu.path(), &index.into())
+                    .unwrap_or_else(|| panic!("missing menu action {action}"));
+                assert_eq!(item.label(), Some(action.as_str()));
+                assert!(item.bounds().top() > top);
+                top = item.bounds().top();
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn chat_header_closes_just_its_pane_then_the_last_tab(cx: &mut TestAppContext) {
+        use gpui_kit::{ElementId, Modifiers, base::test_support::find_all};
+        fn click(shell: &mut TestShell<'_>, id: &'static str, count: usize) {
+            draw_settings(shell);
+            let center = shell.cx.update(|window, _| {
+                let buttons = find_all(window, &[], &ElementId::from(id));
+                assert_eq!(buttons.len(), count, "{id}");
+                buttons
+                    .into_iter()
+                    .map(|b| b.bounds().center())
+                    .max_by(|a, b| a.x.partial_cmp(&b.x).unwrap())
+                    .unwrap()
+            });
+            shell.cx.simulate_click(center, Modifiers::default());
+            draw_settings(shell);
+        }
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        shell
+            .cx
+            .simulate_resize(gpui_kit::size(gpui_kit::px(1450.), gpui_kit::px(880.)));
+        let ws = shell.workspace_a.clone();
+        let before = shell
+            .cx
+            .update(|_, cx| shell.app.read(cx).spaces[&ws].layout.tabs.len());
+        click(&mut shell, "v1-new-chat", 1);
+        let (tab_id, first) = shell.cx.update(|_, cx| {
+            let space = &shell.app.read(cx).spaces[&ws];
+            assert_eq!(space.layout.tabs.len(), before + 1);
+            assert!(space.active_pane().unwrap().chat().is_some());
+            (
+                space.active_tab().unwrap().id.clone(),
+                space.active_pane_id().unwrap().to_owned(),
+            )
+        });
+        click(&mut shell, "chat-split", 1);
+        click(&mut shell, "chat-close", 2);
+        shell.cx.update(|_, cx| {
+            let space = &shell.app.read(cx).spaces[&ws];
+            assert_eq!(space.active_tab().unwrap().id, tab_id);
+            assert_eq!(space.active_pane_id(), Some(first.as_str()));
+            assert_eq!(space.active_tab().unwrap().leaves().len(), 1);
+        });
+        click(&mut shell, "chat-close", 1);
+        shell.cx.update(|_, cx| {
+            let space = &shell.app.read(cx).spaces[&ws];
+            assert_eq!(space.layout.tabs.len(), before);
+            assert!(!space.panes.contains_key(&first));
+            assert!(!space.layout.tabs.iter().any(|t| t.id == tab_id));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn review_editor_saves_stages_unstages_and_discards_inline(cx: &mut TestAppContext) {
         use gpui_kit::{ElementId, Modifiers, Point, Pixels};
         use std::time::{Duration, Instant};
         fn button(shell: &mut TestShell<'_>, id: impl Into<ElementId>) -> Point<Pixels> {
@@ -21256,20 +21550,40 @@ mod session_pane_zoom_tests {
             assert!(output.status.success(), "git {args:?} failed");
             String::from_utf8(output.stdout).unwrap()
         };
-        git(&["init","--quiet"]);
-        git(&["config","user.name","CobDeck"]);
-        git(&["config","user.email","test@cobdeck.invalid"]);
-        git(&["config","core.autocrlf","false"]);
-        std::fs::write(root.join("example.rs"),"before\n").unwrap();
-        git(&["add","example.rs"]);
-        git(&["commit","--quiet","-m","baseline"]);
-        std::fs::write(root.join("example.rs"),"after\n").unwrap();
-        shell.cx.simulate_resize(gpui_kit::size(gpui_kit::px(1450.),gpui_kit::px(880.)));
-        shell.cx.update(|window,cx|shell.app.update(cx,|app,cx|app.open_diff(&ws,"example.rs",None,false,window,cx)));
-        button(&mut shell,("hunk-stage",0usize));
-        let edit = button(&mut shell, "diff-edit");
-        shell.cx.simulate_click(edit, Modifiers::default());
-        button(&mut shell,"diff-save");
+        git(&["init", "--quiet"]);
+        git(&["config", "user.name", "CobDeck"]);
+        git(&["config", "user.email", "test@cobdeck.invalid"]);
+        git(&["config", "core.autocrlf", "false"]);
+        std::fs::write(root.join("example.rs"), "before\n").unwrap();
+        git(&["add", "example.rs"]);
+        git(&["commit", "--quiet", "-m", "baseline"]);
+        std::fs::write(root.join("example.rs"), "after\n").unwrap();
+        shell
+            .cx
+            .simulate_resize(gpui_kit::size(gpui_kit::px(1450.), gpui_kit::px(880.)));
+        shell.cx.update(|window, cx| {
+            cx.global_mut::<Prefs>().diff_mode = crate::prefs::DiffViewMode::Split;
+            cx.global_mut::<Prefs>().auto_save = crate::prefs::AutoSaveMode::Off;
+            shell.app.update(cx, |app, cx| {
+                app.open_diff(&ws, "example.rs", None, false, window, cx)
+            })
+        });
+        button(&mut shell, ("hunk-stage", 0usize));
+        let input = shell.cx.update(|window, cx| {
+            for id in ["diff-edit", "diff-review", "diff-save"] {
+                assert!(gpui_kit::base::test_support::find_all(window, &[], &id.into()).is_empty());
+            }
+            let pane = shell.app.read(cx).spaces[&ws]
+                .active_pane()
+                .unwrap()
+                .diff()
+                .unwrap()
+                .read(cx);
+            let state = pane.editor().unwrap().read(cx).diff_state();
+            state.read(cx).row_bounds(0).unwrap().center()
+        });
+        shell.cx.simulate_click(input, Modifiers::default());
+        shell.cx.simulate_keystrokes("home");
         shell.cx.simulate_input("changed ");
         draw_settings(&mut shell);
         shell.cx.update(|_,cx| {
@@ -21289,26 +21603,113 @@ mod session_pane_zoom_tests {
             assert!(Instant::now()<deadline,"saving refreshes the diff");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let stage = button(&mut shell, ("hunk-stage",0usize));
-        shell.cx.simulate_click(stage,Modifiers::default());
-        let deadline = Instant::now()+Duration::from_secs(10);
-        while git(&["show",":example.rs"]) != "changed after\n" {
+        let state = shell.cx.update(|_, cx| {
+            let pane = shell.app.read(cx).spaces[&ws]
+                .active_pane()
+                .unwrap()
+                .diff()
+                .unwrap()
+                .read(cx);
+            pane.editor().unwrap().read(cx).diff_state()
+        });
+        shell
+            .cx
+            .update(|window, cx| state.update(cx, |s, cx| s.focus(window, cx)));
+        shell.cx.simulate_keystrokes("ctrl-z");
+        draw_settings(&mut shell);
+        shell.cx.update(|_, cx| {
+            assert_eq!(
+                state.read(cx).text().to_string(),
+                "after\n",
+                "save preserves undo history"
+            )
+        });
+        shell.cx.simulate_keystrokes("ctrl-s");
+        draw_settings(&mut shell);
+        assert_eq!(
+            std::fs::read_to_string(root.join("example.rs")).unwrap(),
+            "after\n"
+        );
+        shell.cx.simulate_keystrokes("home");
+        shell.cx.simulate_input("changed ");
+        shell.cx.simulate_keystrokes("ctrl-s");
+        draw_settings(&mut shell);
+        assert_eq!(
+            std::fs::read_to_string(root.join("example.rs")).unwrap(),
+            "changed after\n"
+        );
+        let stage = button(&mut shell, ("hunk-stage", 0usize));
+        shell.cx.simulate_click(stage, Modifiers::default());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while git(&["show", ":example.rs"]) != "changed after\n" {
             draw_settings(&mut shell);
             assert!(Instant::now()<deadline,"hunk added to index");
             std::thread::sleep(Duration::from_millis(30));
         }
-        shell.cx.update(|window,cx|shell.app.update(cx,|app,cx|app.open_diff(&ws,"example.rs",None,true,window,cx)));
-        button(&mut shell, ("hunk-stage",0usize));
-        let draft = button(&mut shell,"diff-review");
-        shell.cx.simulate_click(draft,Modifiers::default());
-        draw_settings(&mut shell);
-        shell.cx.update(|_,cx| {
-            let space = &shell.app.read(cx).spaces[&ws];
-            let chat = space.active_pane().unwrap().chat().unwrap().read(cx);
-            assert!(chat.draft(cx).contains("example.rs"));
-            assert!(!chat.running());
-            assert!(space.panes.values().any(|p|p.diff().is_some()));
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.open_diff(&ws, "example.rs", None, true, window, cx)
+            })
         });
+        let unstage = button(&mut shell, ("hunk-stage", 0usize));
+        shell.cx.update(|window, cx| {
+            assert!(
+                shell.app.read(cx).spaces[&ws]
+                    .active_pane()
+                    .unwrap()
+                    .diff()
+                    .unwrap()
+                    .read(cx)
+                    .editor()
+                    .is_none()
+            );
+            assert!(
+                gpui_kit::base::test_support::find_all(
+                    window,
+                    &[],
+                    &("hunk-revert", 0usize).into()
+                )
+                .is_empty()
+            );
+        });
+        shell.cx.simulate_click(unstage, Modifiers::default());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while git(&["show", ":example.rs"]) != "before\n" {
+            draw_settings(&mut shell);
+            assert!(Instant::now() < deadline, "unstage restores the index");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("example.rs")).unwrap(),
+            "changed after\n"
+        );
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.open_diff(&ws, "example.rs", None, false, window, cx)
+            })
+        });
+        let discard = button(&mut shell, ("hunk-revert", 0usize));
+        shell.cx.simulate_click(discard, Modifiers::default());
+        let cancel = button(&mut shell, "hunk-cancel");
+        shell.cx.simulate_click(cancel, Modifiers::default());
+        draw_settings(&mut shell);
+        assert_eq!(
+            std::fs::read_to_string(root.join("example.rs")).unwrap(),
+            "changed after\n"
+        );
+        let discard = button(&mut shell, ("hunk-revert", 0usize));
+        shell.cx.simulate_click(discard, Modifiers::default());
+        let confirm = button(&mut shell, "hunk-confirm");
+        shell.cx.simulate_click(confirm, Modifiers::default());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(root.join("example.rs")).unwrap() != "before\n" {
+            draw_settings(&mut shell);
+            assert!(
+                Instant::now() < deadline,
+                "discard restores only the worktree hunk"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
     }
 
     fn draw_settings(shell: &mut TestShell<'_>) {
@@ -24722,7 +25123,7 @@ fn settings_view(
     connection_rows: Vec<(String, String)>,
     generation: u64,
     recording: Option<String>,
-    agent_views: Vec<AgentView>,
+    agent_views: Vec<SettingsAgent>,
     agents_scanning: bool,
     update_check: UpdateCheck,
     update_channel_select: Entity<UpdateChannelSelect>,
@@ -24734,18 +25135,38 @@ fn settings_view(
     if agent_views.is_empty() {
         agent_views = resolve_registry(&[], &[])
             .into_iter()
-            .map(|agent| AgentView {
-                agent,
-                installed: false,
-                path: None,
-                version: None,
-                health: AgentHealth::Missing,
+            .map(|agent| SettingsAgent {
+                chat_available: false,
+                view: AgentView {
+                    agent,
+                    installed: false,
+                    path: None,
+                    version: None,
+                    health: AgentHealth::Missing,
+                },
             })
             .collect();
     }
+    let mut chat_options = vec![(
+        SharedString::from("auto"),
+        SharedString::from(tr("自动选择首个已安装的对话 Agent")),
+    )];
+    chat_options.extend(agent_views.iter().filter_map(|entry| {
+        let definition = &entry.view.agent.definition;
+        (entry.chat_available && entry.view.agent.enabled).then(|| {
+            (
+                definition.id.clone().into(),
+                SharedString::from(definition.localized_name(zh).to_owned()),
+            )
+        })
+    }));
+    let available = chat_options
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
     let mut agent_items = agent_views
         .into_iter()
-        .map(|view| {
+        .map(|SettingsAgent { view, .. }| {
             let definition = view.agent.definition;
             let id = definition.id.clone();
             let icon_id = id.clone();
@@ -25163,6 +25584,22 @@ fn settings_view(
                 .icon(IconName::Bot)
                 .group(
                     SettingGroup::new().items([
+                        SettingItem::new(
+                            tr("默认对话 Agent"),
+                            SettingField::dropdown(
+                                chat_options,
+                                move |cx| {
+                                    let id = &cx.global::<Prefs>().default_chat_agent;
+                                    available.iter().find(|key|key.as_ref() == id.as_str()).cloned().unwrap_or_else(|| "auto".into())
+                                },
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.default_chat_agent = if value.as_ref() == "auto" { String::new() } else { value.to_string() };
+                                    });
+                                },
+                            ),
+                        )
+                        .description(tr("用于新建对话。当前主机未安装所选 Agent 时，自动使用列表中首个可对话的 Agent。")),
                         SettingItem::new(
                             tr("状态动效"),
                             SettingField::dropdown(

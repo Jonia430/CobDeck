@@ -2397,6 +2397,7 @@ mod tests {
                 let params: GitDiffParams = serde_json::from_value(params).unwrap();
                 assert_eq!(params.workspace_id, WORKSPACE_ID);
                 to_value(GitDiffResult {
+                    context: None,
                     review_id: None,
                     workspace_id: params.workspace_id,
                     generation: 9,

@@ -152,6 +152,7 @@ fn diff_with_git(
     query.check()?;
     let text = cob_git::unified_patch(&file_diff).unwrap_or_default();
     Ok(GitDiffResult {
+        context: diff_context(&file_diff, &text),
         review_id: file_diff.review_id,
         workspace_id: workspace_id.to_string(),
         generation,
@@ -160,6 +161,25 @@ fn diff_with_git(
         text,
         binary: file_diff.binary,
         truncated: file_diff.truncated,
+    })
+}
+
+fn diff_context(diff: &FileDiff, compact: &str) -> Option<cob_server_protocol::GitDiffContext> {
+    let full = cob_git::full_context_patch(diff)?;
+    let patch = (full != compact).then_some(full);
+    // Leave space for the RPC envelope and paths. Unusually large escaped
+    // patches still get the original compact result.
+    if let Some(full) = &patch
+        && full.len() + compact.len() > cob_server_protocol::MAX_FRAME_BYTES / 7
+        && serde_json::to_vec(&(full, compact)).ok()?.len()
+            > cob_server_protocol::MAX_FRAME_BYTES - 65536
+    {
+        return None;
+    }
+    Some(cob_server_protocol::GitDiffContext {
+        patch,
+        old_final_lf: diff.old_ends_with_newline,
+        new_final_lf: diff.new_ends_with_newline,
     })
 }
 
@@ -951,6 +971,7 @@ fn gix_diff(
     query.check()?;
     let text = cob_git::unified_patch(&file_diff).unwrap_or_default();
     Ok(Some(GitDiffResult {
+        context: diff_context(&file_diff, &text),
         review_id: file_diff.review_id,
         workspace_id: workspace_id.to_string(),
         generation,
@@ -1518,7 +1539,12 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         let name = "示例 file.txt";
         let file = sub.join(name);
-        let base = format!("\u{feff}first\n{}last", (1..=20).map(|i| format!("line{i}\n")).collect::<String>());
+        // Exactly seven context lines leave a single untouched line
+        // between the two three-line windows. Operations stay independent.
+        let base = format!(
+            "\u{feff}first\n{}last",
+            (1..=7).map(|i| format!("line{i}\n")).collect::<String>()
+        );
         std::fs::write(&file, &base).unwrap();
         run_git(&root, &["add", "."]);
         run_git(&root, &["commit", "-m", "source"]);
@@ -1532,6 +1558,15 @@ mod tests {
         });
         let original = read(false);
         assert_eq!(original.text.matches("@@ -").count(), 2);
+        assert!(!original.text.contains("line4\n"));
+        let context = original
+            .context
+            .as_ref()
+            .expect("complete text is expandable");
+        let full = context.patch.as_deref().unwrap();
+        assert!(full.contains(" line4\n"));
+        assert_eq!(full.matches("@@ -").count(), 2);
+        assert!(!context.old_final_lf && !context.new_final_lf);
         assert!(mutate(&original, 2, HunkAction::Stage).is_err());
         assert!(mutate(&original, 0, HunkAction::Unstage).is_err());
         mutate(&original, 0, HunkAction::Stage).unwrap();
@@ -1550,6 +1585,88 @@ mod tests {
         std::fs::write(&file, "edited elsewhere\n").unwrap();
         assert_eq!(mutate(&stale, 0, HunkAction::Stage).unwrap_err().code, ErrorCode::Conflict);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited elsewhere\n");
+    }
+
+    #[test]
+    fn review_untracked_discard_requires_current_content_and_one_whole_file_hunk() {
+        use cob_server_protocol::{GitAction, HunkAction};
+        let (_dir, root) = temp_repo();
+        let path = "new file.txt";
+        let file = root.join(path);
+        std::fs::write(&file, "new\n").unwrap();
+        let read = || {
+            diff(
+                "ws",
+                &root,
+                1,
+                GitDiffParams {
+                    workspace_id: "ws".into(),
+                    path: path.into(),
+                    orig_path: None,
+                    staged: false,
+                },
+            )
+            .unwrap()
+        };
+        let discard = |view: &GitDiffResult, index| {
+            action(
+                &root,
+                GitAction::Hunk {
+                    path: view.path.clone(),
+                    revision: view.review_id.clone().unwrap(),
+                    index,
+                    action: HunkAction::Revert,
+                },
+            )
+        };
+        let view = read();
+        let context = view.context.as_ref().unwrap();
+        assert!(
+            context.patch.is_none(),
+            "the compact patch already contains all the text"
+        );
+        assert!(context.new_final_lf);
+        assert!(discard(&view, 1).is_err());
+        std::fs::write(&file, "a newer edit\n").unwrap();
+        assert_eq!(discard(&view, 0).unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a newer edit\n");
+        discard(&read(), 0).unwrap();
+        assert!(!file.exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "one\n"
+        );
+    }
+
+    #[test]
+    fn history_and_stash_keep_unchanged_lines_for_expansion() {
+        let (_dir, root) = temp_repo();
+        let path = root.join("tracked.txt");
+        let baseline = (0..100).map(|i| format!("line {i}\n")).collect::<String>();
+        std::fs::write(&path, &baseline).unwrap();
+        run_git(&root, &["commit", "-am", "source"]);
+        let edited = baseline.replace("line 48\n", "changed\n");
+        std::fs::write(&path, &edited).unwrap();
+        run_git(&root, &["stash", "push", "-m", "change"]);
+        let stash = repository(&root).unwrap().stashes[0].commit.clone();
+        let stashed = stash_show("ws", &root, 0, &stash).unwrap();
+        std::fs::write(&path, &edited).unwrap();
+        run_git(&root, &["commit", "-am", "changed"]);
+        let committed = show_native(
+            "ws",
+            &root,
+            1,
+            GitShowParams {
+                workspace_id: "ws".into(),
+                revision: "HEAD".into(),
+            },
+        )
+        .unwrap();
+        for view in [stashed, committed] {
+            assert!(view.patch.contains(" line 0\n"), "{}", view.patch);
+            assert!(view.patch.contains(" line 99\n"));
+            assert!(view.patch.contains("+changed\n"));
+        }
     }
 
     #[test]

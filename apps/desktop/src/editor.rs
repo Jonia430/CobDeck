@@ -101,7 +101,7 @@ pub(crate) fn register_extra_grammars() {
     registry.register("tk", &tcl);
 }
 
-fn editor_language(path: &str, fallback: &str) -> String {
+pub(crate) fn editor_language(path: &str, fallback: &str) -> String {
     let name = path
         .rsplit(['/', '\\'])
         .next()
@@ -198,6 +198,8 @@ pub enum EditorEvent {
     Changed,
     /// The file was written; Git views should refresh.
     Saved,
+    /// The editor reloaded an external change from disk.
+    Reloaded,
     /// A save finished without writing (conflict or I/O error); a close that
     /// was waiting for the write must be abandoned.
     SaveFailed,
@@ -214,6 +216,8 @@ pub enum SaveOutcome {
 impl EventEmitter<EditorEvent> for EditorPane {}
 
 pub struct EditorPane {
+    /// Diff owns the toolbar but delegates saving, undo and conflicts here.
+    in_diff: bool,
     path: SharedString,
     /// Path used to address the file through `backend`. Workspace editors use
     /// the same relative path as `path`; an external editor is rooted at the
@@ -298,6 +302,41 @@ pub struct EditorPane {
 }
 
 impl EditorPane {
+    pub(crate) fn new_diff(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        content: &FileContent,
+        backend: Backend,
+    ) -> Self {
+        let mut pane = Self::new(window, cx, content, backend);
+        pane.in_diff = true;
+        pane
+    }
+
+    pub(crate) fn diff_state(&self) -> Entity<EditorState> {
+        self.state.clone()
+    }
+
+    pub(crate) fn diff_etag(&self) -> Option<&str> {
+        self.buffer.etag.as_deref()
+    }
+
+    pub(crate) fn is_saving(&self) -> bool {
+        self.saving
+    }
+
+    pub(crate) fn sync_diff_file(
+        &mut self,
+        content: FileContent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.dirty && !self.saving && self.buffer.etag.as_deref() != Some(content.etag.as_str())
+        {
+            self.apply_content(content, window, cx);
+        }
+    }
+
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -379,6 +418,7 @@ impl EditorPane {
             },
         );
         Self {
+            in_diff: false,
             path: content.path.clone().into(),
             backend_path: backend_path.into(),
             title: name.into(),
@@ -654,7 +694,7 @@ impl EditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.markdown {
+        if !self.markdown || self.in_diff {
             return false;
         }
         self.preview_scroll_generation = self.preview_scroll_generation.wrapping_add(1);
@@ -927,11 +967,11 @@ impl EditorPane {
     /// user picked Force on a conflict. Returns whether the file was written.
     pub fn save(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
         force: bool,
     ) -> SaveOutcome {
-        if self.read_only {
+        if self.read_only || (self.in_diff && !self.dirty && !force) {
             return SaveOutcome::Saved;
         }
         // A remote write is already in flight; do not let a second dialog or
@@ -952,17 +992,25 @@ impl EditorPane {
             force,
         );
         match reply {
-            crate::backend::FsReply::Ready(result) => self.finish_save(result, cx),
+            crate::backend::FsReply::Ready(result) => self.finish_save(result, &text, cx),
             crate::backend::FsReply::Pending(receiver) => {
                 self.saving = true;
+                let window = window.window_handle();
                 cx.spawn(async move |this, cx| {
                     let result = receiver
                         .recv()
                         .await
                         .unwrap_or_else(|_| Err(FsError::Io(tr("保存结束但没有结果").to_string())));
-                    let _ = this.update(cx, |this, cx| {
-                        this.finish_save(result, cx);
-                    });
+                    let reschedule = this
+                        .update(cx, |this, cx| {
+                            this.finish_save(result, &text, cx) == SaveOutcome::Saved && this.dirty
+                        })
+                        .unwrap_or(false);
+                    if reschedule {
+                        let _ = window.update(cx, |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| this.schedule_autosave(window, cx));
+                        });
+                    }
                 })
                 .detach();
                 SaveOutcome::Pending
@@ -973,14 +1021,17 @@ impl EditorPane {
     fn finish_save(
         &mut self,
         result: Result<WriteResult, FsError>,
+        sent: &str,
         cx: &mut Context<Self>,
     ) -> SaveOutcome {
         self.saving = false;
         match result {
             Ok(written) => {
-                let text = self.state.read(cx).text().to_string();
-                self.buffer.adopt_saved(&text, &written);
-                self.dirty = false;
+                // A remote save can finish after another keystroke. Only the
+                // submitted snapshot belongs to the new disk version.
+                self.buffer.adopt_saved(sent, &written);
+                let text = self.state.read(cx).text();
+                self.dirty = self.buffer.differs(text.len(), text.chars());
                 self.conflict = false;
                 self.external_dirty = false;
                 self.external_signature = None;
@@ -1015,13 +1066,19 @@ impl EditorPane {
                 self.apply_read(result, window, cx);
             }
             crate::backend::FsReply::Pending(receiver) => {
+                // A remote read may outlive a keystroke or another save.
+                // Keep a cheap rope snapshot to avoid replacing newer input.
+                let original = self.state.read(cx).text().clone();
+                let etag = self.buffer.etag.clone();
                 cx.spawn_in(window, async move |this, cx| {
                     let result = receiver
                         .recv()
                         .await
                         .unwrap_or_else(|_| Err(FsError::Io(tr("读取结束但没有结果").to_string())));
                     let _ = this.update_in(cx, |this, window, cx| {
-                        this.apply_read(result, window, cx);
+                        if this.buffer.etag == etag && this.state.read(cx).text() == &original {
+                            this.apply_read(result, window, cx);
+                        }
                     });
                 })
                 .detach();
@@ -1042,7 +1099,10 @@ impl EditorPane {
                 self.error = Some(tr("重新加载失败：文件现在是二进制").into());
                 cx.notify();
             }
-            Ok(content) => self.apply_content(content, window, cx),
+            Ok(content) => {
+                self.apply_content(content, window, cx);
+                cx.emit(EditorEvent::Reloaded);
+            }
             Err(error) => {
                 self.error =
                     Some(tr_args("重新加载失败：{error}", &[("error", error.to_string())]).into());
@@ -1727,47 +1787,49 @@ impl Render for EditorPane {
             .track_focus(&self.pane_focus)
             .flex_1()
             .min_h_0()
-            .child(
-                h_flex()
-                    .h(px(32.0))
-                    .flex_shrink_0()
-                    .px_3()
-                    .gap_2()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(title_area)
-                    .children(wrap_control)
-                    .children(image_controls)
-                    .children(self.markdown.then(|| {
-                        let preview = self.preview;
-                        Button::new("v1-editor-preview")
-                            .ghost()
-                            .xsmall()
-                            .icon(if preview {
-                                IconName::FileText
+            .when(!self.in_diff, |column| {
+                column.child(
+                    h_flex()
+                        .h(px(32.0))
+                        .flex_shrink_0()
+                        .px_3()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(border)
+                        .child(title_area)
+                        .children(wrap_control)
+                        .children(image_controls)
+                        .children(self.markdown.then(|| {
+                            let preview = self.preview;
+                            Button::new("v1-editor-preview")
+                                .ghost()
+                                .xsmall()
+                                .icon(if preview {
+                                    IconName::FileText
+                                } else {
+                                    IconName::Eye
+                                })
+                                .tooltip(if preview {
+                                    tr("编辑 Markdown")
+                                } else {
+                                    tr("预览 Markdown")
+                                })
+                                .label(if preview { tr("编辑") } else { tr("预览") })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_markdown_preview(window, cx);
+                                }))
+                        }))
+                        .children(state_label.map(|label| {
+                            Label::new(label).text_xs().text_color(if read_only {
+                                muted
                             } else {
-                                IconName::Eye
+                                warning
                             })
-                            .tooltip(if preview {
-                                tr("编辑 Markdown")
-                            } else {
-                                tr("预览 Markdown")
-                            })
-                            .label(if preview { tr("编辑") } else { tr("预览") })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_markdown_preview(window, cx);
-                            }))
-                    }))
-                    .children(state_label.map(|label| {
-                        Label::new(label).text_xs().text_color(if read_only {
-                            muted
-                        } else {
-                            warning
-                        })
-                    }))
-                    .children(zoom_control),
-            )
+                        }))
+                        .children(zoom_control),
+                )
+            })
             .children(truncated.then(|| {
                 div()
                     .px_3()
@@ -2012,6 +2074,49 @@ mod tests {
         .unwrap();
         assert_eq!(block_ix, 1);
         assert_eq!(block_fraction, 0.0);
+    }
+
+    #[gpui_kit::test]
+    fn completing_a_save_preserves_input_that_arrived_during_the_write(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            prefs::install(cx);
+            cx.global_mut::<Prefs>().auto_save = AutoSaveMode::Off;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pending.txt"), "first").unwrap();
+        let backend = Backend::local(dir.path()).unwrap();
+        let FsReply::Ready(Ok(content)) = backend.read_file("pending.txt") else {
+            panic!("read fixture");
+        };
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| EditorPane::new_diff(window, cx, &content, backend));
+            pane.update(cx, |pane, cx| {
+                pane.saving = true;
+                pane.state
+                    .update(cx, |s, cx| s.set_value("second + newer", window, cx));
+                let written = WriteResult {
+                    etag: "submitted".into(),
+                    mtime: 2,
+                    size: 6,
+                    line_count: 1,
+                };
+                assert!(matches!(
+                    pane.finish_save(Ok(written), "second", cx),
+                    SaveOutcome::Saved
+                ));
+                assert!(pane.is_dirty());
+                assert_eq!(pane.diff_etag(), Some("submitted"));
+                assert_eq!(pane.state.read(cx).text().to_string(), "second + newer");
+                pane.state
+                    .update(cx, |s, cx| s.set_value("second", window, cx));
+                pane.refresh_dirty(cx);
+                assert!(!pane.is_dirty());
+            });
+            let harness = cx.new(|_| EditorPaneHarness { pane });
+            gpui_kit::base::Root::new(harness, window, cx)
+        });
+        draw(cx);
     }
 
     #[gpui_kit::test]

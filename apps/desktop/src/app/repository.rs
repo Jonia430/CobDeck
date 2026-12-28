@@ -9,6 +9,7 @@ pub(crate) enum Section { Branches, Remotes, Stashes, Worktrees }
 
 #[derive(Clone)]
 pub(crate) enum Intent {
+    Commit { push: bool },
     Manage(Section),
     Run(RepoCommand),
     StashDiff(String),
@@ -63,6 +64,7 @@ impl DeckApp {
     pub(crate) fn git_intent(&mut self, ws: &str, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
         if ws != self.active_ws { return; }
         match intent {
+            Intent::Commit { push } => self.commit_git(push, window, cx),
             Intent::Manage(section) => self.open_repository(section,window,cx),
             Intent::Run(command) => {
                 if matches!(command, RepoCommand::Action(GitAction::Fetch)) {

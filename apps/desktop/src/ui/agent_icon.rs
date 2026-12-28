@@ -7,37 +7,13 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 thread_local! {
     /// The GPUI view is single-threaded, so a thread-local cache can own the
     /// parsed icon handles without imposing `Send + Sync` on GPUI styles.
-    static ICONS: HashMap<&'static str, Icon> = [
-        "claude",
-        "codex",
-        "copilot",
-        "cursor",
-        "opencode",
-        "pi",
-        "devin",
-        "kimi",
-        "kilo",
-        "hermes",
-        "qoder",
-        "qwen",
-        "mastracode",
-        "grok",
-        "antigravity",
-        "amp",
-        "kiro",
-        "gemini",
-        "cline",
-        "command-code",
-        "muse",
-    ]
-    .into_iter()
-    .map(|id| (id, Icon::default().data(lobehub_svg(id))))
-    .collect();
+    static ICONS: RefCell<HashMap<&'static str, Icon>> = RefCell::default();
 }
 
 fn canonical_agent_id(agent_id: &str) -> Option<&'static str> {
@@ -46,13 +22,13 @@ fn canonical_agent_id(agent_id: &str) -> Option<&'static str> {
         "codex" => Some("codex"),
         "copilot" | "github-copilot" => Some("copilot"),
         "cursor" | "cursor-agent" => Some("cursor"),
-        "opencode" | "open-code" => Some("opencode"),
+        "opencode" | "open-code" | "opencode2" => Some("opencode"),
         "pi" => Some("pi"),
         "devin" | "devin-cli" => Some("devin"),
         "kimi" | "kimi-code" => Some("kimi"),
         "kilo" | "kilo-code" => Some("kilo"),
         "hermes" | "hermes-agent" => Some("hermes"),
-        "qoder" | "qodercli" => Some("qoder"),
+        "qoder" | "qodercli" | "qoder-cn" | "qoderclicn" | "qodercn" => Some("qoder"),
         "qwen" | "qwen-code" => Some("qwen"),
         "mastracode" => Some("mastracode"),
         "grok" | "grok-cli" => Some("grok"),
@@ -63,6 +39,19 @@ fn canonical_agent_id(agent_id: &str) -> Option<&'static str> {
         "cline" => Some("cline"),
         "command-code" => Some("command-code"),
         "muse" | "muse-code" => Some("muse"),
+        "goose" => Some("goose"),
+        "codebuddy" | "cbc" => Some("codebuddy"),
+        "dsh" | "dsh-tui" => Some("deepseek"),
+        "mistral-vibe" | "vibe" => Some("mistral"),
+        "minimax" | "mcode" | "minimax-code" => Some("minimax"),
+        "mimo" => Some("mimo"),
+        "openclaw" => Some("openclaw"),
+        "trae" | "traecli" => Some("trae"),
+        // LobeHub has no dedicated mark for these catalog entries. Keep an
+        // explicit list so a new built-in still requires an icon decision.
+        "omp" | "prime-agent" | "ante" | "aider" | "crush" | "auggie" | "autohand" | "codebuff"
+        | "freebuff" | "reasonix" | "zcode" | "continue" | "droid" | "rovo" | "openclaude"
+        | "jcode" => Some("lobot"),
         _ => None,
     }
 }
@@ -90,17 +79,33 @@ fn lobehub_svg(agent_id: &str) -> &'static [u8] {
         "cline" => include_bytes!("../../assets/agent-icons/cline.svg"),
         "command-code" => include_bytes!("../../assets/agent-icons/commandcode.svg"),
         "muse" => include_bytes!("../../assets/agent-icons/muse.svg"),
+        "goose" => include_bytes!("../../assets/agent-icons/goose.svg"),
+        "codebuddy" => include_bytes!("../../assets/agent-icons/codebuddy.svg"),
+        "deepseek" => include_bytes!("../../assets/agent-icons/deepseek.svg"),
+        "mistral" => include_bytes!("../../assets/agent-icons/mistral.svg"),
+        "minimax" => include_bytes!("../../assets/agent-icons/minimax.svg"),
+        "mimo" => include_bytes!("../../assets/agent-icons/xiaomimimo.svg"),
+        "openclaw" => include_bytes!("../../assets/agent-icons/openclaw.svg"),
+        "trae" => include_bytes!("../../assets/agent-icons/trae.svg"),
+        "lobot" => include_bytes!("../../assets/agent-icons/lobot.svg"),
         _ => unreachable!("canonical agent id without an SVG"),
     }
 }
 
 fn lobehub_icon(agent_id: &str) -> Option<Icon> {
     let id = canonical_agent_id(agent_id)?;
-    ICONS.with(|icons| icons.get(id).cloned())
+    ICONS.with(|icons| {
+        Some(
+            icons
+                .borrow_mut()
+                .entry(id)
+                .or_insert_with(|| Icon::default().data(lobehub_svg(id)))
+                .clone(),
+        )
+    })
 }
 
-/// The LobeHub mark for a built-in agent, or a neutral bot for custom agents
-/// and catalog entries that do not yet have a public brand mark.
+/// The mapped LobeHub icon for a built-in agent, or a neutral bot for custom agents.
 pub(crate) fn agent_icon(agent_id: &str) -> Icon {
     lobehub_icon(agent_id).unwrap_or_else(|| Icon::new(IconName::Bot))
 }
@@ -124,6 +129,16 @@ mod tests {
             "opencode",
             "gemini",
             "command-code",
+            "opencode2",
+            "goose",
+            "codebuddy",
+            "dsh",
+            "mistral-vibe",
+            "minimax",
+            "mimo",
+            "qoder-cn",
+            "openclaw",
+            "trae",
         ] {
             assert!(lobehub_icon(id).is_some());
             let canonical = super::canonical_agent_id(id).unwrap();
@@ -147,6 +162,13 @@ mod tests {
             assert!(
                 lobehub_icon(&agent.id).is_some(),
                 "{} is built in but has no LobeHub icon",
+                agent.id
+            );
+            let canonical = super::canonical_agent_id(&agent.id).unwrap();
+            let data = std::str::from_utf8(lobehub_svg(canonical)).unwrap();
+            assert!(
+                data.contains("currentColor"),
+                "{} must follow the theme",
                 agent.id
             );
         }

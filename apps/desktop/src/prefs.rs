@@ -278,8 +278,8 @@ const PREFERENCES_DEFAULTS_VERSION: u32 = 4;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DiffViewMode {
-    #[default]
     Unified,
+    #[default]
     Split,
 }
 
@@ -383,6 +383,9 @@ struct PersistedPrefs {
     /// Whether a turn that finishes in a background tab raises a notification.
     #[serde(default = "default_true")]
     agent_notifications: bool,
+    /// Empty means the first installed agent with a chat protocol on this host.
+    #[serde(default)]
+    default_chat_agent: String,
     /// Whether a successful SSH login is remembered so the next launch can
     /// restore the remote window without asking for the password again.
     #[serde(default = "default_true")]
@@ -526,7 +529,7 @@ impl Default for PersistedPrefs {
             ui_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
             code_font_size: default_code_font_size(),
-            diff_mode: DiffViewMode::Unified,
+            diff_mode: DiffViewMode::Split,
             auto_save: AutoSaveMode::AfterDelay,
             preview_tabs: true,
             copy_on_select: None,
@@ -538,6 +541,7 @@ impl Default for PersistedPrefs {
             shortcuts: default_shortcuts(),
             status_motion: StatusMotionMode::System,
             agent_notifications: true,
+            default_chat_agent: String::new(),
             remember_ssh_sessions: true,
             multi_host_window: true,
             show_hidden_files: true,
@@ -589,6 +593,7 @@ pub struct Prefs {
     pub status_motion: StatusMotionMode,
     /// Whether a turn that finishes in a background tab raises a notification.
     pub agent_notifications: bool,
+    pub default_chat_agent: String,
     /// Whether a successful SSH login is remembered for the next launch.
     pub remember_ssh_sessions: bool,
     /// Whether a connection made from a remote window joins that window.
@@ -623,7 +628,7 @@ impl Default for Prefs {
             ui_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
             code_font_size: default_code_font_size(),
-            diff_mode: DiffViewMode::Unified,
+            diff_mode: DiffViewMode::Split,
             auto_save: AutoSaveMode::AfterDelay,
             preview_tabs: true,
             terminal_selection: TerminalSelectionAction::CopyAndKeep,
@@ -634,6 +639,7 @@ impl Default for Prefs {
             shortcuts: default_shortcuts(),
             status_motion: StatusMotionMode::System,
             agent_notifications: true,
+            default_chat_agent: String::new(),
             remember_ssh_sessions: true,
             multi_host_window: true,
             show_hidden_files: true,
@@ -978,6 +984,7 @@ fn load() -> Prefs {
         shortcuts,
         status_motion: persisted.status_motion,
         agent_notifications: persisted.agent_notifications,
+        default_chat_agent: persisted.default_chat_agent,
         remember_ssh_sessions: persisted.remember_ssh_sessions,
         multi_host_window: persisted.multi_host_window,
         show_hidden_files: persisted.show_hidden_files,
@@ -1032,6 +1039,7 @@ fn save(prefs: &Prefs) {
         shortcuts: prefs.shortcuts.clone(),
         status_motion: prefs.status_motion,
         agent_notifications: prefs.agent_notifications,
+        default_chat_agent: prefs.default_chat_agent.clone(),
         remember_ssh_sessions: prefs.remember_ssh_sessions,
         multi_host_window: prefs.multi_host_window,
         show_hidden_files: prefs.show_hidden_files,
@@ -1285,13 +1293,24 @@ mod tests {
     }
 
     #[test]
-    fn diff_layout_defaults_to_unified_and_round_trips_split() {
-        let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
-        assert_eq!(persisted.diff_mode, DiffViewMode::Unified);
-        assert_eq!(Prefs::default().diff_mode, DiffViewMode::Unified);
+    fn default_chat_agent_is_optional_and_persisted_by_id() {
+        let mut prefs: PersistedPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.default_chat_agent, "");
+        assert_eq!(Prefs::default().default_chat_agent, "");
+        prefs.default_chat_agent = "codex".into();
+        let bytes = serde_json::to_vec(&prefs).unwrap();
+        let restored: PersistedPrefs = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored.default_chat_agent, "codex");
+    }
 
-        let persisted: PersistedPrefs = serde_json::from_str(r#"{"diff_mode":"split"}"#).unwrap();
+    #[test]
+    fn diff_layout_defaults_to_split_and_respects_saved_unified() {
+        let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
         assert_eq!(persisted.diff_mode, DiffViewMode::Split);
+        assert_eq!(Prefs::default().diff_mode, DiffViewMode::Split);
+
+        let persisted: PersistedPrefs = serde_json::from_str(r#"{"diff_mode":"unified"}"#).unwrap();
+        assert_eq!(persisted.diff_mode, DiffViewMode::Unified);
     }
 
     #[test]

@@ -38,11 +38,13 @@ Local sessions run over PTY and remote sessions connect directly over SSH. Files
 ## Highlights
 
 - **Lightweight and native**: a single Rust process with no Node, Electron, browser, or WebView; GPU-accelerated rendering on the libghostty-vt terminal kernel.
-- **Stable Agent output**: each session owns exactly one `Terminal`, and the UI renders complete snapshot frames only. Output, input, and resize share one ordered queue, so bytes are never dropped, replayed, or reordered; even under heavy output or window resizing, the screen never duplicates or garbles content.
+- **Agent chat and terminals** — Click the bot icon on the tab bar to start a chat. The pane header lets you split, open a CLI, or close the pane. Pick a default under Settings → Agent, or let CobDeck use the first installed chat-capable agent on the current host.
+- **Stable terminal output** — Each terminal session owns one `Terminal`. The UI renders complete snapshots, and a single queue processes output, input, and resize events in order.
 - **Agent status tracking**: identifies Agents by process tree and combines screen manifests with OSC signals to detect working, waiting with confirmation, idle, and error states, shown as status lights. Built-in support for Claude Code, Codex, Gemini CLI, OpenCode, Cursor Agent, Amp, and more, plus custom Agent registration.
 - **Multiple workspaces and splits**: tabs, recursive splits, pane zoom and swap, sidebar groups, and drag-and-drop reordering; layouts and sessions restore with each workspace. Drag files from FILES / GIT into a terminal to insert their paths into the shell or Agent input.
 - **Multiple SSH connections**: native SSH / SFTP with multi-host windows for several remote Linux hosts at once. Local and remote windows are strictly separated, known_hosts is verified, and credentials are encrypted with DPAPI.
-- **File editing and preview**: workspace-scoped FILES / SEARCH / GIT; the editor provides syntax highlighting, autosave, find and replace, side-by-side diff editing and staging; Markdown files support rendered preview (`Ctrl+Shift+V`).
+- **File editing and preview** — The editor supports syntax highlighting, autosave, find and replace, and Markdown preview (`Ctrl+Shift+V`).
+- **Side-by-side Git diffs** — Open a text file under Changes to edit the working copy on the right. Click a fold to reveal unchanged lines. After saving, use `+` to stage a hunk or `−` to discard it with confirmation. In the staged view, `−` unstages the hunk. The Commit dropdown includes fetch, fast-forward pull, push, stashes, and worktrees.
 - **Appearance**: Dusk by default, 12 built-in themes, Windows glass / Acrylic, and English/Chinese UI.
 
 ## Terminal model

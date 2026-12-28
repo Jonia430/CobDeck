@@ -3695,6 +3695,10 @@ mod tests {
             server.reply_ok(id, &result).await;
 
             let (id, params) = server.expect_request(METHOD_AGENT_DISCOVER).await;
+            assert_eq!(params, json!({"for_chat": true}));
+            server.reply_ok(id, &result).await;
+
+            let (id, params) = server.expect_request(METHOD_AGENT_DISCOVER).await;
             assert_eq!(params, json!({}));
             server
                 .reply_error(
@@ -3716,6 +3720,7 @@ mod tests {
 
         let discovered = client.agent_discover().await.unwrap();
         assert_eq!(discovered, expected);
+        assert_eq!(client.agent_discover_for_chat().await.unwrap(), expected);
         assert_eq!(discovered.agents[1].path, None);
         assert_eq!(discovered.agents[1].version, None);
         match client.agent_discover().await.unwrap_err() {

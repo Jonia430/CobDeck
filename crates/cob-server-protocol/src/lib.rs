@@ -1104,6 +1104,17 @@ pub struct GitDiffParams {
     pub staged: bool,
 }
 
+/// Optional complete context for an expandable, two-sided file view. The
+/// compact patch in GitDiffResult::text stays compatible with older clients.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiffContext {
+    /// None means the normal patch already includes every source line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
+    pub old_final_lf: bool,
+    pub new_final_lf: bool,
+}
+
 /// Result of `git.diff`: unified patch for one file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitDiffResult {
@@ -1114,6 +1125,8 @@ pub struct GitDiffResult {
     /// Opaque version of both sides, absent on hosts without hunk support.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<GitDiffContext>,
     pub text: String,
     pub binary: bool,
     pub truncated: bool,
