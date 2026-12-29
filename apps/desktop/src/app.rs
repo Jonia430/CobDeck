@@ -14032,6 +14032,74 @@ impl DeckApp {
         self.load_children(ws_id.to_string(), dir.to_string(), window, cx);
     }
 
+    fn current_file_path(&self, cx: &App) -> Option<String> {
+        let pane = self.current_space()?.active_pane()?;
+        if let Some(diff) = pane.diff() {
+            return Some(diff.read(cx).path().to_owned());
+        }
+        let editor = pane.editor(cx)?.read(cx);
+        (!editor.is_external()).then(|| editor.path().to_string())
+    }
+
+    pub(crate) fn locate_current_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.current_file_path(cx) else {
+            window.push_notification(Notification::info(tr("当前没有可定位的工作区文件")), cx);
+            return;
+        };
+        let ws = self.active_ws.clone();
+        let Some(backend) = self.workspace_backend(&ws) else { return };
+        let Some(space) = self.current_space() else { return };
+        // Only fetch missing links in the path, especially on SSH.
+        let dirs = dirs_to_reveal_file("", &path);
+        let missing: Vec<_> = dirs.iter().zip(dirs.iter().skip(1).chain([&path]))
+            .filter(|(dir, child)| !space.files.children.get(*dir)
+                .is_some_and(|entries| entries.iter().any(|e| &e.path == *child)))
+            .map(|(dir, _)| dir.clone()).collect();
+        self.set_tool_tab(ToolKind::Files, cx);
+        let generation = self.host_generation;
+        let hidden = cx.global::<Prefs>().show_hidden_files;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut loaded = Vec::new();
+            let mut failure = None;
+            for dir in missing {
+                match backend.list(&dir, hidden).resolve().await {
+                    Ok(listing) => loaded.push((dir, listing.entries)),
+                    Err(error) => {
+                        failure = Some((dir, error));
+                        break;
+                    }
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != generation || this.active_ws != ws
+                    || !this.tool_visible || this.tool_tab != ToolKind::Files
+                    || this.current_file_path(cx).as_ref() != Some(&path)
+                    || cx.global::<Prefs>().show_hidden_files != hidden
+                {
+                    return;
+                }
+                if let Some((dir, error)) = failure {
+                    window.push_notification(Notification::error(tr_args(
+                        "无法列出 {path}：{error}",
+                        &[("path", dir), ("error", error.to_string())],
+                    )), cx);
+                    return;
+                }
+                let Some(space) = this.current_space_mut() else { return };
+                for (dir, entries) in loaded {
+                    space.files.insert_children(&dir, entries);
+                }
+                if space.files.reveal_file(&path) {
+                    space.files.focus_handle.focus(window, cx);
+                } else {
+                    window.push_notification(Notification::info(tr("当前文件已隐藏或不在文件树中")), cx);
+                }
+                this.refresh_files_panel(cx);
+                cx.notify();
+            });
+        }).detach();
+    }
+
     /// Refresh the directory containing a newly created file, load any
     /// intermediate directories from a sub-path, then reveal and open it.
     fn reload_dir_and_reveal_file(
@@ -21875,6 +21943,21 @@ mod session_pane_zoom_tests {
             assert_eq!(editor.path().as_ref(), "SearchModel.txt");
             assert_eq!(editor.diff_state().read(cx).selected_range(), 20..26);
         });
+        let locate = shell.cx.update(|window, _| {
+            gpui_kit::base::test_support::find(window, &[], &"files-locate-current".into())
+                .unwrap().bounds().center()
+        });
+        shell.cx.simulate_click(locate, gpui_kit::Modifiers::default());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            draw_settings(&mut shell);
+            if shell.cx.update(|_, cx| {
+                let app = shell.app.read(cx);
+                app.tool_tab == ToolKind::Files && app.current_space().unwrap().files.active_path() == Some("SearchModel.txt")
+            }) { break; }
+            assert!(Instant::now() < deadline, "current file was not revealed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         shell.cx.simulate_keystrokes("ctrl-alt-p");
         draw_settings(&mut shell);
         shell.cx.simulate_input("smdl");

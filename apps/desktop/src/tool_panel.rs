@@ -1223,6 +1223,23 @@ impl ToolPanel {
                     }),
             )
             .child(
+                Button::new("files-locate-current")
+                    .ghost()
+                    .small()
+                    .icon(IconName::LocateFixed)
+                    .tooltip(tr("定位当前文件"))
+                    .accessibility_label(tr("定位当前文件"))
+                    .on_click({
+                        let owner = self.owner.clone();
+                        move |_, window, cx| {
+                            let owner = owner.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = owner.update(cx, |app, cx| app.locate_current_file(window, cx));
+                            });
+                        }
+                    }),
+            )
+            .child(
                 Button::new("files-refresh")
                     .ghost()
                     .small()

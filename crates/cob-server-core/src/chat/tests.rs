@@ -484,3 +484,66 @@ fn chat_installed_cli_handshake() {
         }
     }
 }
+
+#[test]
+fn chat_acp_permission_select_works_across_catalog() {
+    let mut tested = 0;
+    for agent in cob_agent::builtin_catalog() {
+        let Some(driver @ Driver::Acp(_)) = cob_agent::chat::driver(&agent.id) else { continue };
+        tested += 1;
+        let mut p = Protocol::new(driver, "/work".into(), None);
+        let config = |current: &str| json!([
+            {"category":"mode","type":"select","id":"workflow","currentValue":"plan","options":[{"value":"plan"}]},
+            {"category":"permissions","type":"select","id":"policy","currentValue":current,
+             "options":[{"group":"tools","options":[{"value":"ask","name":"Ask"},{"value":"edit"}]},{"value":"ask"}]}
+        ]);
+        p.receive(&json!({"id":2,"result":{"sessionId":"s","configOptions":config("ask")}})).unwrap();
+        assert!(take(&mut p).1.iter().any(|e| matches!(e, Event::Modes{choices,current,..}
+            if choices.len()==2 && current=="ask")));
+        p.input(ChatInput::Prompt{text:"go".into()}).unwrap();
+        take(&mut p);
+        p.input(ChatInput::SetMode{id:"edit".into()}).unwrap();
+        let (writes, events) = take(&mut p);
+        assert!(events.is_empty());
+        assert_eq!(writes[0]["method"], "session/set_config_option");
+        assert_eq!(writes[0]["params"], json!({"sessionId":"s","configId":"policy","value":"edit"}));
+        p.receive(&json!({"id":9,"result":{"configOptions":config("ask")}})).unwrap();
+        assert!(matches!(&take(&mut p).1[0], Event::Modes{current,..} if current=="ask"));
+        for session in ["other","s"] {
+            p.receive(&json!({"method":"session/update","params":{"sessionId":session,"update":{
+                "sessionUpdate":"config_option_update","configOptions":config("edit")
+            }}})).unwrap();
+            assert_eq!(take(&mut p).1.len(), usize::from(session=="s"));
+        }
+        p.input(ChatInput::SetMode{id:"ask".into()}).unwrap();
+        take(&mut p);
+        p.receive(&json!({"id":9,"error":{"message":"denied"}})).unwrap();
+        assert!(matches!(&take(&mut p).1[0], Event::Modes{current,error:Some(_),..} if current=="edit"));
+    }
+    assert!(tested > 0);
+}
+
+#[test]
+fn chat_acp_permission_config_can_arrive_after_startup() {
+    let mut p = Protocol::new(Driver::Acp(&[]), "/work".into(), None);
+    p.receive(&json!({"id":2,"result":{"sessionId":"s","configOptions":[
+        {"id":"model","category":"model","type":"select","currentValue":"m","options":[{"value":"m"}]}
+    ]}})).unwrap();
+    take(&mut p);
+    p.input(ChatInput::SetMode{id:"edit".into()}).unwrap();
+    assert!(take(&mut p).0.is_empty());
+    let update = json!({"method":"session/update","params":{"sessionId":"s","update":{
+        "sessionUpdate":"config_option_update","configOptions":[
+            {"category":"mode","type":"select","id":"custom","currentValue":"ask",
+             "options":[{"value":"ask"},{"value":"edit"}]}
+        ]
+    }}});
+    p.receive(&update).unwrap();
+    assert!(matches!(&take(&mut p).1[0], Event::Modes{current,..} if current=="ask"));
+    p.input(ChatInput::SetMode{id:"edit".into()}).unwrap();
+    assert_eq!(take(&mut p).0[0]["params"]["configId"], "custom");
+    p.receive(&update).unwrap();
+    assert!(take(&mut p).1.is_empty());
+    p.receive(&json!({"id":9,"result":{}})).unwrap();
+    assert!(matches!(&take(&mut p).1[0], Event::Modes{current,..} if current=="ask"));
+}

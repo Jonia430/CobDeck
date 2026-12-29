@@ -37,6 +37,7 @@ pub(super) struct Protocol {
     modes: Vec<ChatMode>,
     mode: String,
     pending_mode: Option<String>,
+    mode_config: Option<String>,
     skills: HashMap<String,String>,
     streamed: bool,
     had_text: bool,
@@ -90,7 +91,7 @@ impl Protocol {
         };
         Self {
             driver, cwd, session, turn: None, ready: false, list_pending:false, acp_list:false, startup_models:None, running: false,
-            cancelling: false, queued: None, effort:None, effort_config:None, levels:vec![], skills:HashMap::new(), modes:vec![],mode:String::new(),pending_mode:None, streamed: false, had_text: false,
+            cancelling: false, queued: None, effort:None, effort_config:None, levels:vec![], skills:HashMap::new(), modes:vec![],mode:String::new(),pending_mode:None,mode_config:None, streamed: false, had_text: false,
             model: None, models: Vec::new(), model_config: None, ticket: 0,
             account: account::Query::default(),
             permissions: HashMap::new(), out: vec![Output::Write(init)],
@@ -185,6 +186,43 @@ impl Protocol {
         self.emit(Event::Modes{choices:self.modes.clone(),current:self.mode.clone(),error});
     }
 
+    // ACP clients may expose both a workflow mode and a separate permission select.
+    fn read_mode_config(&mut self, data: &Value) -> bool {
+        let Some(items) = data["configOptions"].as_array() else { return false };
+        let candidates = items.iter().filter_map(|item| {
+            let id = item["id"].as_str()?;
+            if id.is_empty() || id.len() > 128 || item["type"].as_str().is_some_and(|t| t != "select") {
+                return None;
+            }
+            let priority = match str_at(item, "/category") {
+                "permissions" | "permission" | "_permission" => 0,
+                "" if matches!(id, "permissionMode" | "allow_all" | "approval_mode") => 1,
+                "mode" => 2,
+                "" if id == "mode" => 3,
+                _ => return None,
+            };
+            let current = item["currentValue"].as_str()?;
+            let mut choices = Vec::new();
+            for choice in item["options"].as_array()?.iter().flat_map(|v| {
+                v["options"].as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(v))
+            }) {
+                let Some(value) = choice["value"].as_str() else { continue };
+                if value.is_empty() || value.len() > 128 || choices.iter().any(|m: &ChatMode| m.id == value) {
+                    continue;
+                }
+                let name = choice["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(value);
+                choices.push(ChatMode { id: value.into(), name: short(name, 100) });
+                if choices.len() == 50 { break; }
+            }
+            choices.iter().any(|m| m.id == current).then_some((priority, id, current, choices))
+        });
+        let Some((_, id, current, choices)) = candidates.min_by_key(|c| c.0) else { return false };
+        self.mode_config = Some(id.into());
+        self.modes = choices;
+        self.mode = current.into();
+        true
+    }
+
     fn mode_response(&mut self,error:Option<String>){
         if let Some(mode)=self.pending_mode.take(){
             if error.is_none(){self.mode=mode;}
@@ -207,6 +245,8 @@ impl Protocol {
             // Never answer a pending approval just because the mode changed.
             Driver::Codex=>self.mode_response(None),
             Driver::Claude=>self.write(claude_request("mode",json!({"subtype":"set_permission_mode","mode":id}))),
+            Driver::Acp(_) if self.mode_config.is_some() => self.write(rpc(9, "session/set_config_option",
+                json!({"sessionId":self.session,"configId":self.mode_config,"value":id}))),
             Driver::Acp(_)=>self.write(rpc(9,"session/set_mode",json!({"sessionId":self.session,"modeId":id}))),
             Driver::Pi=>unreachable!(),
         }
@@ -509,7 +549,13 @@ impl Protocol {
                     let error=(!msg["error"].is_null()).then(||short(str_at(msg,"/error/message"),512));
                     self.emit(Event::Sessions{items,error});
                 } else if *id==9 && matches!(self.driver,Driver::Acp(_)) {
-                    self.mode_response((!msg["error"].is_null()).then(||short(str_at(msg,"/error/message"),512)));
+                    let error = (!msg["error"].is_null()).then(|| short(str_at(msg,"/error/message"),512));
+                    if self.pending_mode.is_some() && error.is_none() && self.read_mode_config(&msg["result"]) {
+                        self.pending_mode = None;
+                        self.report_modes(None);
+                    } else {
+                        self.mode_response(error);
+                    }
                 } else if !msg["error"].is_null() {
                     if *id == 5 || *id == 8 { return Ok(()); } // optional model listing
                     return Err(short(str_at(msg, "/error/message"), 4096));
@@ -572,7 +618,9 @@ impl Protocol {
                 if !id.is_empty() && !valid_session_id(id) || id.is_empty() && self.session.is_none() {
                     return Err("Invalid ACP session id".into());
                 }
-                if let Some(modes)=result["modes"]["availableModes"].as_array(){
+                if self.read_mode_config(result) {
+                    self.report_modes(None);
+                } else if let Some(modes)=result["modes"]["availableModes"].as_array(){
                     self.mode=str_at(result,"/modes/currentModeId").to_owned();
                     self.modes=modes.iter().filter_map(|m|{
                         let id=m["id"].as_str()?;
@@ -595,6 +643,11 @@ impl Protocol {
                     self.ready(id, str_at(result, "/models/currentModelId"));
                 }
             }
+            Some(6 | 7) => {
+                if self.read_mode_config(result) && self.pending_mode.is_none() {
+                    self.report_modes(None);
+                }
+            }
             Some(3) => match str_at(result, "/stopReason") {
                 "end_turn" => self.finish(false),
                 "cancelled" => self.finish(true),
@@ -607,7 +660,17 @@ impl Protocol {
                 }
                 if !self.ready || msg["params"]["sessionId"].as_str() != self.session.as_deref() { return Ok(()); }
                 match str_at(update,"/sessionUpdate") {
-                    "current_mode_update"=>{
+                    "config_option_update" => {
+                        if self.read_mode_config(update) {
+                            // An empty acknowledgement must not undo the agent's selection.
+                            if let Some(pending) = &mut self.pending_mode {
+                                pending.clone_from(&self.mode);
+                            } else {
+                                self.report_modes(None);
+                            }
+                        }
+                    }
+                    "current_mode_update" if self.mode_config.is_none() => {
                         let mode = str_at(update, "/currentModeId");
                         if self.modes.iter().any(|m| m.id == mode) {
                             self.mode = mode.to_owned();

@@ -2692,3 +2692,12 @@ _version: 2
 "未找到匹配的历史会话":
   en: "No matching sessions"
   zh-CN: "未找到匹配的历史会话"
+"定位当前文件":
+  en: "Locate Current File"
+  zh-CN: "定位当前文件"
+"当前没有可定位的工作区文件":
+  en: "No workspace file is active"
+  zh-CN: "当前没有可定位的工作区文件"
+"当前文件已隐藏或不在文件树中":
+  en: "The current file is hidden or missing from the file tree"
+  zh-CN: "当前文件已隐藏或不在文件树中"

@@ -491,7 +491,7 @@ impl ChatPane {
     }
 
     fn next_turn_permissions(&self) -> bool {
-        self.running() && self.record.agent == "codex"
+        self.running() && matches!(chat::driver(&self.record.agent), Some(chat::Driver::Codex))
     }
 
     pub(super) fn permission_button(&self, cx: &mut Context<Self>) -> AnyElement {
