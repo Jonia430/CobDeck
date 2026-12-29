@@ -82,6 +82,17 @@ pub fn discover_launchers() -> Vec<crate::AgentView> {
         .collect()
 }
 
+/// Short fallback when the provider has not named the conversation yet.
+pub fn prompt_title(prompt: &str) -> String {
+    let line = prompt.lines().map(str::trim).find(|s| !s.is_empty()).unwrap_or_default();
+    let mut chars = line.chars();
+    let mut title: String = chars.by_ref().take(40).collect();
+    if chars.next().is_some() {
+        title.push('…');
+    }
+    title
+}
+
 /// Only opaque ids are allowed in command arguments. In particular a server
 /// or provider cannot supply options, file paths or a shell expression.
 pub fn valid_session_id(id: &str) -> bool {

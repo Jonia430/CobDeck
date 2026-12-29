@@ -121,6 +121,25 @@ async fn file_rows(
         .collect())
 }
 
+fn session_hint(meta: &cob_server_protocol::ChatSessionMetadata) -> String {
+    let mut parts = Vec::new();
+    if let Some(time) = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(meta.modified_secs))
+        && let Some(stamp) = cob_brand::time::beijing_log_timestamp(time).get(..16)
+    {
+        parts.push(stamp.replace('T', " "));
+    }
+    if let Some(branch) = &meta.branch {
+        parts.push(branch.clone());
+    }
+    let kb = meta.bytes as f64 / 1024.;
+    parts.push(if kb >= 1024. {
+        format!("{:.1} MB", kb / 1024.)
+    } else {
+        format!("{kb:.0} KB")
+    });
+    parts.join("  ·  ")
+}
+
 impl ChatPane {
     pub(super) fn update_completion(&mut self, cx: &mut Context<Self>) {
         cx.notify();
@@ -203,7 +222,7 @@ impl ChatPane {
             })
             .map(|item| CommandInfo {
                 name: item.title.clone(),
-                hint: String::new(),
+                hint: item.metadata.as_ref().map(session_hint).unwrap_or_default(),
                 description: item.id.clone(),
             })
             .collect();
@@ -361,7 +380,13 @@ impl ChatPane {
                         this.accept_selected(w, cx);
                     }),
                 );
-            if files {
+            if state.is_resume() {
+                item = item
+                    .child(Label::new(row.name.clone()).text_sm().font_semibold()
+                        .w_full().whitespace_nowrap().overflow_hidden().text_ellipsis())
+                    .child(Label::new(if row.hint.is_empty() { row.description.clone() } else { row.hint.clone() })
+                        .text_xs().text_color(muted).w_full().whitespace_nowrap().overflow_hidden().text_ellipsis());
+            } else if files {
                 let (parent, name) = row.name.rsplit_once('/').unwrap_or(("", &row.name));
                 let icon = match name.rsplit('.').next().unwrap_or_default() {
                     "rs" | "ts" | "tsx" | "js" | "py" | "go" | "json" | "toml" => {

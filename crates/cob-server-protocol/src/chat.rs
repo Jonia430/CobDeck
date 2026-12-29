@@ -64,6 +64,15 @@ pub struct CommandInfo {
 pub struct ChatSessionSummary {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<ChatSessionMetadata>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSessionMetadata {
+    pub modified_secs: u64,
+    pub bytes: u64,
+    pub branch: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

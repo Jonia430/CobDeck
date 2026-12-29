@@ -22329,6 +22329,42 @@ mod session_pane_zoom_tests {
     }
 
     #[gpui_kit::test]
+    fn chat_clear_starts_fresh_in_the_same_pane(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        let (tab, pane, count, old, commands) = shell.cx.update(|window, cx| {
+            let chat = shell.app.update(cx, |app, cx| {
+                app.new_chat(None, Some("讨论".into()), window, cx).unwrap()
+            });
+            let commands = chat.update(cx, |chat, cx| {
+                chat.mock_transcript(cx);
+                chat.focus(window, cx);
+                chat.mock_picker(cx)
+            });
+            let space = shell.app.read(cx).current_space().unwrap();
+            (space.active_tab().unwrap().id.clone(), space.active_pane_id().unwrap().to_owned(),
+             space.layout.tabs.len(), chat.read(cx).record(), commands)
+        });
+        draw_settings(&mut shell);
+        shell.cx.simulate_input("/clear");
+        shell.cx.simulate_keystrokes("enter");
+        draw_settings(&mut shell);
+        assert!(commands.is_empty());
+        shell.cx.update(|_, cx| {
+            let space = shell.app.read(cx).current_space().unwrap();
+            assert_eq!(space.layout.tabs.len(), count);
+            assert_eq!(space.active_tab().unwrap().id, tab);
+            assert_eq!(space.active_tab().unwrap().title, "讨论");
+            assert_eq!(space.active_pane_id(), Some(pane.as_str()));
+            let chat = space.active_pane().unwrap().chat().unwrap().read(cx);
+            assert!(!chat.has_conversation());
+            assert_eq!(chat.record().agent, old.agent);
+            assert_ne!(chat.record().history_id, old.history_id);
+            assert!(chat.record().session.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
     fn resuming_a_session_reuses_the_current_chat_tab_and_name(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let mut shell = open_shell(cx);

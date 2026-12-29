@@ -1,11 +1,11 @@
 //! Session discovery runs on the agent host. Never expose a session from
 //! another workspace, even if the provider ignores its cwd filter.
-use cob_agent::chat::valid_session_id;
-use cob_server_protocol::ChatSessionSummary;
+use cob_agent::chat::{prompt_title, valid_session_id};
+use cob_server_protocol::{ChatSessionMetadata, ChatSessionSummary};
 use serde_json::Value;
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -30,6 +30,7 @@ fn summary(id: &str, title: &str) -> Option<ChatSessionSummary> {
     Some(ChatSessionSummary {
         id: id.into(),
         title: title.chars().take(120).collect(),
+        metadata: None,
     })
 }
 pub(super) fn from_rpc(result: &Value, cwd: &str, codex: bool) -> Vec<ChatSessionSummary> {
@@ -46,11 +47,13 @@ pub(super) fn from_rpc(result: &Value, cwd: &str, codex: bool) -> Vec<ChatSessio
             if !same_root(row["cwd"].as_str()?, cwd) {
                 return None;
             }
-            let title = ["title", "name", "preview"]
+            let title = ["title", "name"]
                 .iter()
-                .find_map(|k| row[*k].as_str())
-                .unwrap_or_default();
-            summary(row[id].as_str()?, title)
+                .filter_map(|k| row[*k].as_str())
+                .find(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| prompt_title(row["preview"].as_str().unwrap_or_default()));
+            summary(row[id].as_str()?, &title)
         })
         .take(100)
         .collect()
@@ -74,6 +77,84 @@ fn project_dir(cwd: &str) -> Option<std::path::PathBuf> {
         .collect();
     Some(config.join("projects").join(slug))
 }
+fn claude_summary(path: &Path, cwd: &str) -> Option<ChatSessionSummary> {
+    let id = path.file_stem()?.to_str()?;
+    let mut file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let mut head = Vec::new();
+    file.by_ref().take(256 * 1024).read_to_end(&mut head).ok()?;
+    // Title rows often have no cwd. Verify ownership against the first
+    // non-sidechain user event before considering any title metadata.
+    let user = head
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find(|r| r["type"] == "user" && r["isMeta"] != true && r["isSidechain"] != true)?;
+    if user["sessionId"] != id || !same_root(user["cwd"].as_str()?, cwd) {
+        return None;
+    }
+    // Claude appends renamed and regenerated titles. Bound reads even for
+    // multi-megabyte tool logs, ignoring any partial line at the tail cut.
+    let mut tail = Vec::new();
+    if meta.len() > head.len() as u64 {
+        file.seek(SeekFrom::End(-65536)).ok()?;
+        file.take(65536).read_to_end(&mut tail).ok()?;
+    }
+    let mut ai = None;
+    let mut custom = None;
+    let mut tail_lines = tail.split(|b| *b == b'\n');
+    tail_lines.next();
+    for line in tail_lines.rev().chain(head.split(|b| *b == b'\n').rev()) {
+        if line.len() > 8192 || !line.windows(6).any(|s| s == b"-title") {
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if row["sessionId"] != id || row["isSidechain"] == true {
+            continue;
+        }
+        let key = match row["type"].as_str() {
+            Some("custom-title") => "customTitle",
+            Some("ai-title") if ai.is_none() => "aiTitle",
+            _ => continue,
+        };
+        let Some(title) = row[key].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if key == "customTitle" {
+            custom = Some(title.to_owned());
+            break;
+        }
+        ai = Some(title.to_owned());
+    }
+    let title = custom.or(ai).unwrap_or_else(|| {
+        let prompt = content(&user["message"]["content"]);
+        if let Some(command) = prompt
+            .trim()
+            .strip_prefix("<command-message>")
+            .and_then(|v| v.split_once("</command-message>"))
+        {
+            return prompt_title(&format!("/{}", command.0.trim_start_matches('/')));
+        }
+        prompt_title(&prompt)
+    });
+    let mut entry = summary(id, &title)?;
+    entry.metadata = Some(ChatSessionMetadata {
+        modified_secs: meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+        bytes: meta.len(),
+        branch: user["gitBranch"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(80).collect()),
+    });
+    Some(entry)
+}
+
 fn claude_dir(dir: &Path, cwd: &str) -> Vec<ChatSessionSummary> {
     let Ok(files) = fs::read_dir(dir) else {
         return vec![];
@@ -92,31 +173,7 @@ fn claude_dir(dir: &Path, cwd: &str) -> Vec<ChatSessionSummary> {
     paths
         .into_iter()
         .take(150)
-        .filter_map(|(_, path)| {
-            let id = path.file_stem()?.to_str()?;
-            let file = fs::File::open(&path).ok()?;
-            for line in BufReader::new(file.take(256 * 1024))
-                .lines()
-                .map_while(Result::ok)
-            {
-                let Ok(row) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if row["type"] != "user" || row["isMeta"] == true || row["isSidechain"] == true {
-                    continue;
-                }
-                if row["sessionId"] != id || !same_root(row["cwd"].as_str()?, cwd) {
-                    return None;
-                }
-                let body = &row["message"]["content"];
-                let title = body
-                    .as_str()
-                    .or_else(|| body.pointer("/0/text").and_then(Value::as_str))
-                    .unwrap_or_default();
-                return summary(id, title);
-            }
-            None
-        })
+        .filter_map(|(_, path)| claude_summary(&path, cwd))
         .take(100)
         .collect()
 }
@@ -192,7 +249,6 @@ pub(super) fn claude_transcript(cwd: &str, id: &str) -> Vec<(String, String)> {
     let Ok(mut file) = fs::File::open(path) else {
         return vec![];
     };
-    use std::io::{Seek, SeekFrom};
     const LIMIT: u64 = 8 * 1024 * 1024;
     if file.metadata().is_ok_and(|m| m.len() > LIMIT) {
         let _ = file.seek(SeekFrom::End(-(LIMIT as i64)));
@@ -228,6 +284,32 @@ fn claude_messages(file: impl BufRead, cwd: &str, id: &str) -> Vec<(String, Stri
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn claude_prefers_the_latest_own_title_and_honors_manual_renames() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mine.jsonl");
+        let mut log = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({"type":"user","cwd":"/a","sessionId":"mine","gitBranch":"develop","message":{"content":"<command-message>commit</command-message>"}}),
+            json!({"type":"ai-title","sessionId":"mine","aiTitle":"Old"}),
+            "x".repeat(300_000),
+            json!({"type":"ai-title","sessionId":"mine","aiTitle":"Git 代码提交"}),
+            json!({"type":"ai-title","sessionId":"other","aiTitle":"Wrong"})
+        );
+        fs::write(&path, &log).unwrap();
+        let row = claude_summary(&path, "/a").unwrap();
+        assert_eq!(row.title, "Git 代码提交");
+        assert_eq!(row.metadata.unwrap().branch.as_deref(), Some("develop"));
+        assert!(claude_summary(&path, "/b").is_none());
+        log.push_str(&format!(
+            "{}\n{}\n",
+            json!({"type":"custom-title","sessionId":"mine","customTitle":"Renamed"}),
+            json!({"type":"ai-title","sessionId":"mine","aiTitle":"New"})
+        ));
+        fs::write(&path, log).unwrap();
+        assert_eq!(claude_summary(&path, "/a").unwrap().title, "Renamed");
+    }
+
     #[test]
     fn claude_matches_both_cwd_and_session_file() {
         let root = tempfile::tempdir().unwrap();

@@ -47,17 +47,9 @@ fn local_history(
                 return None;
             }
             let id = h.session.filter(|s| chat::valid_session_id(s))?;
-            let title = h
-                .turns
-                .first()?
-                .prompt
-                .lines()
-                .next()?
-                .chars()
-                .take(100)
-                .collect();
+            let title = chat::prompt_title(&h.turns.first()?.prompt);
             Some((
-                ChatSessionSummary { id, title },
+                ChatSessionSummary { id, title, metadata: None },
                 path.file_stem()?.to_str()?.to_string(),
             ))
         })
@@ -247,11 +239,7 @@ impl ChatPane {
                             continue;
                         }
                         this.sessions.local.insert(row.id.clone(), history);
-                        if let Some(existing) =
-                            this.sessions.items.iter_mut().find(|v| v.id == row.id)
-                        {
-                            existing.title = row.title;
-                        } else {
+                        if !this.sessions.items.iter().any(|v| v.id == row.id) {
                             this.sessions.items.push(row);
                         }
                     }
@@ -274,13 +262,12 @@ impl ChatPane {
         error: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        for row in items {
-            if chat::valid_session_id(&row.id)
-                && !self.sessions.items.iter().any(|r| r.id == row.id)
-            {
-                self.sessions.items.push(row);
-            }
-        }
+        // Keep provider titles and ordering even when the local scan finishes first.
+        let mut seen = HashSet::new();
+        self.sessions.items = items.into_iter()
+            .chain(std::mem::take(&mut self.sessions.items))
+            .filter(|row| chat::valid_session_id(&row.id) && seen.insert(row.id.clone()))
+            .collect();
         self.sessions.error = error;
         self.sessions.provider_pending = false;
         self.sessions.loading = self.sessions.local_pending;

@@ -110,9 +110,9 @@ impl DeckApp {
                         }));
                         if let Some((tab,id))=existing {
                             this.activate_pane(&tab,&id,window,cx);
-                        } else if record.session.is_some() {
-                            // /resume replaces the current tab's conversation,
-                            // keeping the tab and its name.
+                        } else if record.session.is_some() || chat.read(cx).record().agent == record.agent {
+                            // /resume and /clear replace only this leaf. A new
+                            // history writer keeps the previous session intact.
                             let Some(backend)=this.spaces.get(&ws).and_then(|space|space.backend.clone()) else {
                                 return;
                             };
@@ -122,19 +122,16 @@ impl DeckApp {
                             this.reconcile_marks(cx);
                             this.sync_pane_visibility(cx);
                             this.persist_layouts(cx);
-                            pane.update(cx, |pane, cx| {
-                                pane.ensure_connected(cx);
-                                cx.notify();
-                            });
+                            if record.session.is_some() {
+                                pane.update(cx, |pane, cx| {
+                                    pane.ensure_connected(cx);
+                                    cx.notify();
+                                });
+                            }
                             cx.notify();
                         } else if let Some(pane)=this.open_chat_record(None,None,Some(record.clone()),window,cx) {
-                            let switching = chat.read(cx).record().agent != record.agent;
                             pane.update(cx, |pane, cx| {
-                                if record.session.is_some() {
-                                    pane.ensure_connected(cx);
-                                } else if switching {
-                                    pane.picker = true;
-                                }
+                                pane.picker = true;
                                 cx.notify();
                             });
                         }
