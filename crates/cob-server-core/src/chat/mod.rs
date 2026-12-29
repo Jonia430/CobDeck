@@ -173,6 +173,7 @@ impl Worker {
             if protocol.initializing() && started.elapsed() > Duration::from_secs(90) {
                 return Err("Timed out starting the agent. Check its version and sign in from the terminal.".into());
             }
+            protocol.expire_account_read(Instant::now());
             for output in protocol.drain() {
                 match output {
                     Output::Write(json) => {

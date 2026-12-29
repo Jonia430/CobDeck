@@ -1,5 +1,7 @@
 //! Stdio protocol state for a single conversation. Exactly one prompt can be
 //! in flight. Requests from an agent have a separate id space from our own.
+mod account;
+
 use std::collections::HashMap;
 
 use cob_agent::chat::{Driver, valid_session_id};
@@ -22,6 +24,7 @@ pub(super) struct Protocol {
     session: Option<String>,
     turn: Option<String>,
     list_pending: bool,
+    account: account::Query,
     acp_list: bool,
     startup_models: Option<Value>,
     ready: bool,
@@ -61,7 +64,8 @@ fn short(text: &str, limit: usize) -> String {
     }
 }
 
-fn rpc(id: u64, method: &str, params: Value) -> Value {
+fn rpc(id: impl Into<Value>, method: &str, params: Value) -> Value {
+    let id = id.into();
     json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params})
 }
 
@@ -88,6 +92,7 @@ impl Protocol {
             driver, cwd, session, turn: None, ready: false, list_pending:false, acp_list:false, startup_models:None, running: false,
             cancelling: false, queued: None, effort:None, effort_config:None, levels:vec![], skills:HashMap::new(), modes:vec![],mode:String::new(),pending_mode:None, streamed: false, had_text: false,
             model: None, models: Vec::new(), model_config: None, ticket: 0,
+            account: account::Query::default(),
             permissions: HashMap::new(), out: vec![Output::Write(init)],
         }
     }
@@ -145,6 +150,9 @@ impl Protocol {
             self.models(&models,"id","displayName");
         }
         if std::mem::take(&mut self.list_pending){self.list_sessions();}
+        if self.account.queued {
+            self.read_account_usage();
+        }
         if let Some((prompt,images)) = self.queued.take() {
             self.prompt(prompt,images);
         }
@@ -249,6 +257,7 @@ impl Protocol {
     pub(super) fn input(&mut self, input: ChatInput) -> Result<(), String> {
         match input {
             ChatInput::ListSessions=>self.list_sessions(),
+            ChatInput::AccountUsage => self.read_account_usage(),
             ChatInput::Compact=>{
                 if !self.ready || self.running {return Err("Agent not ready".into());}
                 match self.driver {
@@ -485,6 +494,10 @@ impl Protocol {
                 let id = &msg["id"];
                 if !method.is_empty() && !id.is_null() {
                     self.request(method, id, &msg["params"]);
+                } else if self.driver == Driver::Codex && self.account_reply(msg) {
+                    // Optional usage reads have their own error path. A failed
+                    // lookup must never end a turn or close the agent process.
+                    return Ok(());
                 } else if *id==10 {
                     let items=super::sessions::from_rpc(&msg["result"], &self.cwd, self.driver==Driver::Codex);
                     let error=(!msg["error"].is_null()).then(||short(str_at(msg,"/error/message"),512));

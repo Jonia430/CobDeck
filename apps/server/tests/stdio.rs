@@ -88,6 +88,9 @@ async fn handshake_health_echo_heartbeat_and_graceful_close() {
     assert_eq!(connection.welcome.protocol_version, PROTOCOL_VERSION);
     assert_eq!(connection.welcome.server_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(connection.welcome.platform, PlatformInfo::current());
+    assert!(connection.welcome.capabilities.iter().any(|c| {
+        c == cob_server_protocol::CAPABILITY_CHAT_ACCOUNT_USAGE
+    }));
     assert!(
         connection
             .welcome
@@ -135,6 +138,64 @@ async fn handshake_health_echo_heartbeat_and_graceful_close() {
     // State layout exists and the lock file was removed on exit.
     assert!(state_dir.join("state").join("workspaces").is_dir());
     assert!(!state_dir.join("state").join("server.lock").exists());
+}
+
+#[tokio::test]
+#[ignore = "requires the Codex CLI on PATH"]
+async fn chat_account_usage_over_stdio_with_signed_out_codex() {
+    use cob_server_protocol::{
+        ChatAccountIssue, ChatAction, ChatEvent, ChatInput, ChatReply, ChatRequest, METHOD_CHAT,
+    };
+    let state = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "cli_auth_credentials_store = \"file\"\n").unwrap();
+    let mut command = server_command(state.path(), 1000);
+    command.env("CODEX_HOME", home.path())
+        .env_remove("CODEX_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_ACCESS_TOKEN");
+    let mut server = connect_command(&mut command, ClientIdentity::default()).await.unwrap();
+    eprintln!("isolated usage test server pid {:?}", server.child.id());
+    let client = &server.client;
+    let workspace: WorkspaceInfo = client.request_typed(METHOD_WORKSPACE_OPEN, &OpenWorkspaceParams {
+        root: project.path().display().to_string(),
+    }).await.unwrap();
+    let request = |action| ChatRequest {
+        workspace_id: workspace.id.clone(),
+        handle: "usage-test".to_owned(),
+        action,
+    };
+    let open = request(ChatAction::Open { agent: "codex".into(), resume: None });
+    client.request_typed::<_, ChatReply>(METHOD_CHAT, &open).await.unwrap();
+    timeout(Duration::from_secs(30), async {
+        let mut action = ChatAction::Send { input: ChatInput::AccountUsage };
+        loop {
+            let reply: ChatReply = client.request_typed(METHOD_CHAT, &request(action)).await.unwrap();
+            assert!(!reply.closed);
+            action = ChatAction::Read;
+            for event in reply.events {
+                match event {
+                    ChatEvent::AccountUsage { usage } => {
+                        assert_eq!(usage.issue, Some(ChatAccountIssue::SignedOut));
+                        assert!(usage.plan.is_none() && usage.windows.is_empty());
+                        // Reading usage should leave the same thread usable.
+                        action = ChatAction::Send { input: ChatInput::ListSessions };
+                    }
+                    ChatEvent::Sessions { error, .. } => {
+                        assert!(error.is_none());
+                        return;
+                    }
+                    ChatEvent::Error { message } => panic!("Codex failed: {message}"),
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("Codex usage read timed out");
+    client.request_typed::<_, ChatReply>(METHOD_CHAT, &request(ChatAction::Close)).await.unwrap();
+    server.client.close().await;
+    assert!(wait_exit(&mut server.child).await.success());
 }
 
 #[tokio::test]

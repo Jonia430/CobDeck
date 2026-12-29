@@ -22187,6 +22187,9 @@ mod session_pane_zoom_tests {
 
     #[gpui_kit::test]
     fn chat_builtins_route_without_sending_prompts(cx: &mut TestAppContext) {
+        use cob_server_protocol::{ChatAccountUsage, ChatEvent, ChatInput, ChatRateWindow};
+        use gpui_kit::base::test_support::find_all;
+
         cx.executor().allow_parking();
         let mut shell = open_shell(cx);
         let (chat, commands) = shell.cx.update(|window, cx| {
@@ -22206,7 +22209,43 @@ mod session_pane_zoom_tests {
             assert!(notice.contains("/status") && notice.contains("Demo"), "{notice}");
         });
         assert!(shell.cx.debug_bounds("chat-notice").unwrap().size.height > gpui_kit::px(0.));
+        assert!(matches!(commands.try_recv(), Ok(ChatInput::AccountUsage)));
+        shell.cx.update(|_, cx| chat.update(cx, |pane, cx| {
+            pane.mock_event(ChatEvent::AccountUsage {
+                usage: ChatAccountUsage {
+                    plan: Some("plus".into()),
+                    windows: vec![ChatRateWindow {
+                        minutes: 300, remaining_percent: 63, resets_at: Some(1797366241),
+                    }],
+                    ..Default::default()
+                },
+            }, cx);
+            assert_eq!(pane.account_summary().as_deref(), Some("ChatGPT Plus"));
+        }));
+        draw_settings(&mut shell);
+        let refresh = shell.cx.update(|window, _| {
+            find_all(window, &[], &"chat-usage-refresh".into())[0].bounds().center()
+        });
+        shell.cx.simulate_click(refresh, gpui_kit::Modifiers::default());
+        draw_settings(&mut shell);
+        assert!(matches!(commands.try_recv(), Ok(ChatInput::AccountUsage)));
+        shell.cx.update(|window, cx| {
+            assert!(!chat.read(cx).account_summary().unwrap().contains("Plus"));
+            chat.update(cx, |pane, cx| {
+                pane.mock_event(ChatEvent::Usage { input: 342, output: 51 }, cx);
+                pane.focus(window, cx);
+            });
+        });
         assert!(commands.is_empty());
+        shell.cx.simulate_input("/usage");
+        shell.cx.simulate_keystrokes("enter");
+        draw_settings(&mut shell);
+        assert!(matches!(commands.try_recv(), Ok(ChatInput::AccountUsage)));
+        shell.cx.update(|_, cx| {
+            let text = chat.read(cx).notice_text().unwrap();
+            assert!(text.contains("342") && text.contains("51"));
+            assert!(!chat.read(cx).has_conversation());
+        });
         shell.cx.simulate_input("/resume");
         shell.cx.simulate_keystrokes("enter");
         draw_settings(&mut shell);

@@ -66,13 +66,14 @@ fn local_history(
 
 impl ChatPane {
     pub(super) fn builtins(&self) -> Vec<CommandInfo> {
+        let codex = self.record.agent == "codex";
         let mut commands = vec![
             ("/resume", tr("恢复当前工作区的历史会话")),
             ("/clear", tr("使用当前 Agent 开始新对话，保留原会话")),
             ("/model", tr("选择 Agent、模型和思考强度")),
             ("/permissions", tr("权限控制")),
-            ("/status", tr("查看当前 Agent、模型和会话 ID")),
-            ("/usage", tr("查看 Agent 报告的 Token 用量")),
+            ("/status", if codex { tr("查看会话状态、模型、套餐和剩余额度") } else { tr("查看当前 Agent、模型和会话 ID") }),
+            ("/usage", if codex { tr("查看 Token 用量和账户额度") } else { tr("查看 Agent 报告的 Token 用量") }),
         ];
         if matches!(
             chat::driver(&self.record.agent),
@@ -107,6 +108,9 @@ impl ChatPane {
     pub(crate) fn notice_text(&self) -> Option<String> {
         match self.notice.as_ref()? {
             Notice::Message(text) => Some(text.clone()),
+            Notice::Usage => Some(self.usage
+                .map(|(input, output)| format!("{} · ↑ {input} · ↓ {output} tokens", tr("最近一次用量报告")))
+                .unwrap_or_else(|| tr("当前会话尚无用量报告"))),
             Notice::Status => {
                 // The thread and model can arrive after the command was accepted.
                 let state = if !self.approvals.is_empty() {
@@ -146,7 +150,8 @@ impl ChatPane {
         if !self.builtins().iter().any(|c| c.name == cmd) {
             return false;
         }
-        if cmd != "/status" && (self.running() || self.permissions.pending) {
+        let read_only = matches!(cmd, "/status" | "/usage");
+        if !read_only && (self.running() || self.permissions.pending) {
             return true;
         }
         let args = text[cmd.len()..].trim();
@@ -166,7 +171,7 @@ impl ChatPane {
             return true;
         }
         self.completion.close();
-        if cmd != "/status" {
+        if !read_only {
             self.error = None;
         }
         self.notice = None;
@@ -183,18 +188,12 @@ impl ChatPane {
                 self.ensure_connected(cx);
                 self.permissions.open = true;
             }
-            "/status" => {
-                self.ensure_connected(cx);
-                self.notice = Some(Notice::Status);
-            }
-            "/usage" => {
-                self.notice = Some(Notice::Message(
-                    self.usage
-                        .map(|(input, output)| {
-                            format!("{} · ↑ {input} · ↓ {output} tokens", tr("最近一次用量报告"))
-                        })
-                        .unwrap_or_else(|| tr("当前会话尚无用量报告")),
-                ))
+            "/status" | "/usage" => {
+                if cmd == "/status" {
+                    self.ensure_connected(cx);
+                }
+                self.notice = Some(if cmd == "/status" { Notice::Status } else { Notice::Usage });
+                self.refresh_account(cx);
             }
             "/compact" if self.ready && !self.turns.is_empty() => {
                 if self.command(ChatInput::Compact, cx) {

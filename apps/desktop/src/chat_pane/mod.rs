@@ -3,6 +3,7 @@
 mod attachments;
 mod completion;
 mod commands;
+mod usage;
 mod transport;
 use gpui_kit::component::input::InputState;
 use attachments::Attachment;
@@ -27,6 +28,7 @@ use crate::{prefs, runtime};
 
 enum Notice {
     Status,
+    Usage,
     Message(String),
 }
 
@@ -103,6 +105,7 @@ pub(crate) struct ChatPane {
     completion: completion::Completion,
     sessions: commands::Sessions,
     notice: Option<Notice>,
+    account: Option<cob_server_protocol::ChatAccountUsage>,
     usage: Option<(u64,u64)>,
     permissions: completion::Permissions,
     ready: bool,
@@ -273,7 +276,7 @@ impl ChatPane {
             visible: false,
             unread: false,
             branch: "".into(),
-            sessions:Default::default(), notice:None, usage:None,
+            sessions:Default::default(), notice:None, usage:None, account:None,
             completion:Default::default(), permissions:Default::default(), ready:false,
             drag: None,
             zoom: None,
@@ -483,6 +486,12 @@ impl ChatPane {
     }
 
     #[cfg(test)]
+    pub(crate) fn mock_event(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
+        self.receive(event, cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
     pub(crate) fn mock_transcript(&mut self, cx: &mut Context<Self>) -> ScrollHandle {
         self.turns = (0..30).map(|index| Turn {
             prompt: format!("prompt {index}"),
@@ -643,6 +652,7 @@ impl ChatPane {
         self.sessions=Default::default();
         self.notice=None;
         self.usage=None;
+        self.account=None;
         self.permissions=Default::default();
         self.completion.close();
         self.approvals.clear();
@@ -684,6 +694,11 @@ impl ChatPane {
             }
             ChatEvent::Sessions{items,error}=>self.session_results(items,error,cx),
             ChatEvent::Usage{input,output}=>self.usage=Some((input,output)),
+            ChatEvent::AccountUsage { usage } => {
+                if self.show_account() {
+                    self.account = Some(usage);
+                }
+            }
             ChatEvent::Ready{session,model}=>{
                 self.ready=true;
                 if self.record.session!=session{

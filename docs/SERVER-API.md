@@ -21,7 +21,7 @@
 {"type":"request","id":2,"method":"tree.attach","params":{"session_id":"default"}}
 ```
 
-- welcome 返回 `protocol_version, server_version, platform, capabilities, heartbeat_interval_ms`。当前能力为 `health, echo, workspace, files, git, events, search, session, terminal, agent, host, tree`。用 `Client::welcome` 核对。首帧版本不匹配应更换兼容资产。
+- welcome 返回 `protocol_version, server_version, platform, capabilities, heartbeat_interval_ms`。当前能力为 `health, echo, workspace, files, git, events, search, session, terminal, agent, chat, chat.account_usage, host, tree`。用 `Client::welcome` 核对。首帧版本不匹配应更换兼容资产。
 - response 携带 `id` 和 `result` 或 `error`。连接级 error 携带 `error`。event 携带 `topic, seq, payload`。双向 ping / pong 回显 id，goodbye 结束连接。客户端用 `ping`、`close`、`is_closed` 管理。订阅推送先取 `event_receiver()`，再发起订阅或读取快照。
 - 通用入口为 `request`、`request_typed<P,R>`、`request_with_timeout`。cancel 携带原请求 id，仅针对已登记任务。搜索和只读 Git 查询支持协作取消。Agent 探测可能继续执行并丢弃迟到结果。超时或断线后先查询状态，尤其避免重放终端输入、提交、推送和删除。具体分发见 [Connection](../apps/server/src/lib.rs)。
 - 对仍在等待的 `git.status`、`git.diff`、`git.log`、`git.show`、`git.branches`，连接收到取消后立即回复一次 `cancelled`，丢弃迟到结果。断连也通知后台任务停止。gix 状态扫描使用中断标志，历史、引用和领先落后计数在遍历中检查取消，diff 在读取两侧和构建补丁之间检查，取消后跳过后续回退。已进入的系统 Git 调用（包括 show 和回退路径）、仓库发现、单次文件或对象读取、差异计算、补丁生成及序列化不能强制打断。收到回复时后台可能仍在完成当前步骤。
@@ -159,10 +159,26 @@ files.download.finish 保留范围下载语义，允许空范围、跳读和重�
 | agent.snapshot | AgentSnapshotParams | AgentSnapshot |
 | agent.respond | AgentRespondParams | AgentRespondResult |
 | agent.seen | AgentSnapshotParams | OperationResult |
+| agent.chat | ChatRequest | ChatReply |
 
 [终端客户端](../crates/cob-server-client/src/session.rs) 提供 `session_*` 和 terminal_snapshot，以及 attach_session 返回的 AttachedSession。用 recv 处理更新，渲染 frame 后按已应用 seq 确认。重连传 generation、last_acked_seq，代次不符、缺少基线或超出保留窗口时以完整快照恢复。默认最多保留 256 个增量，尺寸改变可开启新代次。远端视图使用显式 resize，detach 保留 PTY，close 终止。SessionInput 按 kind 分为 bytes / pointer（data 为 Base64）和 text / paste（text 为字符串）。
 
 [Agent 客户端](../crates/cob-server-client/src/agent.rs) 提供 `agent_*` 和 watch_agent。AgentWatch 先取得基线，再按终端 id 和 seq 接受更新。discover 按注册表检查安装状态。未知 Agent 仍可使用终端。program_status 允许多条记录，pending 按 interaction_id 回复，respond 使用有序 PTY 输入，已处理或未知交互不会重复写入。seen 清除 finished_unread。桌面交互由 Agent CLI 负责，respond 是扩展接口。
+
+### Chat 会话和 Codex 额度
+
+[Chat 协议](../crates/cob-server-protocol/src/chat.rs) 使用 `workspace_id` 和客户端生成的 `handle` 标识连接。服务端声明 `chat` 后，客户端依次使用 `open`、`send`、`read`、`close`。每次响应都可能包含事件，客户端需要处理 `events` 并检查 `closed`。
+
+仅当服务端同时声明 `chat.account_usage` 时，才向已打开的 Codex 会话发送以下请求。将示例中的工作区和连接标识替换为实际值。
+
+```json
+{"workspace_id":"ws1","handle":"chat1","action":{"action":"send","input":{"type":"account_usage"}}}
+```
+
+服务端复用该会话的 Codex app-server，通过 `account/read` 判断登录方式，ChatGPT 登录时再查询 `account/rateLimits/read`。这两个请求不创建对话回合。结果以 `account_usage` 事件返回，可能需要后续 `read` 才能收到。普通 `usage` 事件仍表示该线程的 Token 用量。
+
+- `usage.plan` 为套餐，`usage.windows` 包含周期分钟数 `minutes`、剩余百分比 `remaining_percent`、可选的 Unix 秒级重置时间 `resets_at`。`usage.credits` 为额外点数余额或 `unlimited`。缺少额度数据时不要假定额度耗尽。
+- `usage.issue` 为空表示请求成功。其余值为 `api_key`、`signed_out`、`unsupported`、`timed_out` 或 `unavailable`。额度查询失败时仍可显示已读到的套餐并继续对话。账户邮箱、凭据和原始 RPC 错误不会随事件返回。
 
 ### 工作区订阅与全部推送
 

@@ -80,6 +80,7 @@ impl ServerConfig {
                 CAPABILITY_TERMINAL.to_string(),
                 CAPABILITY_AGENT.to_string(),
                 CAPABILITY_CHAT.to_string(),
+                cob_server_protocol::CAPABILITY_CHAT_ACCOUNT_USAGE.to_string(),
                 CAPABILITY_HOST.to_string(),
                 cob_server_protocol::CAPABILITY_TREE.to_string(),
             ],

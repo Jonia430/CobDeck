@@ -11,6 +11,111 @@ fn take(protocol:&mut Protocol) -> (Vec<Value>,Vec<Event>) {
     (writes,events)
 }
 
+mod account {
+    use super::*;
+    use cob_server_protocol::{ChatAccountIssue as Issue, ChatAccountUsage, ChatRateWindow};
+
+    fn connected() -> Protocol {
+        let mut p = Protocol::new(Driver::Codex, "/work".into(), None);
+        p.receive(&json!({"id":2,"result":{"thread":{"id":"session"}}})).unwrap();
+        take(&mut p);
+        p
+    }
+
+    fn request_id(p: &mut Protocol, method: &str) -> Value {
+        let (writes, _) = take(p);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["method"], method);
+        if method == "account/rateLimits/read" {
+            assert_eq!(writes[0]["params"]["threadId"], "session");
+        }
+        writes[0]["id"].clone()
+    }
+
+    fn usage(p: &mut Protocol) -> ChatAccountUsage {
+        let (writes, mut events) = take(p);
+        assert!(writes.is_empty());
+        assert_eq!(events.len(), 1);
+        let event = events.pop().unwrap();
+        let bytes = serde_json::to_string(&event).unwrap();
+        assert!(!bytes.contains("private"));
+        assert_eq!(serde_json::from_str::<Event>(&bytes).unwrap(), event);
+        let Event::AccountUsage { usage } = event else { panic!("Expected a usage report") };
+        usage
+    }
+
+    #[test]
+    fn codex_usage_waits_for_thread_coalesces_and_maps_reversed_windows() {
+        let mut p = Protocol::new(Driver::Codex, "/work".into(), None);
+        take(&mut p);
+        p.input(ChatInput::AccountUsage).unwrap();
+        assert!(take(&mut p).0.is_empty());
+        p.receive(&json!({"id":2,"result":{"thread":{"id":"session"}}})).unwrap();
+        let id = request_id(&mut p, "account/read");
+        p.input(ChatInput::AccountUsage).unwrap();
+        p.receive(&json!({"id":id,"result":{"account":{
+            "type":"chatgpt","planType":"plus","email":"private@example.org"
+        }}})).unwrap();
+        let limits = request_id(&mut p, "account/rateLimits/read");
+        p.receive(&json!({"id":limits,"result":{
+            "accountId":"private",
+            "rateLimits":{"limitId":"review","primary":{"usedPercent":95}},
+            "rateLimitsByLimitId":{"codex":{
+                "primary":{"usedPercent":25,"windowDurationMins":10079,"resetsAt":1797366241},
+                "secondary":{"usedPercent":42,"windowDurationMins":301},
+                "credits":{"hasCredits":true,"balance":"12.50"}
+            }}
+        }})).unwrap();
+        let report = usage(&mut p);
+        assert_eq!(report.plan.as_deref(), Some("plus"));
+        assert_eq!(report.credits.as_deref(), Some("12.5"));
+        assert_eq!(report.issue, None);
+        assert_eq!(report.windows, [
+            ChatRateWindow { minutes: 300, remaining_percent: 58, resets_at: None },
+            ChatRateWindow { minutes: 10080, remaining_percent: 75, resets_at: Some(1797366241) },
+        ]);
+    }
+
+    #[test]
+    fn codex_usage_skips_rate_limits_when_not_signed_in_with_chatgpt() {
+        let mut p = connected();
+        for (account, issue) in [
+            (json!({"type":"apiKey"}), Issue::ApiKey),
+            (Value::Null, Issue::SignedOut),
+            (json!({"type":"gcp"}), Issue::Unsupported),
+        ] {
+            p.input(ChatInput::AccountUsage).unwrap();
+            let id = request_id(&mut p, "account/read");
+            p.receive(&json!({"id":id,"result":{"account":account}})).unwrap();
+            assert_eq!(usage(&mut p).issue, Some(issue));
+        }
+    }
+
+    #[test]
+    fn codex_usage_failures_and_late_replies_do_not_interrupt_turns() {
+        let mut p = connected();
+        p.input(ChatInput::Prompt { text: "go".into() }).unwrap();
+        request_id(&mut p, "turn/start");
+        p.input(ChatInput::AccountUsage).unwrap();
+        let expired = request_id(&mut p, "account/read");
+        p.expire_account_read(Instant::now() + Duration::from_secs(11));
+        assert_eq!(usage(&mut p).issue, Some(Issue::TimedOut));
+        p.input(ChatInput::AccountUsage).unwrap();
+        let id = request_id(&mut p, "account/read");
+        assert_ne!(expired, id);
+        p.receive(&json!({"id":expired,"error":{"message":"private"}})).unwrap();
+        assert!(take(&mut p).1.is_empty());
+        p.receive(&json!({"id":id,"result":{"account":{"type":"chatgpt","planType":"pro"}}})).unwrap();
+        let limits = request_id(&mut p, "account/rateLimits/read");
+        p.receive(&json!({"id":limits,"error":{"message":"private"}})).unwrap();
+        let report = usage(&mut p);
+        assert_eq!(report.issue, Some(Issue::Unavailable));
+        assert_eq!(report.plan.as_deref(), Some("pro"));
+        p.receive(&json!({"method":"item/agentMessage/delta","params":{"delta":"still working"}})).unwrap();
+        assert_eq!(take(&mut p).1, [Event::Text { text: "still working".into() }]);
+    }
+}
+
 #[test]
 fn codex_long_command_preserves_every_byte_and_only_approves_once() {
     let mut p = Protocol::new(Driver::Codex, "/work".into(), None);

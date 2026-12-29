@@ -329,6 +329,46 @@ impl ChatPane {
             .into_any_element()
     }
 
+    fn notice_card(&self, text: String, cx: &mut Context<Self>) -> AnyElement {
+        let summary = self.account_summary();
+        let account = summary.as_ref().and(self.account.as_ref());
+        let mut body = v_flex().id("chat-notice-body").flex_1().min_w_0()
+            .max_h(px(174.)).overflow_y_scroll().gap_1()
+            .child(Label::new(text).id("chat-notice-text").selectable(true)
+                .text_sm().whitespace_normal().flex_shrink_0());
+        if let Some(summary) = summary {
+            body = body.child(Label::new(summary).text_sm().font_semibold()
+                .whitespace_normal().flex_shrink_0());
+        }
+        if let Some(account) = account {
+            for window in &account.windows {
+                let fraction = f32::from(window.remaining_percent.min(100)) / 100.;
+                body = body.child(v_flex().gap_1().flex_shrink_0().w_full()
+                    .child(Label::new(usage::window_label(window)).text_xs().whitespace_normal())
+                    .child(div().h(px(4.)).w_full().rounded_full().bg(cx.theme().border)
+                        .child(div().h_full().w(relative(fraction)).rounded_full()
+                            .bg(cx.theme().primary))));
+            }
+        }
+        h_flex().debug_selector(|| "chat-notice".into())
+            .items_start().gap_1().mx_3().mb_2().p_2().flex_shrink_0()
+            .rounded_md().bg(cx.theme().muted)
+            .child(body)
+            .when(account.is_some(), |row| row.child(
+                Button::new("chat-usage-refresh").ghost().xsmall()
+                    .icon(IconName::RefreshCw).tooltip(tr("刷新"))
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_account(cx))),
+            ))
+            .child(Button::new("chat-notice-close").ghost().xsmall()
+                .icon(IconName::X).tooltip(tr("关闭"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.notice = None;
+                    this.account = None;
+                    cx.notify();
+                })))
+            .into_any_element()
+    }
+
     fn composer(&self, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.running();
         let draft = self.input.read(cx).value().to_string();
@@ -606,12 +646,7 @@ impl Render for ChatPane {
                             .text_color(cx.theme().danger),
                     )
             }))
-            .children(self.notice_text().map(|text| {
-                div().debug_selector(|| "chat-notice".into())
-                    .mx_3().mb_2().p_2().flex_shrink_0()
-                    .rounded_md().bg(cx.theme().muted)
-                    .child(Label::new(text).id("chat-notice-text").selectable(true).text_sm().whitespace_normal())
-            }))
+            .children(self.notice_text().map(|text| self.notice_card(text, cx)))
             .child(self.composer(cx))
             .child(
                 h_flex()

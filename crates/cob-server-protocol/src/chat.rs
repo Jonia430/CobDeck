@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 /// Capability advertised by servers that answer `agent.chat` and accept
 /// chat panes in workspace layouts.
 pub const CAPABILITY_CHAT: &str = "chat";
+/// Optional extension. Older servers reject unknown ChatInput variants.
+pub const CAPABILITY_CHAT_ACCOUNT_USAGE: &str = "chat.account_usage";
 pub const METHOD_CHAT: &str = "agent.chat";
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
 
@@ -31,6 +33,8 @@ pub enum ChatInput {
     Prompt { text: String },
     WithImages { text: String, images: Vec<ChatImage> },
     ListSessions,
+    /// Read usage on the account of this agent process, without starting a turn.
+    AccountUsage,
     Compact,
     SetMode { id: String },
     Effort { level: String },
@@ -76,6 +80,36 @@ pub struct ChatModel {
     pub name: String,
 }
 
+/// Sanitized, transient display facts. Never forward the provider's account
+/// object, account identifiers, credentials, or raw RPC errors to the client.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAccountUsage {
+    pub plan: Option<String>,
+    pub windows: Vec<ChatRateWindow>,
+    /// Decimal credit balance or "unlimited". Credits are not currency.
+    pub credits: Option<String>,
+    /// A rate-limit read may fail after the plan was successfully identified.
+    pub issue: Option<ChatAccountIssue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRateWindow {
+    pub minutes: u32,
+    pub remaining_percent: u8,
+    /// Unix timestamp in seconds, as reported by the provider.
+    pub resets_at: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatAccountIssue {
+    ApiKey,
+    SignedOut,
+    Unsupported,
+    TimedOut,
+    Unavailable,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum ChatEvent {
@@ -84,6 +118,7 @@ pub enum ChatEvent {
     Transcript { turns: Vec<(String,String)> },
     Sessions { items: Vec<ChatSessionSummary>, error: Option<String> },
     Usage { input: u64, output: u64 },
+    AccountUsage { usage: ChatAccountUsage },
     Commands { names: Vec<String>, #[serde(default)] details: Vec<CommandInfo> },
     Modes { choices: Vec<ChatMode>, current: String, error: Option<String> },
     Text { text: String },

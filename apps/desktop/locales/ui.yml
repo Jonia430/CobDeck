@@ -2531,6 +2531,78 @@ _version: 2
   en: "Select agent, model and reasoning effort"
   zh-CN: "选择 Agent、模型和思考强度"
 
+"查看会话状态、模型、套餐和剩余额度":
+  en: "Show session status, model, plan and remaining limits"
+  zh-CN: "查看会话状态、模型、套餐和剩余额度"
+
+"查看 Token 用量和账户额度":
+  en: "Show token usage and account limits"
+  zh-CN: "查看 Token 用量和账户额度"
+
+"远程 Server 暂不支持查询账户额度，请更新 Server":
+  en: "Update the remote server to view account limits"
+  zh-CN: "远程 Server 暂不支持查询账户额度，请更新 Server"
+
+"正在查询 Codex 套餐和额度…":
+  en: "Checking Codex plan and limits…"
+  zh-CN: "正在查询 Codex 套餐和额度…"
+
+"点数不限":
+  en: "Unlimited credits"
+  zh-CN: "点数不限"
+
+"剩余 {balance} 点":
+  en: "{balance} credits left"
+  zh-CN: "剩余 {balance} 点"
+
+"当前使用 API Key，无法查询 ChatGPT 套餐额度":
+  en: "ChatGPT plan limits are unavailable with API key authentication"
+  zh-CN: "当前使用 API Key，无法查询 ChatGPT 套餐额度"
+
+"尚未登录 ChatGPT，无法查询套餐额度":
+  en: "Sign in to ChatGPT to see plan limits"
+  zh-CN: "尚未登录 ChatGPT，无法查询套餐额度"
+
+"当前 Codex 版本或登录方式不支持查询额度":
+  en: "This Codex version or sign-in method does not support usage queries"
+  zh-CN: "当前 Codex 版本或登录方式不支持查询额度"
+
+"额度查询超时，请刷新重试":
+  en: "Usage request timed out. Refresh to try again."
+  zh-CN: "额度查询超时，请刷新重试"
+
+"暂时无法读取额度，请刷新重试":
+  en: "Limits are unavailable. Refresh to try again."
+  zh-CN: "暂时无法读取额度，请刷新重试"
+
+"Codex 未报告额度":
+  en: "Codex did not report any limits"
+  zh-CN: "Codex 未报告额度"
+
+"每周":
+  en: "Weekly"
+  zh-CN: "每周"
+
+"每月":
+  en: "Monthly"
+  zh-CN: "每月"
+
+"{hours} 小时":
+  en: "{hours}h"
+  zh-CN: "{hours} 小时"
+
+"{minutes} 分钟":
+  en: "{minutes} min"
+  zh-CN: "{minutes} 分钟"
+
+"剩余 {percent}%":
+  en: "{percent}% left"
+  zh-CN: "剩余 {percent}%"
+
+"{time} 重置 (UTC+8)":
+  en: "Resets {time} (UTC+8)"
+  zh-CN: "{time} 重置 (UTC+8)"
+
 "查看当前 Agent、模型和会话 ID":
   en: "Show agent, model and session ID"
   zh-CN: "查看当前 Agent、模型和会话 ID"
