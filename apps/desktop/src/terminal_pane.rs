@@ -1596,6 +1596,10 @@ impl TerminalPane {
         }
     }
 
+    pub(crate) fn command_target(&self) -> Option<gpui_kit::WeakEntity<TerminalView>> {
+        self.view.as_ref().map(Entity::downgrade)
+    }
+
     fn show_context_menu(
         &mut self,
         position: Point<Pixels>,
@@ -1609,6 +1613,7 @@ impl TerminalPane {
         let copy_view = view.clone();
         let paste_view = view.clone();
         let search_view = view.clone();
+        let target = view.downgrade();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             menu.item(
                 PopupMenuItem::new(tr("复制"))
@@ -1619,6 +1624,12 @@ impl TerminalPane {
             )
             .item(PopupMenuItem::new(tr("粘贴")).on_click(move |_, _, cx| {
                 paste_view.update(cx, |view, cx| view.paste_clipboard(cx));
+            }))
+            .item(PopupMenuItem::new(tr("快捷命令")).on_click(move |_, window, cx| {
+                let target = target.clone();
+                window.defer(cx, move |window, cx| {
+                    crate::quick_commands::open(Some(target), window, cx);
+                });
             }))
             .item(
                 PopupMenuItem::new(tr("查找")).on_click(move |_, window, cx| {
@@ -2218,12 +2229,15 @@ mod tests {
         assert_eq!(marker.input, SessionInput::bytes(b"m2"));
 
         cx.update(|_window, cx| {
-            pane.update(cx, |pane, _| {
+            pane.update(cx, |pane, cx| {
                 let session = pane.session.as_ref().expect("session");
                 session.write(b"a");
                 session.write(b"b");
                 session.write_text("t");
-                session.paste("p");
+                pane.view.as_ref().unwrap().update(cx, |view, cx| {
+                    assert!(!view.insert_command("pwd\r", cx));
+                    assert!(view.insert_command("git log --oneline", cx));
+                });
                 session.write_pointer(b"q");
             });
         });
@@ -2231,7 +2245,7 @@ mod tests {
             SessionInput::bytes(b"a"),
             SessionInput::bytes(b"b"),
             SessionInput::text("t"),
-            SessionInput::paste("p"),
+            SessionInput::paste("git log --oneline"),
             SessionInput::pointer(b"q"),
         ] {
             let params: SessionInputParams =

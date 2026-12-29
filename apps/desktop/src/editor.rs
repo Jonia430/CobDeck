@@ -25,7 +25,7 @@ use gpui_kit::base::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::Theme;
 use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, GutterStyle, InputEvent},
@@ -300,9 +300,67 @@ pub struct EditorPane {
     /// Whether the hosting pane is currently zoomed.
     pane_zoomed: bool,
     _state_sub: Subscription,
+    _cursor_sub: Subscription,
+    history: CursorHistory,
+}
+
+#[derive(Default)]
+struct CursorHistory {
+    back: Vec<usize>,
+    forward: Vec<usize>,
+    current: usize,
+    last_move: Option<Instant>,
+}
+
+impl CursorHistory {
+    fn record(&mut self, offset: usize, now: Instant) -> bool {
+        if offset == self.current {
+            return false;
+        }
+        let previous = std::mem::replace(&mut self.current, offset);
+        let recent = self
+            .last_move
+            .replace(now)
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(500));
+        if recent && previous.abs_diff(offset) <= 4 {
+            return false;
+        }
+        self.forward.clear();
+        if self.back.len() == 100 {
+            self.back.remove(0);
+        }
+        self.back.push(previous);
+        true
+    }
+
+    fn step(&mut self, forward: bool) -> Option<usize> {
+        let (from, to) = if forward {
+            (&mut self.forward, &mut self.back)
+        } else {
+            (&mut self.back, &mut self.forward)
+        };
+        let target = from.pop()?;
+        to.push(self.current);
+        self.current = target;
+        self.last_move = None;
+        Some(target)
+    }
 }
 
 impl EditorPane {
+    fn navigate_cursor(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.history.step(forward) else {
+            return;
+        };
+        self.history.current = self.state.update(cx, |state, cx| {
+            // The editor clips stale offsets to a valid UTF-8 boundary.
+            state.set_selected_range(target..target, cx);
+            state.focus(window, cx);
+            state.cursor()
+        });
+        cx.notify();
+    }
+
     pub(crate) fn new_diff(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -402,6 +460,20 @@ impl EditorPane {
                 state
             })
         };
+        let cursor_sub = cx.observe(&state, |this, state, cx| {
+            if this.in_diff || this.image || this.binary {
+                return;
+            }
+            let cursor = state.read(cx).cursor();
+            if !cx.global::<Prefs>().cursor_navigation {
+                this.history = CursorHistory {
+                    current: cursor,
+                    ..Default::default()
+                };
+            } else if this.history.record(cursor, Instant::now()) {
+                cx.notify();
+            }
+        });
         let state_sub = cx.subscribe_in(
             &state,
             window,
@@ -464,6 +536,8 @@ impl EditorPane {
             pane_zoom: None,
             pane_zoomed: false,
             _state_sub: state_sub,
+            _cursor_sub: cursor_sub,
+            history: CursorHistory::default(),
         }
     }
 
@@ -1813,6 +1887,36 @@ impl Render for EditorPane {
                         .border_b_1()
                         .border_color(border)
                         .child(title_area)
+                        .when(
+                            cx.global::<Prefs>().cursor_navigation
+                                && !self.image
+                                && !self.binary
+                                && !self.preview,
+                            |row| {
+                                row.child(
+                                    Button::new("cursor-back")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::ChevronLeft)
+                                        .tooltip(tr("上一个光标位置"))
+                                        .disabled(self.history.back.is_empty())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.navigate_cursor(false, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("cursor-forward")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::ChevronRight)
+                                        .tooltip(tr("下一个光标位置"))
+                                        .disabled(self.history.forward.is_empty())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.navigate_cursor(true, window, cx)
+                                        })),
+                                )
+                            },
+                        )
                         .children(wrap_control)
                         .children(image_controls)
                         .children(self.markdown.then(|| {
@@ -1983,6 +2087,24 @@ mod tests {
     use super::*;
     use crate::backend::FsReply;
     use gpui_kit::{TestAppContext, VisualTestContext};
+
+    #[test]
+    fn cursor_navigation_merges_typing_and_discards_abandoned_branch() {
+        let mut history = CursorHistory::default();
+        let now = Instant::now();
+        assert_eq!(history.step(false), None);
+        assert!(history.record(20, now));
+        assert!(!history.record(21, now));
+        assert!(history.record(90, now));
+        assert_eq!(history.step(false), Some(21));
+        assert!(!history.record(21, now));
+        assert_eq!(history.step(true), Some(90));
+        assert_eq!(history.step(false), Some(21));
+        assert!(history.record(22, now));
+        assert_eq!(history.step(true), None);
+        assert_eq!(history.step(false), Some(21));
+        assert_eq!(history.step(false), Some(0));
+    }
 
     struct EditorPaneHarness {
         pane: Entity<EditorPane>,

@@ -904,6 +904,45 @@ _version: 2
 "搜索文件名…":
   en: "Search file names…"
   zh-CN: "搜索文件名…"
+"快捷命令":
+  en: "Quick commands"
+  zh-CN: "快捷命令"
+"搜索名称或命令":
+  en: "Search names or commands"
+  zh-CN: "搜索名称或命令"
+"新增命令":
+  en: "Add command"
+  zh-CN: "新增命令"
+"命令名称（可选）":
+  en: "Name (optional)"
+  zh-CN: "命令名称（可选）"
+"输入单行命令":
+  en: "Enter a single-line command"
+  zh-CN: "输入单行命令"
+"请填写单行命令，不能包含控制字符":
+  en: "Enter a single-line command without control characters"
+  zh-CN: "请填写单行命令，不能包含控制字符"
+"命令列表已更改，请重新打开":
+  en: "Commands have changed. Reopen this dialog."
+  zh-CN: "命令列表已更改，请重新打开"
+"请先切换到空闲的终端提示符":
+  en: "Switch to an idle shell prompt first"
+  zh-CN: "请先切换到空闲的终端提示符"
+"点击命令或按回车填入首条结果，不自动执行":
+  en: "Click a command or press Enter for the first match. Commands are inserted without running."
+  zh-CN: "点击命令或按回车填入首条结果，不自动执行"
+"暂无快捷命令":
+  en: "No saved commands yet"
+  zh-CN: "暂无快捷命令"
+"未找到匹配的命令":
+  en: "No matching commands"
+  zh-CN: "未找到匹配的命令"
+"确认删除":
+  en: "Confirm deletion"
+  zh-CN: "确认删除"
+"命令以明文保存在本机，请勿保存密码或密钥":
+  en: "Commands are stored locally in plain text. Avoid saving passwords or keys."
+  zh-CN: "命令以明文保存在本机，请勿保存密码或密钥"
 "搜索终端内容":
   en: "Search terminal contents"
   zh-CN: "搜索终端内容"
@@ -1357,6 +1396,15 @@ _version: 2
 "窗口失焦时":
   en: "On window change"
   zh-CN: "窗口失焦时"
+"光标跳转箭头":
+  en: "Cursor navigation arrows"
+  zh-CN: "光标跳转箭头"
+"上一个光标位置":
+  en: "Previous cursor position"
+  zh-CN: "上一个光标位置"
+"下一个光标位置":
+  en: "Next cursor position"
+  zh-CN: "下一个光标位置"
 "预览标签页":
   en: "Preview tabs"
   zh-CN: "预览标签页"

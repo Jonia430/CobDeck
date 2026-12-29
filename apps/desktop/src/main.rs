@@ -10,6 +10,7 @@ mod app;
 mod backend;
 mod chat_pane;
 mod command_history;
+mod quick_commands;
 mod connections;
 mod control;
 mod diff_pane;

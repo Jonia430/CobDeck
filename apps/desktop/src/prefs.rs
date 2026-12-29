@@ -183,6 +183,7 @@ pub const APP_SHORTCUT_ACTIONS: &[&str] = &[
     "palette",
     "settings",
     "new_tab",
+    "quick_commands",
     "close_tab",
     "next_tab",
     "prev_tab",
@@ -200,6 +201,7 @@ pub fn default_app_shortcuts() -> BTreeMap<String, String> {
         ("palette", "Ctrl+Shift+P"),
         ("settings", "Ctrl+,"),
         ("new_tab", "Ctrl+Shift+T"),
+        ("quick_commands", "Ctrl+Shift+H"),
         ("close_tab", "Ctrl+Shift+W"),
         ("next_tab", "Ctrl+→"),
         ("prev_tab", "Ctrl+←"),
@@ -364,6 +366,8 @@ struct PersistedPrefs {
     /// pinned with Save.
     #[serde(default = "default_true")]
     preview_tabs: bool,
+    #[serde(default = "default_true")]
+    cursor_navigation: bool,
     /// Legacy 1.0 boolean. Kept only so an existing prefs file can migrate to
     /// the three-state 0.1 selection policy without changing behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -536,6 +540,7 @@ impl Default for PersistedPrefs {
             diff_mode: DiffViewMode::Split,
             auto_save: AutoSaveMode::AfterDelay,
             preview_tabs: true,
+            cursor_navigation: true,
             copy_on_select: None,
             terminal_selection: None,
             terminal_right_click: TerminalRightClickAction::CopyOrPaste,
@@ -583,6 +588,7 @@ pub struct Prefs {
     /// Whether opening files and diffs each reuse their own preview tab until
     /// pinned with Save.
     pub preview_tabs: bool,
+    pub cursor_navigation: bool,
     pub terminal_selection: TerminalSelectionAction,
     pub terminal_right_click: TerminalRightClickAction,
     pub terminal_middle_click: TerminalMiddleClickAction,
@@ -635,6 +641,7 @@ impl Default for Prefs {
             diff_mode: DiffViewMode::Split,
             auto_save: AutoSaveMode::AfterDelay,
             preview_tabs: true,
+            cursor_navigation: true,
             terminal_selection: TerminalSelectionAction::CopyAndKeep,
             terminal_right_click: TerminalRightClickAction::CopyOrPaste,
             terminal_middle_click: TerminalMiddleClickAction::None,
@@ -980,6 +987,7 @@ fn load() -> Prefs {
         diff_mode: persisted.diff_mode,
         auto_save: persisted.auto_save,
         preview_tabs: persisted.preview_tabs,
+        cursor_navigation: persisted.cursor_navigation,
         terminal_selection,
         terminal_right_click: persisted.terminal_right_click,
         terminal_middle_click: persisted.terminal_middle_click,
@@ -1034,6 +1042,7 @@ fn save(prefs: &Prefs) {
         diff_mode: prefs.diff_mode,
         auto_save: prefs.auto_save,
         preview_tabs: prefs.preview_tabs,
+        cursor_navigation: prefs.cursor_navigation,
         copy_on_select: None,
         terminal_selection: Some(prefs.terminal_selection),
         terminal_right_click: prefs.terminal_right_click,
@@ -1287,6 +1296,15 @@ mod tests {
         let persisted: PersistedPrefs =
             serde_json::from_str(r#"{"auto_check_updates":false}"#).unwrap();
         assert!(!persisted.auto_check_updates);
+    }
+
+    #[test]
+    fn cursor_navigation_defaults_on_and_persists_off() {
+        let mut persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
+        assert!(persisted.cursor_navigation && Prefs::default().cursor_navigation);
+        persisted.cursor_navigation = false;
+        let saved = serde_json::to_string(&persisted).unwrap();
+        assert!(!serde_json::from_str::<PersistedPrefs>(&saved).unwrap().cursor_navigation);
     }
 
     #[test]

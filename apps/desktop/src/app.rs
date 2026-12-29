@@ -241,6 +241,7 @@ impl ToolKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cmd {
     NewTab,
+    QuickCommands,
     NewChat,
     CloseTab,
     NextTab,
@@ -267,6 +268,7 @@ enum Cmd {
 
 const COMMANDS: &[Cmd] = &[
     Cmd::NewTab,
+    Cmd::QuickCommands,
     Cmd::NewChat,
     Cmd::CloseTab,
     Cmd::NextTab,
@@ -321,6 +323,7 @@ impl PaletteGroup {
         match self {
             Self::Terminal => &[
                 Cmd::NewTab,
+                Cmd::QuickCommands,
                 Cmd::NewChat,
                 Cmd::CloseTab,
                 Cmd::NextTab,
@@ -349,6 +352,7 @@ impl PaletteGroup {
 fn command_shortcut_action(cmd: Cmd) -> Option<&'static str> {
     Some(match cmd {
         Cmd::NewTab => "new_tab",
+        Cmd::QuickCommands => "quick_commands",
         Cmd::CloseTab => "close_tab",
         Cmd::NextTab => "next_tab",
         Cmd::PrevTab => "prev_tab",
@@ -378,6 +382,7 @@ fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
         .unwrap_or_default();
     match cmd {
         Cmd::NewTab => (tr("新建标签页"), shortcut),
+        Cmd::QuickCommands => (tr("快捷命令"), shortcut),
         Cmd::NewChat => (tr("新建 Agent 对话"), shortcut),
         Cmd::CloseTab => (tr("关闭当前标签页"), shortcut),
         Cmd::NextTab => (tr("下一个标签页"), shortcut),
@@ -406,6 +411,7 @@ fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
 fn app_shortcut_command(action: &str) -> Option<Cmd> {
     Some(match action {
         "new_tab" => Cmd::NewTab,
+        "quick_commands" => Cmd::QuickCommands,
         "close_tab" => Cmd::CloseTab,
         "next_tab" => Cmd::NextTab,
         "prev_tab" => Cmd::PrevTab,
@@ -612,6 +618,7 @@ fn focused_markdown_editor(window: &Window) -> bool {
 fn command_icon(cmd: Cmd) -> IconName {
     match cmd {
         Cmd::NewTab => IconName::SquareTerminal,
+        Cmd::QuickCommands => IconName::SquareTerminal,
         Cmd::NewChat => IconName::Bot,
         Cmd::CloseTab => IconName::Close,
         Cmd::NextTab | Cmd::PrevTab => IconName::SquareTerminal,
@@ -17961,6 +17968,14 @@ impl DeckApp {
         self.close_overlays(window, cx);
         match cmd {
             Cmd::NewTab => self.new_tab(window, cx),
+            Cmd::QuickCommands => {
+                let target = self
+                    .current_space()
+                    .and_then(Space::active_pane)
+                    .and_then(PaneItem::terminal)
+                    .and_then(|pane| pane.read(cx).command_target());
+                crate::quick_commands::open(target, window, cx);
+            }
             Cmd::NewChat => {
                 self.new_chat(None, None, window, cx);
             }
@@ -26502,6 +26517,13 @@ fn settings_view(
                         ),
                     ),
                     SettingItem::new(
+                        tr("光标跳转箭头"),
+                        SettingField::switch(
+                            |cx| cx.global::<Prefs>().cursor_navigation,
+                            |value, cx| prefs::update(cx, |prefs| prefs.cursor_navigation = value),
+                        ),
+                    ),
+                    SettingItem::new(
                         tr("预览标签页"),
                         SettingField::switch(
                             |cx| cx.global::<Prefs>().preview_tabs,
@@ -26642,6 +26664,12 @@ fn settings_view(
                         prefs::ShortcutGroup::Global,
                     ),
                     shortcut_item(app.clone(), "palette", tr("命令面板"), recording.as_deref()),
+                    shortcut_item(
+                        app.clone(),
+                        "quick_commands",
+                        tr("快捷命令"),
+                        recording.as_deref(),
+                    ),
                     shortcut_item(app.clone(), "settings", tr("设置"), recording.as_deref()),
                     shortcut_item(
                         app.clone(),

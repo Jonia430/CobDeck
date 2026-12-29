@@ -1754,6 +1754,19 @@ impl TerminalView {
         ctrl_v_is_paste(alternate, self.session.meta().agent.is_some())
     }
 
+    /// Insert a saved command at the shell caret without submitting it.
+    pub fn insert_command(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if !self.shell_input_allowed()
+            || text.trim().is_empty()
+            || text.chars().any(char::is_control)
+        {
+            return false;
+        }
+        self.write_paste(text);
+        cx.notify();
+        true
+    }
+
     pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.write_paste(&text);
