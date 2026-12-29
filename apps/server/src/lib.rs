@@ -4,6 +4,7 @@
 //! [`Connection`] is transport-agnostic so the same state machine can later
 //! back a Unix-socket listener without changing message handling.
 
+mod runtime;
 pub mod state;
 pub mod transport;
 
@@ -20,21 +21,22 @@ use cob_server_core::{
 };
 use cob_server_protocol::{
     AgentChangedEnvelope, AgentRespondParams, AgentRespondResult, AgentSnapshot,
-    AgentSnapshotParams, CAPABILITY_AGENT, CAPABILITY_CHAT, CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES,
-    CAPABILITY_GIT, CAPABILITY_HEALTH, CAPABILITY_HOST, CAPABILITY_SEARCH, CAPABILITY_SESSION,
-    CAPABILITY_TERMINAL, CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS,
-    ErrorCode, EventsLaggedPayload, HealthResult, METHOD_AGENT_DISCOVER, METHOD_AGENT_LIST,
-    METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN, METHOD_AGENT_SNAPSHOT, METHOD_EVENTS_SUBSCRIBE,
-    METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_FIND, METHOD_FILES_SEARCH, METHOD_GIT_BRANCHES,
-    METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_SHOW, METHOD_GIT_STATUS, METHOD_SESSION_ACK,
-    METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE, METHOD_SESSION_DETACH,
-    METHOD_SESSION_INPUT, METHOD_SESSION_LIST, METHOD_SESSION_RESIZE, METHOD_SESSION_SET_PALETTE,
-    METHOD_TERMINAL_SNAPSHOT, OperationResult, PROTOCOL_VERSION, PlatformInfo, ProtocolError,
-    ServerInfo, ServerMessage, SessionAckParams, SessionAttachParams, SessionCloseParams,
-    SessionCreateParams, SessionDetachParams, SessionInputParams, SessionResizeParams,
-    SessionSetPaletteParams, SubscribeEventsParams, SubscribeEventsResult, TOPIC_AGENT_CHANGED,
-    TOPIC_EVENTS_LAGGED, TOPIC_TERMINAL_SNAPSHOT, TerminalSnapshotEnvelope, TerminalSnapshotParams,
-    UnsubscribeEventsParams, UnsubscribeEventsResult, decode, echo_payload, write_message,
+    AgentSnapshotParams, CAPABILITY_AGENT, CAPABILITY_CHAT, CAPABILITY_ECHO, CAPABILITY_EVENTS,
+    CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH, CAPABILITY_HOST, CAPABILITY_SEARCH,
+    CAPABILITY_SESSION, CAPABILITY_TERMINAL, CAPABILITY_WORKSPACE, ClientMessage,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, EventsLaggedPayload, HealthResult,
+    METHOD_AGENT_DISCOVER, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN,
+    METHOD_AGENT_SNAPSHOT, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_FIND,
+    METHOD_FILES_SEARCH, METHOD_GIT_BRANCHES, METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_SHOW,
+    METHOD_GIT_STATUS, METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
+    METHOD_SESSION_CREATE, METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_LIST,
+    METHOD_SESSION_RESIZE, METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, OperationResult,
+    PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerInfo, ServerMessage, SessionAckParams,
+    SessionAttachParams, SessionCloseParams, SessionCreateParams, SessionDetachParams,
+    SessionInputParams, SessionResizeParams, SessionSetPaletteParams, SubscribeEventsParams,
+    SubscribeEventsResult, TOPIC_AGENT_CHANGED, TOPIC_EVENTS_LAGGED, TOPIC_TERMINAL_SNAPSHOT,
+    TerminalSnapshotEnvelope, TerminalSnapshotParams, UnsubscribeEventsParams,
+    UnsubscribeEventsResult, decode, echo_payload, write_message,
 };
 
 /// How many heartbeat intervals may pass without a pong before the server
@@ -101,11 +103,13 @@ impl ServerConfig {
 
     /// One-shot description printed by `--info`.
     pub fn info(&self) -> ServerInfo {
+        let mut capabilities = self.capabilities.clone();
+        capabilities.push(cob_server_protocol::CAPABILITY_SPLIT_RUNTIME.into());
         ServerInfo {
             server_version: self.server_version.clone(),
             protocol_version: PROTOCOL_VERSION,
             platform: self.platform.clone(),
-            capabilities: self.capabilities.clone(),
+            capabilities,
         }
     }
 }
@@ -503,6 +507,7 @@ impl Drop for Connection {
 
 /// State machine for one client connection.
 pub struct Connection {
+    chat_owner: Arc<()>,
     config: ServerConfig,
     core: Arc<Core>,
     tree_revision: Option<u64>,
@@ -539,6 +544,7 @@ impl Connection {
         let interval = config.heartbeat_interval;
         core.client_connected();
         Self {
+            chat_owner: Arc::new(()),
             tree_revision: None,
             config,
             core,
@@ -708,13 +714,22 @@ impl Connection {
                         "send hello first",
                     );
                 }
+                if let Some((response, progress)) = self.runtime_request(id, &method, &params) {
+                    self.cancel_registry.finish(id);
+                    write_message(out, &response)?;
+                    return Ok(progress);
+                }
                 if method == cob_server_protocol::METHOD_UPGRADE_WHEN_IDLE
                     && self.config.capabilities.contains(&method)
                 {
                     let ready = self.core.request_idle_upgrade() && self.pending.jobs.is_empty();
                     self.cancel_registry.finish(id);
                     write_message(out, &ServerMessage::response_ok(id, ready.into()))?;
-                    return Ok(if ready { Progress::Close } else { Progress::Continue });
+                    return Ok(if ready {
+                        Progress::Close
+                    } else {
+                        Progress::Continue
+                    });
                 }
                 if let Some(response) = self.handle_request(id, &method, &params) {
                     // Any early-cancel entry for this id is stale once the
@@ -857,6 +872,9 @@ impl Connection {
                 ErrorCode::AlreadyInitialized,
                 "hello was already sent",
             );
+        }
+        if self.core.is_stopping() {
+            return self.protocol_abort(out, ErrorCode::Conflict, "Service is stopping");
         }
         if protocol_version != PROTOCOL_VERSION {
             return self.protocol_abort(
@@ -4478,13 +4496,19 @@ done
         let mut connection = Connection::with_core(session_config(), Arc::new(Core::new()));
         let mut out = Vec::new();
         connection.on_message(hello(), &mut out).unwrap();
-        let immediate = connection.handle_request(2, METHOD_AGENT_DISCOVER, &json!({"for_chat": true}));
+        let immediate =
+            connection.handle_request(2, METHOD_AGENT_DISCOVER, &json!({"for_chat": true}));
         assert!(immediate.is_none());
         wait_for_jobs(&mut connection, &mut out);
 
         let replies = messages(&out);
         let index = response_index(&replies, 2).expect("chat discovery response");
-        let ServerMessage::Response { result: Some(value), error: None, .. } = &replies[index] else {
+        let ServerMessage::Response {
+            result: Some(value),
+            error: None,
+            ..
+        } = &replies[index]
+        else {
             panic!("chat discovery failed: {:?}", replies[index]);
         };
         let result: AgentDiscoveryResult = serde_json::from_value(value.clone()).unwrap();

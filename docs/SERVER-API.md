@@ -9,11 +9,34 @@
 | 用户布局 | [session_tree.rs](../apps/desktop/src/app/session_tree.rs)、[layout_store.rs](../apps/desktop/src/layout_store.rs) | [SessionState](../crates/cob-server-core/src/manager.rs)、Core |
 | 终端、Agent | [terminal_pane.rs](../apps/desktop/src/terminal_pane.rs)、[server_session.rs](../apps/desktop/src/server_session.rs) | [SessionHost](../crates/cob-server-core/src/sessions.rs)、[AgentHost](../crates/cob-server-core/src/agents.rs) |
 
-## 建立连接
+## SSH 连接与会话保留
 
-1. 用 SSH 用户身份打开控制连接。通过 SSH 执行 `pwd -P` 确定部署 home，`probe_target` 识别 Linux musl 或 macOS 的 x86_64 / aarch64。桌面通过 `ensure_compatible_server` 检查版本路径上的可执行文件。版本、协议和平台匹配时直接复用，无需读取本地资产。
-2. 远端缺失或不兼容时读取 `server/<target>/cobdeck-server`，通过 SFTP 上传唯一的临时文件并等待关闭。先检查 SHA-256 和 `--info`，通过后原子替换，再核对安装文件的 SHA-256。探测命令和启动通道会跳过起始标记前的登录输出，启动流在 15 秒或 64 KiB 内未找到标记时失败。`open_stdio_stream` / `open_stdio_stream_with_ttl` 经 SSH 执行 `--attach`，连接该用户的 daemon，缺失时按需拉起。直接 `--stdio` 可用于独立进程测试。远端文件和命令使用登录用户权限，信任边界为 SSH 和该用户的本地端点。工作区限制文件路径，不能用它隔离有权启动 shell 的调用方。
-3. [Client::connect](../crates/cob-server-client/src/lib.rs) 接收异步流，命令子进程可用 `connect_command`。协议为 UTF-8 NDJSON，每行一帧，最大 16 MiB。桌面首次接入先用 `tree.attach` 同步布局，再按需 `workspace.open`，避免本地缓存重新打开服务端已分离的工作区。以下请求需依次等待 welcome 和 response，连接内请求 id 用 u64，不能重复使用尚未完成的 id。
+桌面端用登录用户的 SSH 控制连接执行 `pwd -P`，确定部署目录。`probe_target` 识别 Linux musl 或 macOS 的 x86_64 / aarch64。客户端探测 `~/.cobdeck/cobdeck-server-v<客户端版本>` 的 `--info`，核对版本、协议和平台。旧开发包可能与新包同版本却缺少 `runtime.split.v1`。此时如果有本地资源，客户端会比对 SHA-256，按需更换文件。
+
+安装使用 `server/<target>/cobdeck-server`。SFTP 上传到唯一临时文件后先核对 SHA-256 和 `--info`，通过后原子替换，再复核目标文件的 SHA-256。登录输出在起始标记前被过滤，启动流等待上限为 15 秒、64 KiB。
+
+支持 `runtime.split.v1` 时，同一 SSH 登录下有两个独立的 exec 通道，使用同一份可执行文件。每个进程有自己的锁、IPC 端点和状态目录。信任边界是 SSH 和登录用户的本地端点。工作区路径检查不能限制有权启动 Shell 的调用方。
+
+| 进程 | 启动桥接参数 | 目录 | 负责的内容 |
+| --- | --- | --- | --- |
+| Session Host | `--attach-session-host` | `~/.cobdeck/host-v1` | 终端 PTY、Agent、Chat、工作区 ID 和布局。握手能力为 `runtime.sessionHost.v1` |
+| 业务 Server | `--attach-service` | `~/.cobdeck/service` | 文件、搜索、Git、传输和文件事件。握手能力为 `runtime.service.v1` |
+
+[客户端路由](../crates/cob-server-client/src/runtime.rs)将 `workspace.open` 交给 Session Host 分配 ID，再通过 `service.bindWorkspace` 把 ID 和规范路径绑定到业务 Server。更换业务 Server 时会重新绑定已打开的工作区，桌面重新订阅文件事件。终端和 Chat 仍使用原来的通道。断线后，Chat 面板用稳定的历史 ID 找回原有进程。另一个活跃连接不能消费该面板的消息或答复审批。
+
+### 设置里的重新上传
+
+1. 上传图标调用[更新流程](../apps/desktop/src/remote_server/runtime.rs)。上传或校验失败时保留现有进程。只有 SSH 可用时也能上传，然后重新部署。
+2. 软更新先等待当前业务请求完成，再调用 `service.stop`。有其他业务连接、Git 写操作或未结束的传输时拒绝停止。新业务 Server 通过握手和健康检查后接回工作区。软更新不会结束 Session Host，两个进程的版本可以不同。
+3. 如果接入失败，优先恢复先前的业务 Server。跨版本回退使用原版本文件，同版本回退依赖文件系统支持硬链接并成功保留 `service/last-good-server`。
+4. 软更新失败才进入硬更新流程。`sessionHost.status` 返回进程 ID、连接数、运行中终端 ID 和 Chat 实例。无任务时自动继续，有任务时先列出影响范围并要求确认。客户端复核文件、连接和任务，并验证新业务 Server 能启动。`sessionHost.stop` 在唯一连接和任务快照仍相符时才通过持有的句柄结束托管会话。独立启动的外部进程不在清理范围内。
+5. 旧版 `--attach` 单进程及其原有持久化目录保持独立。已由旧版持有的 PTY 无法在线迁移。直接 `--stdio` 仍可用于独立进程测试。
+
+本地可运行 `cargo test -p cobdeck-server --test split_runtime` 验证真实进程。可选的 `isolated_ssh_session_host_update` 使用已信任的 SSH 配置和专属临时目录，验证上传失败、软更新、回退和硬更新。
+
+## 协议握手
+
+[Client::connect](../crates/cob-server-client/src/lib.rs) 接收异步流，命令子进程可用 `connect_command`。协议为 UTF-8 NDJSON，每行一帧，最大 16 MiB。桌面首次接入先用 `tree.attach` 同步布局，再按需 `workspace.open`，避免本地缓存重新打开服务端已分离的工作区。以下请求需依次等待 welcome 和 response，连接内请求 id 用 u64，不能重复使用尚未完成的 id。
 
 ```jsonl
 {"type":"hello","protocol_version":1,"client_version":"ui-dev","capabilities":[]}

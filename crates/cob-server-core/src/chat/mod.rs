@@ -33,7 +33,16 @@ enum Input {
     User(ChatInput),
 }
 
+static NEXT_WORKER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct Session {
+    instance: u64,
+    ready: Option<ChatEvent>,
+    approvals: Vec<ChatEvent>,
+    replay: std::collections::VecDeque<ChatEvent>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    agent: String,
+    owner: Option<std::sync::Weak<()>>,
     tx: mpsc::SyncSender<Input>,
     events: async_channel::Receiver<ChatEvent>,
     last_contact: Arc<Mutex<Instant>>,
@@ -55,7 +64,8 @@ impl Session {
         let worker = Worker {
             tx:tx.clone(), rx, events:events_tx, lease:remote.then(|| last_contact.clone()),
         };
-        std::thread::Builder::new().name("cob-chat".into()).spawn(move || {
+        let agent = id.clone();
+        let worker = std::thread::Builder::new().name("cob-chat".into()).spawn(move || {
             let result = launch(&root, &id, driver, resume.as_deref()).and_then(|child| {
                 worker.run(child, Protocol::new(driver,root.to_string_lossy().into_owned(),resume))
             });
@@ -63,7 +73,10 @@ impl Session {
                 let _ = worker.events.send_blocking(ChatEvent::Error { message });
             }
         }).map_err(|err|CoreError::new(ErrorCode::Internal,err.to_string()))?;
-        Ok(Self { tx, events, last_contact })
+        Ok(Self { tx, events, last_contact, agent, owner: None, worker: Some(worker),
+            instance: NEXT_WORKER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ready: None, approvals: Vec::new(), replay: Default::default(),
+        })
     }
 
     pub fn send(&self, input:ChatInput) -> Result<(), CoreError> {
@@ -73,6 +86,26 @@ impl Session {
 
     pub async fn next(&self) -> Option<ChatEvent> {
         self.events.recv().await.ok()
+    }
+
+    // Reattach restores the provider session and unanswered requests. Never
+    // replay user input, authorization decisions or already-delivered text.
+    fn read_hosted(&mut self) -> ChatReply {
+        if let Some(event) = self.replay.pop_front() {
+            return ChatReply {events: vec![event], closed: false};
+        }
+        let reply = self.read();
+        if self.owner.is_some() {
+            for event in &reply.events {
+                match event {
+                    ChatEvent::Ready { .. } => self.ready = Some(event.clone()),
+                    ChatEvent::Permission { .. } => self.approvals.push(event.clone()),
+                    ChatEvent::Finished { .. } | ChatEvent::Error { .. } => self.approvals.clear(),
+                    _ => {}
+                }
+            }
+        }
+        reply
     }
 
     fn read(&self) -> ChatReply {
@@ -219,22 +252,80 @@ impl Chats {
     }
 
     pub(crate) fn exchange(&mut self, root:&Path, handle:String, action:ChatAction) -> Result<ChatReply,CoreError> {
+        self.exchange_owned(root, handle, action, None)
+    }
+
+    pub(crate) fn live_handles(&self) -> impl Iterator<Item = (&String, u64)> {
+        self.0.iter().filter(|(_, s)| !s.events.is_closed()).map(|(id, s)| (id, s.instance))
+    }
+
+    pub(crate) fn stop_all(&mut self) -> Vec<std::thread::JoinHandle<()>> {
+        self.0.drain().filter_map(|(_, mut session)| {
+            session.events.close();
+            session.worker.take()
+        }).collect()
+    }
+
+    // A stable pane id can reclaim its worker after a transport loss, but a
+    // second live connection may never consume events or send approvals.
+    pub(crate) fn exchange_owned(
+        &mut self, root: &Path, handle: String, action: ChatAction, owner: Option<&Arc<()>>,
+    ) -> Result<ChatReply, CoreError> {
         if !chat::valid_session_id(&handle) { return Err(CoreError::invalid_params("Invalid chat handle")); }
+        if let Some(owner) = owner {
+            if self.0.get(&handle).is_some_and(|s| s.events.is_closed() && s.events.is_empty()) {
+                self.0.remove(&handle);
+            }
+            if let Some(s) = self.0.get_mut(&handle) {
+                let live = s.owner.as_ref().and_then(std::sync::Weak::upgrade);
+                if live.as_ref().is_some_and(|other| !Arc::ptr_eq(other, owner)) {
+                    return Err(CoreError::new(ErrorCode::Conflict, "Chat attached in another client"));
+                }
+                if let ChatAction::Open { agent, .. } = &action {
+                    if agent != &s.agent {
+                        return Err(CoreError::new(ErrorCode::Conflict, "Chat agent changed"));
+                    }
+                    s.owner = Some(Arc::downgrade(owner));
+                    s.replay = s.ready.iter().chain(&s.approvals).cloned().collect();
+                    return Ok(s.read_hosted());
+                }
+                if live.is_none() {
+                    return Err(CoreError::new(ErrorCode::Conflict, "Reattach the chat before use"));
+                }
+            }
+        }
         if let ChatAction::Open{agent,resume} = action {
             self.0.retain(|_,s| !s.events.is_closed() || s.last_contact.lock().unwrap_or_else(|e|e.into_inner()).elapsed() < Duration::from_secs(180));
             if self.0.contains_key(&handle) || self.0.len() >= 32 {
                 return Err(CoreError::new(ErrorCode::Conflict,"Chat already open or too many conversations"));
             }
-            self.0.insert(handle,Session::open(root.to_path_buf(), &agent, resume, true)?);
+            // A dedicated host uses workspace retention rather than the
+            // legacy three-minute polling lease.
+            let mut session = Session::open(root.to_path_buf(), &agent, resume, owner.is_none())?;
+            session.owner = owner.map(Arc::downgrade);
+            self.0.insert(handle, session);
             return Ok(ChatReply::default());
         }
         if matches!(action,ChatAction::Close) {
             self.0.remove(&handle);
             return Ok(ChatReply {closed:true,..Default::default()});
         }
-        let session = self.0.get(&handle).ok_or_else(||CoreError::new(ErrorCode::NotFound,"Conversation closed"))?;
-        if let ChatAction::Send{input} = action { session.send(input)?; }
-        let reply = session.read();
+        let session = self.0.get_mut(&handle).ok_or_else(||CoreError::new(ErrorCode::NotFound,"Conversation closed"))?;
+        if let ChatAction::Send{input} = action {
+            let answer = match &input {
+                ChatInput::Permission {ticket,..} => Some(Some(*ticket)),
+                ChatInput::Cancel => Some(None),
+                _ => None,
+            };
+            session.send(input)?;
+            if let Some(answer) = answer {
+                let keep = |event: &ChatEvent| !matches!(event, ChatEvent::Permission {ticket,..}
+                    if answer.is_none_or(|id| *ticket == id));
+                session.approvals.retain(keep);
+                session.replay.retain(keep);
+            }
+        }
+        let reply = session.read_hosted();
         if reply.closed { self.0.remove(&handle); }
         Ok(reply)
     }

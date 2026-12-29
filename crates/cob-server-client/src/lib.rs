@@ -37,6 +37,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 mod agent;
+mod runtime;
 mod host;
 mod session;
 pub use agent::*;
@@ -202,6 +203,7 @@ impl Shared {
 
 /// Connected, handshaken protocol client.
 pub struct Client {
+    service: tokio::sync::RwLock<Option<Arc<Client>>>,
     shared: Arc<Shared>,
     next_id: AtomicU64,
     closed: Arc<AtomicBool>,
@@ -296,6 +298,7 @@ impl Client {
         Ok((
             Self {
                 shared,
+                service: Default::default(),
                 next_id: AtomicU64::new(1),
                 closed,
                 welcome,
@@ -344,6 +347,19 @@ impl Client {
         timeout: Duration,
         cancelled: impl std::future::Future<Output = ()>,
     ) -> Result<Option<serde_json::Value>, ClientError> {
+        if self.is_closed() {
+            return Err(ClientError::Closed);
+        }
+        self.routed_request(method, params, timeout, cancelled).await
+    }
+
+    async fn wire_request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancelled: impl std::future::Future<Output = ()>,
+    ) -> Result<Option<Value>, ClientError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(ClientError::Closed);
         }

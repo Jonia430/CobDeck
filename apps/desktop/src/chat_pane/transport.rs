@@ -36,8 +36,12 @@ pub(super) fn connect(backend: Backend, record: ChatRecord) -> (Sender<ChatInput
 }
 
 async fn remote(server:&ServerFs, record:ChatRecord, input:Receiver<ChatInput>, output:&Sender<ChatEvent>) -> Result<(),String> {
-    let handle=uuid::Uuid::new_v4().to_string();
-    let client=server.client();
+    let client = server.client();
+    let handle = if client.is_session_host() {
+        record.history_id.clone()
+    } else {
+        uuid::Uuid::new_v4().to_string()
+    };
     let exchange=|action| {
         let request=ChatRequest{workspace_id:server.workspace().id.clone(),handle:handle.clone(),action};
         let client=client.clone();
@@ -77,6 +81,10 @@ async fn remote(server:&ServerFs, record:ChatRecord, input:Receiver<ChatInput>, 
             Err(_)=>ChatAction::Read,
         };
     };
-    let _=exchange(ChatAction::Close).await;
+    // An interrupted exchange must leave the hosted worker available for
+    // this pane to reclaim after reconnecting.
+    if result.is_ok() || !client.is_session_host() {
+        let _=exchange(ChatAction::Close).await;
+    }
     result
 }

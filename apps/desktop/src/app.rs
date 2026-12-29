@@ -6482,6 +6482,7 @@ mod review;
 pub(crate) mod repository;
 mod control;
 mod session_tree;
+mod server_actions;
 #[cfg(test)]
 mod ssh_acceptance;
 
@@ -6641,7 +6642,6 @@ pub struct DeckApp {
     settings_generation: u64,
     connection_rows: Vec<(String, String)>,
     reinstalling_server: bool,
-    upgrading_server: bool,
     deployed_version: Option<String>,
     status_request: u64,
     /// Page row selected by arrow navigation in Settings. `None` means focus
@@ -8389,7 +8389,6 @@ impl DeckApp {
             settings_generation: 0,
             connection_rows: Vec::new(),
             reinstalling_server: false,
-            upgrading_server: false,
             deployed_version: None,
             status_request: 0,
             settings_nav: None,
@@ -17807,91 +17806,6 @@ impl DeckApp {
         }
     }
 
-    fn reinstall_server(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reinstalling_server || self.upgrading_server || self.host_generation != generation {
-            return;
-        }
-        let Some(remote) = self.remote.as_ref().filter(|r| r.control.is_connected_now()) else {
-            self.refresh_connection_status(cx);
-            return;
-        };
-        let host = remote.label();
-        let remote = remote.clone();
-        self.reinstalling_server = true;
-        cx.notify();
-        let repair = crate::runtime::runtime().spawn(async move {
-            // Serialize with automatic deployment, even when a live client is cached.
-            let _guard = remote.server_connect.lock().await;
-            crate::remote_server::reinstall_server(&remote.control, &remote.home).await
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = repair.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.reinstalling_server = false;
-                cx.notify();
-                let notification = match result {
-                    Ok(()) => {
-                        if this.host_generation == generation
-                            && let Some(root) =
-                                this.current_space().and_then(|s| s.remote_root.clone())
-                        {
-                            this.connect_remote_backend(this.active_ws.clone(), root, window, cx);
-                        }
-                        Notification::success(tr_args(
-                            "已重新上传 Server 到 {host}",
-                            &[("host", host)],
-                        ))
-                    }
-                    Err(error) => Notification::warning(tr_args(
-                        "重新上传 Server 到 {host} 失败：{error}",
-                        &[("host", host), ("error", format!("{error:#}"))],
-                    )),
-                };
-                window.push_notification(notification, cx);
-                if this.settings_open {
-                    this.refresh_connection_status(cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn upgrade_server(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reinstalling_server || self.upgrading_server || self.host_generation != generation {
-            return;
-        }
-        let Some(remote) = self.remote.clone().filter(|r| r.control.is_connected_now()) else {
-            return;
-        };
-        self.upgrading_server = true;
-        cx.notify();
-        let task = crate::runtime::runtime().spawn(async move {
-            crate::remote_server::retry_upgrade(&remote).await
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.upgrading_server = false;
-                cx.notify();
-                if this.host_generation != generation {
-                    return;
-                }
-                let notification = match result {
-                    Ok(true) => Notification::success(tr("Server 已升级")),
-                    Ok(false) => Notification::warning(tr("等待服务空闲后升级")),
-                    Err(error) => Notification::warning(format!("{} {error:#}", tr("Server 升级失败"))),
-                };
-                window.push_notification(notification, cx);
-                if let Some(root) = this.current_space().and_then(|s| s.remote_root.clone()) {
-                    this.connect_remote_backend(this.active_ws.clone(), root, window, cx);
-                }
-                if this.settings_open {
-                    this.refresh_connection_status(cx);
-                }
-            });
-        }).detach();
-    }
-
     fn refresh_connection_status(&mut self, cx: &mut Context<Self>) {
         self.status_request = self.status_request.wrapping_add(1);
         let request = self.status_request;
@@ -17969,8 +17883,16 @@ impl DeckApp {
             self.connection_rows = rows;
             return;
         };
+        if client.is_session_host() {
+            rows.push(("Session Host".into(), client.welcome().server_version.clone()));
+        }
+        let Some(service) = client.workspace_channel() else {
+            rows.push((tr("运行中版本"), tr("Server 未运行")));
+            self.connection_rows = rows;
+            return;
+        };
         use crate::remote_server::{UpgradeState, upgrade_state};
-        let welcome = client.welcome();
+        let welcome = service.welcome();
         rows.push((tr("运行中版本"), welcome.server_version.clone()));
         let status = match upgrade_state(&welcome.server_version, &welcome.capabilities) {
             UpgradeState::Current => tr("版本一致"),
@@ -26269,26 +26191,6 @@ fn settings_page_shortcut(keystroke: &gpui_kit::Keystroke) -> Option<usize> {
 
 fn connection_card(app: WeakEntity<DeckApp>, rows: Vec<(String, String)>) -> SettingItem {
     SettingItem::render(move |_, _, cx| {
-        let upgrade = app.upgrade().and_then(|entity| {
-            use crate::remote_server::{UpgradeState, upgrade_state};
-            let this = entity.read(cx);
-            let remote = this.remote.as_ref()?;
-            let client = remote.client.as_ref()?;
-            let welcome = client.welcome();
-            if upgrade_state(&welcome.server_version, &welcome.capabilities) != UpgradeState::Pending {
-                return None;
-            }
-            let generation = this.host_generation;
-            let app = app.clone();
-            Some(Button::new("upgrade-server")
-                .small()
-                .label(if this.upgrading_server { tr("升级中…") } else { tr("尝试升级") })
-                .disabled(this.upgrading_server || this.reinstalling_server || client.is_closed()
-                    || !remote.control.is_connected_now())
-                .on_click(move |_, window, cx| {
-                    let _ = app.update(cx, |this, cx| this.upgrade_server(generation, window, cx));
-                }))
-        });
         let repair = app.upgrade().and_then(|entity| {
             let this = entity.read(cx);
             let remote = this.remote.as_ref()?;
@@ -26302,9 +26204,13 @@ fn connection_card(app: WeakEntity<DeckApp>, rows: Vec<(String, String)>) -> Set
                     .tooltip(if this.reinstalling_server {
                         tr("正在上传 Server…")
                     } else {
-                        tr_args("重新上传 Server 到 {host}", &[("host", remote.label())])
+                        if remote.client.as_ref().is_some_and(|c| c.is_session_host() && !c.is_closed()) {
+                            tr_args("重新上传 {host} 上的 Server，优先保留会话", &[("host", remote.label())])
+                        } else {
+                            tr_args("重新上传 Server 到 {host}", &[("host", remote.label())])
+                        }
                     })
-                    .disabled(this.reinstalling_server || this.upgrading_server || !remote.control.is_connected_now())
+                    .disabled(this.reinstalling_server || !remote.control.is_connected_now())
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |this, cx| {
                             this.reinstall_server(generation, window, cx)
@@ -26327,7 +26233,6 @@ fn connection_card(app: WeakEntity<DeckApp>, rows: Vec<(String, String)>) -> Set
                     .justify_between()
                     .child(div().flex_1().child(tr("CobDeck 连接状态")))
                     .gap_1()
-                    .children(upgrade)
                     .children(repair)
                     .child(
                         Button::new("refresh-connection-status")

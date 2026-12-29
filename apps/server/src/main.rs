@@ -29,6 +29,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use cob_server_core::Core;
+use cob_server_protocol::RuntimeRole;
 use cob_server_protocol::{
     DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, ProtocolError, ServerMessage, write_message,
 };
@@ -60,6 +61,10 @@ USAGE:
 MODES:
     --stdio                        serve one protocol connection on stdin/stdout
     --daemon                       run a persistent local daemon sharing one workspace core
+    --session-host                 own PTYs, agent conversations and workspace layouts
+    --service                      replaceable files, search and Git process
+    --attach-session-host           connect to or launch the session host
+    --attach-service                connect to or launch the workspace service
     --attach                       bridge stdin/stdout to a daemon, starting one when absent
 
 OPTIONS:
@@ -82,6 +87,7 @@ enum Mode {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
+    role: RuntimeRole,
     mode: Mode,
     state_dir: Option<PathBuf>,
     heartbeat_ms: Option<u64>,
@@ -107,6 +113,7 @@ fn parse_args_from<I>(args: I) -> Result<Args, String>
 where
     I: IntoIterator<Item = String>,
 {
+    let mut role = RuntimeRole::Combined;
     let mut mode = None;
     let mut state_dir = None;
     let mut heartbeat_ms = None;
@@ -120,6 +127,21 @@ where
         match arg.as_str() {
             "--stdio" => set_mode(&mut mode, Mode::Stdio)?,
             "--daemon" => set_mode(&mut mode, Mode::Daemon)?,
+            "--session-host" | "--attach-session-host" | "--service" | "--attach-service" => {
+                role = if arg.ends_with("session-host") {
+                    RuntimeRole::SessionHost
+                } else {
+                    RuntimeRole::Service
+                };
+                set_mode(
+                    &mut mode,
+                    if arg.starts_with("--attach-") {
+                        Mode::Attach
+                    } else {
+                        Mode::Daemon
+                    },
+                )?;
+            }
             "--attach" => set_mode(&mut mode, Mode::Attach)?,
             "--info" => set_mode(&mut mode, Mode::Info)?,
             "--version" => set_mode(&mut mode, Mode::Version)?,
@@ -179,6 +201,7 @@ where
         }
     }
     Ok(Args {
+        role,
         mode: mode.unwrap_or(Mode::Help),
         state_dir,
         heartbeat_ms,
@@ -265,6 +288,15 @@ fn heartbeat_interval(args: &Args) -> Duration {
 
 fn server_config(args: &Args) -> ServerConfig {
     let mut config = ServerConfig::new().with_heartbeat_interval(heartbeat_interval(args));
+    match args.role {
+        RuntimeRole::SessionHost => config
+            .capabilities
+            .push(cob_server_protocol::CAPABILITY_SESSION_HOST.into()),
+        RuntimeRole::Service => config
+            .capabilities
+            .push(cob_server_protocol::CAPABILITY_SERVICE.into()),
+        RuntimeRole::Combined => {}
+    }
     if let Some(ttl_secs) = args.session_idle_ttl_secs {
         config = config.with_session_idle_ttl_secs(ttl_secs);
     }
@@ -273,6 +305,7 @@ fn server_config(args: &Args) -> ServerConfig {
 
 fn build_core(args: &Args, layout: &StateLayout) -> Core {
     let mut core = Core::new()
+        .with_role(args.role)
         .with_agents_dir(layout.agents_dir())
         .with_home_dir(server_host_home());
     if let Some(ms) = args.upload_progress_ms {
@@ -342,7 +375,7 @@ fn push_option(args: &mut Vec<OsString>, flag: &str, value: Option<String>) {
 
 fn daemon_launch_args(args: &Args, layout: &StateLayout) -> Vec<OsString> {
     let mut out = vec![
-        OsString::from("--daemon"),
+        OsString::from(args.role.daemon_flag()),
         OsString::from("--state-dir"),
         layout.root().as_os_str().to_os_string(),
     ];
@@ -382,7 +415,12 @@ fn daemon_launch_args(args: &Args, layout: &StateLayout) -> Vec<OsString> {
 }
 
 fn serve_attach(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    let layout = resolve_layout(&args)?;
+    let base = resolve_layout(&args)?;
+    let layout = match args.role {
+        RuntimeRole::Combined => base,
+        RuntimeRole::SessionHost => StateLayout::new(base.root().join("host-v1")),
+        RuntimeRole::Service => StateLayout::new(base.root().join("service")),
+    };
     let program = std::env::current_exe()?;
     let launch = transport::DaemonLaunch::new(program, daemon_launch_args(&args, &layout));
     transport::run_attach(&layout, launch)?;

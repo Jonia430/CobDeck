@@ -11,6 +11,11 @@ use cob_ssh::SshControl;
 use crate::i18n::tr;
 use crate::server_backend::ServerFs;
 
+mod runtime;
+#[cfg(test)]
+pub(crate) use runtime::repair_with;
+pub(crate) use runtime::{HardUpdate, UpdateResult, hard_update, repair_remote};
+
 /// Environment variable that overrides the directory holding per-target server
 /// assets. Intended for development and packaging tests.
 pub(crate) const SERVER_ASSETS_DIR_ENV: &str = "COBDECK_SERVER_ASSETS_DIR";
@@ -106,15 +111,14 @@ pub(crate) fn load_server_asset(target: ServerTarget) -> Result<Vec<u8>, ServerA
     read_server_asset_from(&root, target)
 }
 
-pub(crate) async fn reinstall_server(control: &SshControl, home: &str) -> anyhow::Result<()> {
+pub(crate) async fn reinstall_server(control: &SshControl, home: &str) -> anyhow::Result<cob_server_bootstrap::ServerInstall> {
     cob_server_bootstrap::reinstall_server(
         &SshServerTransport::new(control),
         home,
         cob_brand::VERSION,
         |target| load_server_asset(target).map_err(anyhow::Error::from),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +210,18 @@ async fn prepare_install(
         load_server_asset(target).map_err(anyhow::Error::from)
     })
     .await?;
+    // A developer build can introduce the split ABI without changing semver.
+    // A running legacy daemon and its session store stay in their original root.
+    if !runtime::supports_split(&install) && !install.uploaded
+        && let Ok(bytes) = load_server_asset(install.target)
+    {
+        install = cob_server_bootstrap::ensure_server(
+            &transport, home, cob_brand::VERSION, &bytes, Some(install.target),
+        ).await?;
+    }
+    if runtime::supports_split(&install) {
+        return Ok(install);
+    }
     let root = isolated_root(&install.state_root);
     let check = format!("if [ -d {} ]; then echo isolated; fi", shell_quote(&root));
     let output = transport.exec(&check).await?;
@@ -220,28 +236,15 @@ async fn prepare_install(
     Ok(install)
 }
 
-/// A manual retry must verify the replacement before retiring the live daemon.
-pub(crate) async fn retry_upgrade(remote: &crate::remote::RemoteWindow) -> anyhow::Result<bool> {
-    let mut shared = remote.server_connect.lock().await;
-    let Some(client) = shared.as_ref().filter(|c| !c.is_closed()) else {
-        anyhow::bail!("{}", tr("服务不可用"));
-    };
-    let install = prepare_install(&remote.control, &remote.home).await?;
-    if !request_upgrade(client).await? {
-        return Ok(false);
-    }
-    let next = reconnect_after_upgrade(&remote.control, &remote.home, &install).await?;
-    let current = next.welcome().server_version == cob_brand::VERSION;
-    *shared = Some(next);
-    Ok(current)
-}
-
 pub(crate) async fn connect_server_client(
     control: &SshControl,
     home: &str,
 ) -> anyhow::Result<Arc<Client>> {
     let result: anyhow::Result<Arc<Client>> = async {
         let mut install = prepare_install(control, home).await?;
+        if runtime::supports_split(&install) {
+            return runtime::connect(control, home, &install).await;
+        }
         let client =
             ServerFs::handshake_client(control, home, &install, ClientIdentity::default()).await?;
         let welcome = client.welcome();

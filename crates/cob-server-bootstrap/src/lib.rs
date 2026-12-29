@@ -422,7 +422,13 @@ pub fn launch_stdio_command_with_ttl(
     state_root: &str,
     session_idle_ttl_secs: Option<u64>,
 ) -> String {
-    launch_command(binary_path, state_root, session_idle_ttl_secs, "")
+    launch_command(
+        binary_path,
+        state_root,
+        session_idle_ttl_secs,
+        "",
+        cob_server_protocol::RuntimeRole::Combined,
+    )
 }
 
 fn launch_command(
@@ -430,12 +436,16 @@ fn launch_command(
     state_root: &str,
     session_idle_ttl_secs: Option<u64>,
     prefix: &str,
+    role: cob_server_protocol::RuntimeRole,
 ) -> String {
     let ttl = session_idle_ttl_secs
         .map(|secs| format!(" --session-idle-ttl-seconds {secs}"))
         .unwrap_or_default();
     attach_command(
-        &format!(r#"{prefix}exec "$1" --attach --state-dir "$2"{ttl}"#),
+        &format!(
+            r#"{prefix}exec "$1" {} --state-dir "$2"{ttl}"#,
+            role.attach_flag()
+        ),
         &[binary_path, state_root],
     )
 }
@@ -472,11 +482,28 @@ pub async fn open_stdio_stream_with_ttl(
     install: &ServerInstall,
     session_idle_ttl_secs: Option<u64>,
 ) -> Result<cob_ssh::ExecStream, BootstrapError> {
+    open_role_stream(
+        control,
+        install,
+        session_idle_ttl_secs,
+        cob_server_protocol::RuntimeRole::Combined,
+    )
+    .await
+}
+
+/// Both roles use the same verified executable and independent private IPC endpoints.
+pub async fn open_role_stream(
+    control: &SshControl,
+    install: &ServerInstall,
+    session_idle_ttl_secs: Option<u64>,
+    role: cob_server_protocol::RuntimeRole,
+) -> Result<cob_ssh::ExecStream, BootstrapError> {
     let command = launch_command(
         &install.binary_path,
         &install.state_root,
         session_idle_ttl_secs,
         &format!("{START_SCRIPT}; "),
+        role,
     );
     let mut stream = control
         .open_exec_stream(&command, LAUNCH_STREAM_TIMEOUT)

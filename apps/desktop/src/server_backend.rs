@@ -767,14 +767,15 @@ impl ServerFs {
     pub(crate) fn subscribe_events(&self, topics: Vec<String>) -> FsReply<EventSubscription> {
         let backend = self.clone();
         pending(async move {
-            let events = backend.client.event_receiver().await;
-            let subscribed = backend
-                .client
+            let client = backend.client.workspace_channel()
+                .ok_or_else(|| map_client_error(ClientError::Closed, &backend.workspace.root))?;
+            let events = client.event_receiver().await;
+            let subscribed = client
                 .subscribe_events_topics(&backend.workspace.id, topics.clone())
                 .await
                 .map_err(|error| map_client_error(error, &backend.workspace.root))?;
             Ok(EventSubscription {
-                client: backend.client.clone(),
+                client,
                 workspace_id: backend.workspace.id.clone(),
                 root: backend.workspace.root.clone(),
                 topics,

@@ -41,9 +41,19 @@ impl<'a> IsolatedHost<'a> {
     }
 
     pub async fn wait_for_idle_exit(&self) -> Result<(), BootstrapError> {
-        let lock = shell_quote(&format!("{}/.cobdeck/state/server.lock", self.root));
+        let locks = ["", "/runtime-v2", "/host-v1", "/service"]
+            .map(|role| shell_quote(&format!("{}/.cobdeck{role}/state/server.lock", self.root)))
+            .join(" ");
         let result = self.transport.exec(&format!(
-            "for i in 1 2 3 4 5 6 7 8 9 10; do if [ ! -f {lock} ] || flock -n {lock} true; then exit 0; fi; sleep 1; done; exit 1"
+            r#"for i in 1 2 3 4 5 6 7 8 9 10; do
+                idle=1
+                for lock in {locks}; do
+                    if [ -f "$lock" ] && ! flock -n "$lock" true; then idle=0; fi
+                done
+                if [ "$idle" = 1 ]; then exit 0; fi
+                sleep 1
+            done
+            exit 1"#
         )).await?;
         if !result.success {
             return Err(BootstrapError::Remote(

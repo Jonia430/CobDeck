@@ -1,4 +1,46 @@
 _version: 2
+"已恢复上一版 Server，现有会话已保留":
+  en: "The previous Server was restored. Existing sessions are still running."
+  zh-CN: "已恢复上一版 Server，现有会话已保留"
+"Server 回退失败，现有会话已保留":
+  en: "Server rollback failed. Existing sessions are still running."
+  zh-CN: "Server 回退失败，现有会话已保留"
+"Server 有其他连接或任务正在执行，请稍后重试":
+  en: "Other clients are connected or operations are in progress. Try again later."
+  zh-CN: "Server 有其他连接或任务正在执行，请稍后重试"
+"会话或连接已变化，请重新上传":
+  en: "Sessions or connections changed. Upload again to review the current state."
+  zh-CN: "会话或连接已变化，请重新上传"
+"部署文件已变化，请重新上传":
+  en: "The deployed file changed. Please upload again."
+  zh-CN: "部署文件已变化，请重新上传"
+"软更新失败，请保存文件后重新上传 Server":
+  en: "The soft update failed. Save your files and upload Server again."
+  zh-CN: "软更新失败，请保存文件后重新上传 Server"
+"Server 已更新，现有会话已保留":
+  en: "Server updated. Existing sessions are still running."
+  zh-CN: "Server 已更新，现有会话已保留"
+"Server 和 Session Host 已重启":
+  en: "Server and Session Host restarted."
+  zh-CN: "Server 和 Session Host 已重启"
+"更新 {host} 上的 Server 失败：{error}":
+  en: "Failed to update Server on {host}. {error}"
+  zh-CN: "更新 {host} 上的 Server 失败：{error}"
+"硬更新将结束 {host} 上托管的 {terminals} 个终端和 {chats} 个 Chat，未保存的进度可能丢失。":
+  en: "A hard update will end the {terminals} managed terminal sessions and {chats} chats on {host}. Unsaved progress may be lost."
+  zh-CN: "硬更新将结束 {host} 上托管的 {terminals} 个终端和 {chats} 个 Chat，未保存的进度可能丢失。"
+"软更新失败，是否继续硬更新？":
+  en: "Soft update failed. Continue with a hard update?"
+  zh-CN: "软更新失败，是否继续硬更新？"
+"结束会话并更新":
+  en: "End sessions and update"
+  zh-CN: "结束会话并更新"
+"Server 未运行":
+  en: "Server is offline"
+  zh-CN: "Server 未运行"
+"重新上传 {host} 上的 Server，优先保留会话":
+  en: "Re-upload Server to {host} and try to keep sessions running"
+  zh-CN: "重新上传 {host} 上的 Server，优先保留会话"
 "请求内容不完整或不支持单次授权，请拒绝后让助手拆分请求。":
   en: "This request is incomplete or does not support one-time approval. Decline and ask the assistant to split it."
   zh-CN: "请求内容不完整或不支持单次授权，请拒绝后让助手拆分请求。"

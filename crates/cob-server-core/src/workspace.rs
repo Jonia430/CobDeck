@@ -45,6 +45,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+#[path = "lifecycle.rs"]
+mod lifecycle;
 use crate::agents::AgentHost;
 use crate::error::CoreError;
 use crate::manager::{SessionState, now, terminal_ids};
@@ -150,6 +152,7 @@ struct Session {
 }
 
 pub struct Core {
+    role: cob_server_protocol::RuntimeRole,
     pushes: crate::push::History,
     git_queue: Mutex<GitQueue>,
     keyed_git: Mutex<()>,
@@ -556,6 +559,15 @@ impl Core {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn with_role(mut self, role: cob_server_protocol::RuntimeRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    pub fn role(&self) -> cob_server_protocol::RuntimeRole {
+        self.role
+    }
+
     pub fn with_session_store(self, dir: PathBuf) -> std::io::Result<Self> {
         let manager = SessionState::load(dir.join("default.json"))?;
         self.lock_inner().next_id = manager
@@ -600,7 +612,7 @@ impl Core {
     /// Serialize the final check and daemon exit with client admission.
     pub fn retire_if_idle(&self, retire: impl FnOnce()) {
         let manager = self.manager();
-        if manager.upgrade_pending && manager.clients == 0 && self.upgrade_safe() {
+        if manager.clients == 0 && (manager.stopping || (manager.upgrade_pending && self.upgrade_safe())) {
             retire();
         }
     }
@@ -609,7 +621,12 @@ impl Core {
         if !self.sessions().list().is_empty() || !self.lock_transfers().is_empty() {
             return false;
         }
-        if self.git_queue.lock().unwrap_or_else(|e| e.into_inner()).running {
+        if self
+            .git_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .running
+        {
             return false;
         }
         self.lock_inner().workspaces.iter().all(|workspace| {
@@ -677,6 +694,7 @@ impl Core {
 
     pub fn new() -> Self {
         Self {
+            role: cob_server_protocol::RuntimeRole::Combined,
             pushes: Default::default(),
             git_queue: Mutex::default(),
             keyed_git: Mutex::default(),
@@ -800,6 +818,16 @@ impl Core {
     /// Open a workspace root, or return the existing workspace for the same
     /// canonical directory.
     pub fn open_workspace(&self, root: &str) -> Result<WorkspaceInfo, CoreError> {
+        self.open_bound_workspace(root, None)
+    }
+
+    // Session Host assigns the durable id. Never let a service restart or
+    // reverse open order bind an existing id to a different filesystem root.
+    fn open_bound_workspace(
+        &self,
+        root: &str,
+        binding: Option<&str>,
+    ) -> Result<WorkspaceInfo, CoreError> {
         if root.trim().is_empty() {
             return Err(CoreError::invalid_params("workspace root is empty"));
         }
@@ -807,6 +835,25 @@ impl Core {
         let canonical = fs.root().to_path_buf();
         let mut manager = self.manager();
         let mut inner = self.lock_inner();
+        if let Some(id) = binding {
+            let number = id
+                .strip_prefix("ws-")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > 0 && n < u64::MAX && id == format!("ws-{n}"))
+                .ok_or_else(|| CoreError::invalid_params("invalid workspace binding"))?;
+            if manager
+                .session
+                .workspaces
+                .iter()
+                .any(|ws| (ws.id == id) != (Path::new(&ws.root) == canonical))
+            {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "workspace binding changed",
+                ));
+            }
+            inner.next_id = inner.next_id.max(number);
+        }
         if let Some(existing) = inner
             .workspaces
             .iter()
@@ -821,10 +868,13 @@ impl Core {
             .workspaces
             .iter()
             .find(|ws| Path::new(&ws.root) == canonical);
-        let id = saved.map(|ws| ws.id.clone()).unwrap_or_else(|| {
-            inner.next_id += 1;
-            format!("ws-{}", inner.next_id)
-        });
+        let id = saved
+            .map(|ws| ws.id.clone())
+            .or_else(|| binding.map(String::from))
+            .unwrap_or_else(|| {
+                inner.next_id += 1;
+                format!("ws-{}", inner.next_id)
+            });
         let name = saved.map(|ws| ws.name.clone()).unwrap_or_else(|| {
             canonical
                 .file_name()
@@ -838,7 +888,9 @@ impl Core {
             self.transfer_progress_log_limit,
             self.transfer_lifecycle_log_limit,
         ));
-        let watcher = {
+        let watcher = if self.role == cob_server_protocol::RuntimeRole::SessionHost {
+            None
+        } else {
             let state = state.clone();
             let broadcast = self.broadcast.clone();
             fs.watch(move |batch| broadcast.publish(state.publish_batch(&batch)))
@@ -1020,14 +1072,18 @@ impl Core {
                 to_value(&HostDirResult { path: result })
             }
             METHOD_AGENT_DISCOVER => {
-                let params: Option<cob_server_protocol::AgentDiscoveryParams> = parse_params(params)?;
+                let params: Option<cob_server_protocol::AgentDiscoveryParams> =
+                    parse_params(params)?;
                 let result = host::discover_agents(params.unwrap_or_default());
                 to_value(&result)
             }
             cob_server_protocol::METHOD_CHAT => {
                 let request: cob_server_protocol::ChatRequest = parse_params(params)?;
                 let reply = self.with_workspace(&request.workspace_id, |workspace| {
-                    workspace.chats.lock().unwrap_or_else(|e| e.into_inner())
+                    workspace
+                        .chats
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
                         .exchange(&workspace.root, request.handle, request.action)
                 })?;
                 to_value(&reply)
@@ -1088,6 +1144,12 @@ impl Core {
                 next.idle_days = request.idle_days;
                 manager.commit(next)?;
                 to_value(&true)
+            }
+            cob_server_protocol::METHOD_SERVICE_BIND
+                if self.role == cob_server_protocol::RuntimeRole::Service =>
+            {
+                let binding: WorkspaceInfo = parse_params(params)?;
+                to_value(&self.open_bound_workspace(&binding.root, Some(&binding.id))?)
             }
             METHOD_WORKSPACE_OPEN => {
                 let params: OpenWorkspaceParams = parse_params(params)?;
@@ -1307,7 +1369,12 @@ impl Core {
             cob_server_protocol::METHOD_GIT_STASH_SHOW => {
                 let params: GitShowParams = parse_params(params)?;
                 let result = self.with_workspace(&params.workspace_id, |workspace| {
-                    git::stash_show(&workspace.id, &workspace.root, workspace.state.generation(), &params.revision)
+                    git::stash_show(
+                        &workspace.id,
+                        &workspace.root,
+                        workspace.state.generation(),
+                        &params.revision,
+                    )
                 })?;
                 to_value(&result)
             }
@@ -1347,7 +1414,10 @@ impl Core {
                 })?;
                 to_value(&result)
             }
-            METHOD_GIT_MERGE | METHOD_GIT_REBASE | METHOD_GIT_CHERRY_PICK | cob_server_protocol::METHOD_GIT_REVERT => {
+            METHOD_GIT_MERGE
+            | METHOD_GIT_REBASE
+            | METHOD_GIT_CHERRY_PICK
+            | cob_server_protocol::METHOD_GIT_REVERT => {
                 let params: cob_server_protocol::GitIntegrationParams = parse_params(params)?;
                 let operation = match method {
                     METHOD_GIT_MERGE => "merge",
@@ -2751,8 +2821,11 @@ mod tests {
         let actual: Vec<String> = result.agents.iter().map(|entry| entry.id.clone()).collect();
         assert_eq!(actual, expected);
         let chat: AgentDiscoveryResult = serde_json::from_value(
-            core.call(METHOD_AGENT_DISCOVER, &serde_json::json!({"for_chat": true}))
-                .unwrap(),
+            core.call(
+                METHOD_AGENT_DISCOVER,
+                &serde_json::json!({"for_chat": true}),
+            )
+            .unwrap(),
         )
         .unwrap();
         let launchers: Vec<_> = chat.agents.into_iter().map(|entry| entry.id).collect();
