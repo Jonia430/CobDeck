@@ -22314,6 +22314,28 @@ mod session_pane_zoom_tests {
     }
 
     #[gpui_kit::test]
+    fn chat_prompt_copy_uses_the_clicked_turn(cx: &mut TestAppContext) {
+        use gpui_kit::{ElementId, Modifiers, base::test_support::find_all};
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        shell.cx.update(|window, cx| {
+            let chat = shell.app.update(cx, |app, cx| app.new_chat(None, None, window, cx).unwrap());
+            chat.update(cx, |pane, cx| {
+                pane.mock_transcript(cx);
+                assert_eq!(pane.topic(), "prompt 0");
+            });
+        });
+        draw_settings(&mut shell);
+        let center = shell.cx.update(|window, _| {
+            find_all(window, &[], &ElementId::from(("chat-copy-prompt", 29usize)))[0].bounds().center()
+        });
+        shell.cx.simulate_click(center, Modifiers::default());
+        shell.cx.update(|_, cx| {
+            assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("prompt 29"));
+        });
+    }
+
+    #[gpui_kit::test]
     fn chat_has_status_marks_and_returns_to_latest_turn(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let mut shell = open_shell(cx);
@@ -22399,6 +22421,12 @@ mod session_pane_zoom_tests {
         });
         shell.cx.update(|_, cx| {
             chat.update(cx, |pane, cx| {
+                pane.mock_event(cob_server_protocol::ChatEvent::Sessions {
+                    items: vec![cob_server_protocol::ChatSessionSummary {
+                        id: "sess".into(), title: "Git 代码提交".into(), metadata: None,
+                    }],
+                    error: None,
+                }, cx);
                 pane.open_session("aider".into(), Some("sess".into()), None, cx)
             });
         });
@@ -22418,6 +22446,7 @@ mod session_pane_zoom_tests {
             let record = pane.read(cx).record();
             assert_eq!(record.agent, "aider");
             assert_eq!(record.session.as_deref(), Some("sess"));
+            assert_eq!(pane.read(cx).topic(), "Git 代码提交");
         });
     }
 

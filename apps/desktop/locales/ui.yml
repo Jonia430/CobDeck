@@ -2125,6 +2125,9 @@ _version: 2
 "查看工具调用":
   en: "Show tool calls"
   zh-CN: "查看工具调用"
+"复制消息":
+  en: "Copy message"
+  zh-CN: "复制消息"
 "复制回复":
   en: "Copy response"
   zh-CN: "复制回复"

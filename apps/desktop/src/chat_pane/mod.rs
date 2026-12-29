@@ -169,6 +169,7 @@ impl ChatPane {
         let record = saved.unwrap_or_else(|| ChatRecord {
             agent: catalog[0].id.clone(),
             session: None,
+            title: None,
             history_id: uuid::Uuid::new_v4().to_string(),
         });
         let root = match &backend {
@@ -369,11 +370,18 @@ impl ChatPane {
     }
 
     pub(crate) fn topic(&self) -> String {
-        self.turns
-            .first()
-            .and_then(|t| t.prompt.lines().next())
-            .map(|line| line.chars().take(38).collect())
+        self.record.title.clone()
+            .or_else(|| self.turns.first().map(|turn| chat::prompt_title(&turn.prompt)))
+            .filter(|title| !title.trim().is_empty())
             .unwrap_or_else(|| self.title().to_string())
+    }
+
+    pub(crate) fn set_session_title(&mut self, title: String, cx: &mut Context<Self>) {
+        if self.record.title.as_ref() != Some(&title) {
+            self.record.title = Some(title);
+            cx.emit(ChatPaneEvent::Changed);
+            cx.notify();
+        }
     }
 
     pub(crate) fn record(&self) -> ChatRecord {
@@ -474,6 +482,7 @@ impl ChatPane {
         } else {
             self.disconnect();
             self.record.session = None;
+            self.record.title = None;
             self.record.agent = id;
             self.preserve_agent = true;
             self.error = None;

@@ -92,6 +92,9 @@ impl ChatPane {
     ) {
         cx.emit(ChatPaneEvent::Switch(ChatRecord {
             agent,
+            title: session.as_ref().and_then(|id| self.sessions.items.iter()
+                .find(|item| &item.id == id && item.title != item.id && !item.title.trim().is_empty())
+                .map(|item| item.title.clone())),
             session,
             history_id: history.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         }));

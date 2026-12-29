@@ -109,6 +109,12 @@ impl DeckApp {
                             }else{None}
                         }));
                         if let Some((tab,id))=existing {
+                            if let Some(title) = &record.title
+                                && let Some(target) = this.current_space()
+                                    .and_then(|s| s.panes.get(&id)).and_then(PaneItem::chat)
+                            {
+                                target.update(cx, |pane, cx| pane.set_session_title(title.clone(), cx));
+                            }
                             this.activate_pane(&tab,&id,window,cx);
                         } else if record.session.is_some() || chat.read(cx).record().agent == record.agent {
                             // /resume and /clear replace only this leaf. A new

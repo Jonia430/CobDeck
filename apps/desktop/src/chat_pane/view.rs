@@ -12,13 +12,17 @@ use gpui_kit::{AnyElement, ClipboardItem, Render, div, px, relative};
 impl ChatPane {
     fn header(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let picker=h_flex().gap_1().child(agent_icon(&self.record.agent).small()).child(Label::new(self.title()).text_sm());
+        let topic: SharedString = self.topic().into();
+        let heading = h_flex().min_w_0().max_w(relative(0.6)).gap_1()
+            .child(agent_icon(&self.record.agent).small())
+            .child(Label::new(topic.clone()).text_sm().min_w_0()
+                .whitespace_nowrap().overflow_hidden().text_ellipsis());
         let grip=attach_pane_drag(div().id(("chat-drag",cx.entity().entity_id())).h_full().flex_1().min_w_0()
             .flex().items_center().overflow_hidden()
-            .child(Icon::new(IconName::GripVertical).xsmall().text_color(muted)),self.drag.clone(),self.title());
+            .child(Icon::new(IconName::GripVertical).xsmall().text_color(muted)),self.drag.clone(),topic);
         h_flex().h(px(36.)).gap_1().px_2().items_center().flex_shrink_0().border_b_1()
             .border_color(cx.theme().border)
-            .child(div().min_w_0().overflow_hidden().child(picker))
+            .child(heading)
             .child(grip)
             .child(
                 Button::new("chat-split")
@@ -266,8 +270,15 @@ impl ChatPane {
         let last=ix+1==self.turns.len();
         let pending=last && self.running();
         let mut row=v_flex().w_full().gap_2().py_2().flex_shrink_0()
-            .child(h_flex().w_full().justify_end().child(
-                div().max_w(relative(0.88)).rounded_lg().px_3().py_2().bg(cx.theme().muted)
+            .child(h_flex().w_full().justify_end().items_end().gap_1()
+                .child(Button::new(("chat-copy-prompt", ix)).xsmall().ghost().icon(IconName::Copy)
+                    .tooltip(tr("复制消息")).disabled(turn.prompt.is_empty())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(turn) = this.turns.get(ix) {
+                            cx.write_to_clipboard(ClipboardItem::new_string(turn.prompt.clone()));
+                        }
+                    })))
+                .child(div().min_w_0().max_w(relative(0.88)).rounded_lg().px_3().py_2().bg(cx.theme().muted)
                 .child(Label::new(turn.prompt.clone()).id(("chat-prompt",ix)).text_sm().whitespace_normal().selectable(true))));
         if let Some(activity)=turn.activities.last() {
             row=row.child(h_flex().gap_1().items_center()
