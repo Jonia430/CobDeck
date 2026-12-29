@@ -47,6 +47,9 @@ _version: 2
 "尝试升级":
   en: "Try upgrade"
   zh-CN: "尝试升级"
+"重新上传 Server 到 {host}":
+  en: "Re-upload Server to {host}"
+  zh-CN: "重新上传 Server 到 {host}"
 "重新上传 Server":
   en: "Re-upload Server"
   zh-CN: "重新上传 Server"

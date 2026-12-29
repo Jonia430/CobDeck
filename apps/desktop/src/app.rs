@@ -26296,16 +26296,14 @@ fn connection_card(app: WeakEntity<DeckApp>, rows: Vec<(String, String)>) -> Set
             let app = app.clone();
             Some(
                 Button::new("reinstall-server")
+                    .ghost()
                     .small()
-                    .label(if this.reinstalling_server {
+                    .icon(IconName::Upload)
+                    .tooltip(if this.reinstalling_server {
                         tr("正在上传 Server…")
                     } else {
-                        tr("重新上传 Server")
+                        tr_args("重新上传 Server 到 {host}", &[("host", remote.label())])
                     })
-                    .tooltip(tr_args(
-                        "校验后覆盖 {host} 上当前版本的 Server，不重启运行中的服务",
-                        &[("host", remote.label())],
-                    ))
                     .disabled(this.reinstalling_server || this.upgrading_server || !remote.control.is_connected_now())
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |this, cx| {

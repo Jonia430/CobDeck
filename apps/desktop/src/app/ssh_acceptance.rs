@@ -14,6 +14,41 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Opt in only on a host where deploying the current desktop Server is intended.
+#[test]
+#[ignore = "uses an existing SSH profile and deploys the real Server"]
+fn saved_ssh_server_upgrade() -> anyhow::Result<()> {
+    use crate::remote_server::{connect_server_client, deployed_version, reinstall_server};
+    let host = std::env::var("COBDECK_REAL_SSH_HOST")?;
+    let user = std::env::var("COBDECK_REAL_SSH_USER")?;
+    let port = std::env::var("COBDECK_REAL_SSH_PORT").unwrap_or_else(|_| "22".into()).parse()?;
+    let saved = crate::connections::saved_login(&user, &host, port)
+        .map_err(anyhow::Error::msg)?
+        .ok_or_else(|| anyhow::anyhow!("SSH profile unavailable"))?;
+    let mut config = DeckApp::config_for_saved_login(&host, port, saved);
+    config.accept_unknown_host_key = false;
+    runtime().block_on(async {
+        let start = crate::remote::connect(config, None).await.map_err(anyhow::Error::msg)?;
+        let control = &start.session.control;
+        let temp = IsolatedHost::create(control).await?;
+        let upload = reinstall_server(control, temp.root()).await;
+        temp.cleanup().await?;
+        upload?;
+        eprintln!("Isolated upload verified");
+        for _ in 0..2 {
+            let client = connect_server_client(control, &start.home).await?;
+            let version = deployed_version(control, &start.home).await?;
+            let health = client.health().await?;
+            eprintln!("Installed {version}, running {}, {}", health.server_version, health.status);
+            assert_eq!(version, cob_brand::VERSION);
+            assert_eq!(health.server_version, version);
+            assert_eq!(health.status, "ok");
+        }
+        control.shutdown().await;
+        Ok(())
+    })
+}
+
 struct Desktop {
     app: Entity<DeckApp>,
     window: AnyWindowHandle,

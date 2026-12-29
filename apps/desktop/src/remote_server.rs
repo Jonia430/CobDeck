@@ -189,19 +189,44 @@ async fn reconnect_after_upgrade(
     Err(last_error.unwrap().into())
 }
 
+// Older daemons cannot hand off their socket. Keep their lock, PTYs and
+// session store untouched. Once created, reuse this root across reconnects
+// and subsequent cooperative upgrades even after the old daemon disappears.
+fn isolated_root(root: &str) -> String {
+    format!("{root}/runtime-v2")
+}
+
+async fn prepare_install(
+    control: &SshControl,
+    home: &str,
+) -> anyhow::Result<cob_server_bootstrap::ServerInstall> {
+    use cob_server_bootstrap::{ServerTransport, shell_quote};
+    let transport = SshServerTransport::new(control);
+    let mut install = ensure_compatible_server(&transport, home, cob_brand::VERSION, |target| {
+        load_server_asset(target).map_err(anyhow::Error::from)
+    })
+    .await?;
+    let root = isolated_root(&install.state_root);
+    let check = format!("if [ -d {} ]; then echo isolated; fi", shell_quote(&root));
+    let output = transport.exec(&check).await?;
+    anyhow::ensure!(
+        output.success,
+        "Server runtime check failed: {}",
+        output.stderr
+    );
+    if output.stdout.trim() == "isolated" {
+        install.state_root = root;
+    }
+    Ok(install)
+}
+
 /// A manual retry must verify the replacement before retiring the live daemon.
 pub(crate) async fn retry_upgrade(remote: &crate::remote::RemoteWindow) -> anyhow::Result<bool> {
     let mut shared = remote.server_connect.lock().await;
     let Some(client) = shared.as_ref().filter(|c| !c.is_closed()) else {
         anyhow::bail!("{}", tr("服务不可用"));
     };
-    let install = ensure_compatible_server(
-        &SshServerTransport::new(&remote.control),
-        &remote.home,
-        cob_brand::VERSION,
-        |target| load_server_asset(target).map_err(anyhow::Error::from),
-    )
-    .await?;
+    let install = prepare_install(&remote.control, &remote.home).await?;
     if !request_upgrade(client).await? {
         return Ok(false);
     }
@@ -216,15 +241,27 @@ pub(crate) async fn connect_server_client(
     home: &str,
 ) -> anyhow::Result<Arc<Client>> {
     let result: anyhow::Result<Arc<Client>> = async {
-        let install = ensure_compatible_server(
-            &SshServerTransport::new(control),
-            home,
-            cob_brand::VERSION,
-            |target| load_server_asset(target).map_err(anyhow::Error::from),
-        )
-        .await?;
+        let mut install = prepare_install(control, home).await?;
         let client =
             ServerFs::handshake_client(control, home, &install, ClientIdentity::default()).await?;
+        let welcome = client.welcome();
+        if upgrade_state(&welcome.server_version, &welcome.capabilities) == UpgradeState::Legacy {
+            let root = cob_server_bootstrap::remote_state_root(home)?;
+            anyhow::ensure!(
+                install.state_root == root,
+                "Unexpected legacy Server in isolated runtime"
+            );
+            drop(client);
+            install.state_root = isolated_root(&root);
+            let next = reconnect_after_upgrade(control, home, &install).await?;
+            anyhow::ensure!(
+                next.welcome().server_version == install.info.server_version,
+                "Isolated Server reports {}, expected {}",
+                next.welcome().server_version,
+                install.info.server_version
+            );
+            return Ok(next);
+        }
         if request_upgrade(&client).await? {
             return reconnect_after_upgrade(control, home, &install).await;
         }

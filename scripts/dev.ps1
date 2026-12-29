@@ -43,6 +43,12 @@ if ($NoBuild) {
     exit 0
 }
 
+# Keep Linux assets in sync without leaking target-specific CC or Ghostty into Cargo.
+if (-not $env:COBDECK_SERVER_ASSETS_DIR) {
+    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'dev-server.ps1') -ProfileName $profileName
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+}
+
 $cargoArgs = @('run', '-p', 'cobdeck', '--bin', 'cobdeck')
 if ($Release) { $cargoArgs += '--release' }
 
