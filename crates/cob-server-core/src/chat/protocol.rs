@@ -610,6 +610,14 @@ impl Protocol {
         let p = &msg["params"];
         if let Some(thread) = p["threadId"].as_str()
             && self.session.as_deref().is_some_and(|s| s != thread) { return Ok(()); }
+        // A late notification from a previous turn can share the current thread.
+        // Item events carry turnId, while turn/completed embeds the turn.
+        if method.starts_with("item/") || method == "turn/completed" {
+            let incoming = p["turnId"].as_str().or_else(|| p["turn"]["id"].as_str());
+            if !self.running || matches!((self.turn.as_deref(), incoming), (Some(active), Some(id)) if active != id) {
+                return Ok(());
+            }
+        }
         match msg["id"].as_u64() {
             Some(1) => {
                 self.write(json!({"method":"initialized","params":{}}));

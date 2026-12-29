@@ -5,7 +5,7 @@ use gpui_kit::base::text::TextView;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _}, h_flex, input::Textarea, label::Label,
-    v_flex,
+    scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{AnyElement, ClipboardItem, Render, div, px, relative};
 
@@ -588,7 +588,7 @@ impl Render for ChatPane {
                 if this.can_chat(){this.external(paths,cx);this.focus(w,cx);}
             }))
             .child(self.header(cx))
-            .child(list)
+            .child(list.vertical_scrollbar(&self.scroll))
             .children(self.approvals.front().map(|a| self.approval(a, cx)))
             .children(self.error.as_ref().map(|error| {
                 div()
@@ -606,8 +606,12 @@ impl Render for ChatPane {
                             .text_color(cx.theme().danger),
                     )
             }))
-            .children(self.notice.as_ref().map(|text|div().mx_3().py_1().child(
-                Label::new(text.clone()).id("chat-notice").selectable(true).text_xs().text_color(muted).whitespace_normal())))
+            .children(self.notice_text().map(|text| {
+                div().debug_selector(|| "chat-notice".into())
+                    .mx_3().mb_2().p_2().flex_shrink_0()
+                    .rounded_md().bg(cx.theme().muted)
+                    .child(Label::new(text).id("chat-notice-text").selectable(true).text_sm().whitespace_normal())
+            }))
             .child(self.composer(cx))
             .child(
                 h_flex()

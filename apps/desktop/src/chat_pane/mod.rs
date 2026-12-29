@@ -25,6 +25,11 @@ use crate::pane_dock::{PaneDragSource, PaneZoomControl};
 use crate::terminal_pane::PaneStatus;
 use crate::{prefs, runtime};
 
+enum Notice {
+    Status,
+    Message(String),
+}
+
 pub(crate) enum ChatPaneEvent {
     Close,
     Changed,
@@ -97,7 +102,7 @@ pub(crate) struct ChatPane {
     suggestions: Vec<cob_server_protocol::CommandInfo>,
     completion: completion::Completion,
     sessions: commands::Sessions,
-    notice: Option<String>,
+    notice: Option<Notice>,
     usage: Option<(u64,u64)>,
     permissions: completion::Permissions,
     ready: bool,
@@ -407,9 +412,13 @@ impl ChatPane {
         }
     }
 
-    pub(crate) fn set_visible(&mut self, visible:bool) {
-        self.visible=visible;
-        if visible {self.unread=false;}
+    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if visible && !self.visible {
+            self.unread = false;
+            self.scroll.scroll_to_bottom();
+            cx.notify();
+        }
+        self.visible = visible;
     }
 
     pub(crate) fn set_git(&mut self, branch:SharedString,cx:&mut Context<Self>) {
@@ -471,6 +480,16 @@ impl ChatPane {
             cx.emit(ChatPaneEvent::Changed);
         }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_transcript(&mut self, cx: &mut Context<Self>) -> ScrollHandle {
+        self.turns = (0..30).map(|index| Turn {
+            prompt: format!("prompt {index}"),
+            ..Default::default()
+        }).collect();
+        cx.notify();
+        self.scroll.clone()
     }
 
     #[cfg(test)]
@@ -542,19 +561,18 @@ impl ChatPane {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running() || self.permissions.pending || !self.can_chat() {
+        if !self.can_chat() || self.processing > 0 {
             return;
         }
-        if self.processing > 0 {
+        let draft = self.input.read(cx).value().to_string();
+        if self.run_builtin(draft.trim(), window, cx) || self.running() || self.permissions.pending {
             return;
         }
-        let draft=self.input.read(cx).value().to_string();
-        if self.run_builtin(draft.trim(),window,cx){return;}
-        self.notice=None;
         let text = self.composed_text(cx);
         if text.trim().is_empty() {
             return;
         }
+        self.notice = None;
         if text.len() > MAX_PROMPT_BYTES {
             self.error = Some(tr("消息长度超过 256 KiB"));
             cx.notify();

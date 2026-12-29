@@ -104,6 +104,35 @@ impl ChatPane {
         }));
     }
 
+    pub(crate) fn notice_text(&self) -> Option<String> {
+        match self.notice.as_ref()? {
+            Notice::Message(text) => Some(text.clone()),
+            Notice::Status => {
+                // The thread and model can arrive after the command was accepted.
+                let state = if !self.approvals.is_empty() {
+                    tr("等待授权")
+                } else if self.stopping {
+                    tr("正在停止…")
+                } else if self.running() {
+                    tr("正在处理…")
+                } else if self.ready {
+                    tr("已连接")
+                } else if self.commands.is_some() {
+                    tr("连接中")
+                } else {
+                    tr("未连接")
+                };
+                let model = self.models.iter()
+                    .find(|m| Some(&m.id) == self.model.as_ref())
+                    .map(|m| m.name.clone())
+                    .or_else(|| self.model.clone())
+                    .unwrap_or_else(|| tr("默认模型"));
+                let id = self.record.session.as_deref().unwrap_or("—");
+                Some(format!("/status  ·  {}  ·  {state}  ·  {model}  ·  ID {id}", self.title()))
+            }
+        }
+    }
+
     pub(super) fn run_builtin(
         &mut self,
         text: &str,
@@ -117,7 +146,7 @@ impl ChatPane {
         if !self.builtins().iter().any(|c| c.name == cmd) {
             return false;
         }
-        if self.running() || self.permissions.pending {
+        if cmd != "/status" && (self.running() || self.permissions.pending) {
             return true;
         }
         let args = text[cmd.len()..].trim();
@@ -137,7 +166,9 @@ impl ChatPane {
             return true;
         }
         self.completion.close();
-        self.error = None;
+        if cmd != "/status" {
+            self.error = None;
+        }
         self.notice = None;
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
         match cmd {
@@ -153,28 +184,17 @@ impl ChatPane {
                 self.permissions.open = true;
             }
             "/status" => {
-                let model = self
-                    .models
-                    .iter()
-                    .find(|m| Some(&m.id) == self.model.as_ref())
-                    .map(|m| m.name.clone())
-                    .or_else(|| self.model.clone())
-                    .unwrap_or_else(|| tr("默认模型"));
-                self.notice = Some(format!(
-                    "{} · {} · {}",
-                    self.title(),
-                    model,
-                    self.record.session.as_deref().unwrap_or("—")
-                ));
+                self.ensure_connected(cx);
+                self.notice = Some(Notice::Status);
             }
             "/usage" => {
-                self.notice = Some(
+                self.notice = Some(Notice::Message(
                     self.usage
                         .map(|(input, output)| {
                             format!("{} · ↑ {input} · ↓ {output} tokens", tr("最近一次用量报告"))
                         })
                         .unwrap_or_else(|| tr("当前会话尚无用量报告")),
-                )
+                ))
             }
             "/compact" if self.ready && !self.turns.is_empty() => {
                 if self.command(ChatInput::Compact, cx) {
@@ -185,9 +205,10 @@ impl ChatPane {
                     });
                     self.busy_since = Some(Instant::now());
                     self.scroll.scroll_to_bottom();
+                    cx.emit(ChatPaneEvent::Changed);
                 }
             }
-            "/compact" => self.notice = Some(tr("请先完成一轮对话")),
+            "/compact" => self.notice = Some(Notice::Message(tr("请先完成一轮对话"))),
             _ => unreachable!(),
         }
         cx.notify();

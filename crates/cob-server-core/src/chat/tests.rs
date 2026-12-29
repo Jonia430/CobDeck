@@ -82,6 +82,23 @@ fn acp_resume_never_silently_loses_history_or_replays_it_as_new_output() {
 }
 
 #[test]
+fn codex_late_events_cannot_append_to_or_finish_a_different_turn() {
+    let mut p = Protocol::new(Driver::Codex, "/work".into(), None);
+    p.receive(&json!({"id":2,"result":{"thread":{"id":"same"}}})).unwrap();
+    p.input(ChatInput::Prompt { text: "go".into() }).unwrap();
+    p.receive(&json!({"method":"turn/started","params":{"threadId":"same","turn":{"id":"new"}}})).unwrap();
+    take(&mut p);
+    p.receive(&json!({"method":"item/agentMessage/delta","params":{"threadId":"same","turnId":"old","delta":"late"}})).unwrap();
+    p.receive(&json!({"method":"turn/completed","params":{"threadId":"same","turn":{"id":"old","status":"failed"}}})).unwrap();
+    p.receive(&json!({"method":"item/completed","params":{"threadId":"same","turnId":"new","item":{"type":"agentMessage","text":"ok"}}})).unwrap();
+    p.receive(&json!({"method":"turn/completed","params":{"threadId":"same","turn":{"id":"new","status":"completed"}}})).unwrap();
+    assert_eq!(take(&mut p).1, vec![
+        Event::Text { text: "ok".into() },
+        Event::Finished { cancelled: false },
+    ]);
+}
+
+#[test]
 fn codex_interrupt_waits_for_turn_id_and_ignores_other_threads() {
     let mut p=Protocol::new(Driver::Codex,"/work".into(),Some("prior".into()));
     p.receive(&json!({"id":1,"result":{}})).unwrap();

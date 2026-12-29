@@ -763,6 +763,10 @@ impl PaneItem {
         }
     }
 
+    fn is_session(&self) -> bool {
+        matches!(self.kind, PaneKind::Terminal(_) | PaneKind::Chat(_))
+    }
+
     fn session_status(&self, cx:&App) -> Option<crate::terminal_pane::PaneStatus> {
         match &self.kind {
             PaneKind::Terminal(pane) => Some(pane.read(cx).status()),
@@ -18234,7 +18238,7 @@ impl DeckApp {
                             space
                                 .panes
                                 .get(pane_id)
-                                .is_some_and(|pane| pane.terminal().is_some())
+                                .is_some_and(PaneItem::is_session)
                         })
                     })
                     .map(|tab| tab.id.clone())
@@ -18254,7 +18258,7 @@ impl DeckApp {
                 space
                     .panes
                     .iter()
-                    .filter(|(_, pane)| pane.terminal().is_some())
+                    .filter(|(_, pane)| pane.is_session())
                     .map(|(id, _)| id.clone())
             })
             .collect();
@@ -18292,7 +18296,7 @@ impl DeckApp {
             for (pane_id, pane) in &space.panes {
                 let shown = ws_id == &active && visible.contains(pane_id);
                 if let Some(chat)=pane.chat(){
-                    chat.update(cx, |chat,_|chat.set_visible(shown));
+                    chat.update(cx, |chat, cx| chat.set_visible(shown, cx));
                 }
                 let Some(terminal) = pane.terminal() else {
                     continue;
@@ -22197,6 +22201,11 @@ mod session_pane_zoom_tests {
         shell.cx.simulate_input("/status");
         shell.cx.simulate_keystrokes("enter");
         draw_settings(&mut shell);
+        shell.cx.update(|_, cx| {
+            let notice = chat.read(cx).notice_text().unwrap();
+            assert!(notice.contains("/status") && notice.contains("Demo"), "{notice}");
+        });
+        assert!(shell.cx.debug_bounds("chat-notice").unwrap().size.height > gpui_kit::px(0.));
         assert!(commands.is_empty());
         shell.cx.simulate_input("/resume");
         shell.cx.simulate_keystrokes("enter");
@@ -22248,6 +22257,36 @@ mod session_pane_zoom_tests {
             let title = &shell.app.read(cx).current_space().unwrap().active_tab().unwrap().title;
             assert_eq!(title.as_str(), crate::i18n::tr("Agent 对话").as_str());
         });
+    }
+
+    #[gpui_kit::test]
+    fn chat_has_status_marks_and_returns_to_latest_turn(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        let (tab, pane, scroll) = shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                let chat = app.new_chat(None, None, window, cx).unwrap();
+                let scroll = chat.update(cx, |chat, cx| chat.mock_transcript(cx));
+                let space = app.current_space().unwrap();
+                let tab = space.active_tab().unwrap().id.clone();
+                let pane = space.active_pane_id().unwrap().to_owned();
+                assert!(app.session_marks.contains_key(&pane));
+                assert!(app.tab_marks.contains_key(&tab));
+                (tab, pane, scroll)
+            })
+        });
+        draw_settings(&mut shell);
+        assert!(scroll.max_offset().y > gpui_kit::px(0.));
+        scroll.set_offset(Default::default());
+        shell.cx.update(|window, cx| shell.app.update(cx, |app, cx| {
+            app.new_chat(None, None, window, cx).unwrap();
+        }));
+        draw_settings(&mut shell);
+        shell.cx.update(|window, cx| shell.app.update(cx, |app, cx| {
+            app.activate_pane(&tab, &pane, window, cx);
+        }));
+        draw_settings(&mut shell);
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
     }
 
     #[gpui_kit::test]
