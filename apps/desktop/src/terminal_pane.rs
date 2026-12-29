@@ -426,7 +426,7 @@ impl TerminalPane {
         )
         .with_font_family(font_family)
         .with_font_size(f32::from(self.font_size))
-        .with_padding(4.0)
+        .with_padding(8.0)
         .with_line_timestamps(self.line_timestamps)
     }
 

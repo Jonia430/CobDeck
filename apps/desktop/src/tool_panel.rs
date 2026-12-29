@@ -34,11 +34,12 @@ use crate::app::{
     RefreshGit, ToolKind,
 };
 use crate::file_ops::{FileClipboard, FileDrag, FileDragGhost, clipboard_path, parent_of};
-use crate::i18n::{tr, tr_args};
+use crate::i18n::tr;
 use crate::prefs::Prefs;
 use crate::app::repository::{Intent, Section};
 use crate::backend::RepoCommand;
 use crate::search_model::{ContentFileRow, SearchMode, SearchQueryOptions};
+use crate::ui::chrome;
 use cob_server_protocol::{ConflictResolution, GitAction, GitIntegrationAction};
 
 mod search;
@@ -1159,6 +1160,7 @@ impl ToolPanel {
         let search = self.owner.clone();
         let collapse = self.owner.clone();
         let refresh = self.owner.clone();
+        let compact = cx.global::<Prefs>().ui_font_size > 17.0;
         let toolbar = h_flex()
             .id("files-workspace-header")
             .w_full()
@@ -1168,10 +1170,19 @@ impl ToolPanel {
             .pl_3()
             .pr_1()
             .gap_1()
+            .when(compact, |row| row.gap_0().pl_1())
+            .when(!compact, |row| {
+                row.child(
+                    Icon::new(IconName::FolderTree)
+                        .small()
+                        .text_color(cx.theme().muted_foreground),
+                )
+            })
             .child(
                 Label::new(data.root_label.clone())
                     .flex_1()
                     .min_w_0()
+                    .ml_1()
                     .text_sm()
                     .font_semibold()
                     .overflow_hidden()
@@ -1307,25 +1318,17 @@ impl ToolPanel {
                     let selected = row_selected_set.contains(&relative_path);
                     let ignored = git.is_ignored(&relative_path);
                     let marker = git.marker(&relative_path, is_dir);
+                    let muted = cx.theme().muted_foreground;
                     let icon = if is_dir {
-                        if row.expanded {
+                        Icon::new(if row.expanded {
                             gpui_kit::assets::IconName::FolderOpen
                         } else {
                             gpui_kit::assets::IconName::Folder
-                        }
-                    } else if has_code_extension(&row.label) {
-                        gpui_kit::assets::IconName::FileCode
+                        })
+                        .small()
+                        .text_color(cx.global::<Prefs>().theme_package().icon_color(cx.theme()))
                     } else {
-                        gpui_kit::assets::IconName::FileText
-                    };
-                    let muted = cx.theme().muted_foreground;
-                    let icon_color = cx.global::<Prefs>().theme_package().icon_color(cx.theme());
-                    let color = if ignored {
-                        muted
-                    } else if is_dir {
-                        icon_color
-                    } else {
-                        muted
+                        chrome::file_icon(&row.label, cx)
                     };
                     let text_color = if ignored {
                         muted
@@ -1336,7 +1339,7 @@ impl ToolPanel {
                         Some('A' | 'U') => cx.theme().success,
                         Some('D' | '!') => cx.theme().danger,
                         Some('M' | 'T') => cx.theme().warning,
-                        Some('R' | 'C') => cx.theme().accent,
+                        Some('R' | 'C') => cx.theme().info,
                         _ => muted,
                     };
                     let drag_paths = if selected && row_selected_paths.len() > 1 {
@@ -1366,13 +1369,13 @@ impl ToolPanel {
                             .selected(selected)
                             .w_full()
                             .h(px(26.0))
-                            .pl(px(10.0 + row.depth as f32 * 14.0))
+                            .pl(px(12.0 + row.depth as f32 * 16.0))
                             .child(
                                 h_flex()
                                     .w_full()
                                     .gap_2()
                                     .items_center()
-                                    .child(Icon::new(icon).xsmall().text_color(color))
+                                    .child(icon.when(ignored, |icon| icon.text_color(muted)))
                                     .child(
                                         Label::new(row.label.clone())
                                             .flex_1()
@@ -1607,7 +1610,7 @@ impl ToolPanel {
         let collapsed_dirs = &self.git_collapsed_dirs;
         let view_mode = self.git_view_mode;
 
-        let rows = |files: &[&GitToolFile], section_staged: bool| {
+        let rows = |files: &[&GitToolFile], section_staged: bool, cx: &App| {
             let section_key = if section_staged { "staged" } else { "changes" };
             build_git_rows(files, section_staged, collapsed_dirs, view_mode)
                 .into_iter()
@@ -1807,11 +1810,7 @@ impl ToolPanel {
                                                 .text_xs()
                                                 .text_color(color),
                                         )
-                                        .child(
-                                            Icon::new(gpui_kit::assets::IconName::FileText)
-                                                .xsmall()
-                                                .text_color(muted),
-                                        )
+                                        .child(chrome::file_icon(&path, cx))
                                         .child(name_label)
                                         .child(git_action_button(
                                             stage_id,
@@ -2036,14 +2035,6 @@ impl ToolPanel {
                             .text_color(warning)
                     }))
                     .child(div().flex_1())
-                    .child(
-                        Label::new(tr_args(
-                            "更改 ({count})",
-                            &[("count", data.files.len().to_string())],
-                        ))
-                        .text_xs()
-                        .text_color(muted),
-                    )
                     .child({
                         let (icon, tooltip, next_mode) = match view_mode {
                             GitViewMode::Tree => (
@@ -2152,7 +2143,7 @@ impl ToolPanel {
                             staged.len(),
                             true,
                             self.git_staged_collapsed,
-                            rows(&staged, true),
+                            rows(&staged, true, cx),
                             cx,
                         )
                     }))
@@ -2162,13 +2153,18 @@ impl ToolPanel {
                             changes.len(),
                             false,
                             self.git_changes_collapsed,
-                            rows(&changes, false),
+                            rows(&changes, false, cx),
                             cx,
                         )
                     }))
                     .children((data.repo && !has_files && data.error.is_none()).then(|| {
                         Empty::new().header(
                             EmptyHeader::new()
+                                .media(chrome::empty_icon(
+                                    gpui_kit::assets::IconName::CircleCheck,
+                                    success,
+                                    cx,
+                                ))
                                 .title(EmptyTitle::new().child(tr("工作区没有更改")))
                                 .description(
                                     EmptyDescription::new()
@@ -2284,31 +2280,6 @@ impl Render for ToolPanel {
             ToolKind::Git => self.git_panel(cx),
         }
     }
-}
-
-fn has_code_extension(name: &str) -> bool {
-    matches!(
-        name.rsplit_once('.').map(|(_, extension)| extension),
-        Some(
-            "rs" | "toml"
-                | "json"
-                | "md"
-                | "ts"
-                | "tsx"
-                | "js"
-                | "jsx"
-                | "css"
-                | "html"
-                | "py"
-                | "go"
-                | "c"
-                | "h"
-                | "cpp"
-                | "hpp"
-                | "sh"
-                | "ps1"
-        )
-    )
 }
 
 #[cfg(test)]

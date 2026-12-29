@@ -94,6 +94,7 @@ fn diff_file_header(document: &DiffFile, _window: &mut Window, cx: &mut App) -> 
     let path = crate::ui::copy_path::copy_path_control(
         diff_file_path_id(document.path()),
         document.path().clone(),
+        None,
         Label::new(name)
             .font_medium()
             .min_w_0()

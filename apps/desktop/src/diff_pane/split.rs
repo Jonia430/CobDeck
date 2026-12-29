@@ -703,6 +703,7 @@ impl SplitView {
         let label = crate::ui::copy_path::copy_path_control(
             ("diff-split-path", i),
             path,
+            None,
             Label::new(label)
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)

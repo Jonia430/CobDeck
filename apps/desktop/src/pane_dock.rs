@@ -29,6 +29,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _, h_flex,
     label::Label,
     tab::{Tab, TabBar},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::*;
@@ -42,9 +43,10 @@ use crate::app::DeckApp;
 use crate::diff_pane::DiffPane;
 use crate::editor::EditorPane;
 use crate::file_ops::FileDrag;
-use crate::i18n::{tr, tr_args};
+use crate::i18n::tr;
 use crate::prefs::{Prefs, TerminalTitleButton};
 use crate::terminal_pane::TerminalPane;
+use crate::ui::chrome::title_button_tooltip;
 
 #[derive(Clone)]
 pub(crate) enum PaneDockContent {
@@ -725,6 +727,14 @@ fn pane_group_title_bar(group: &TabGroupContext, window: &mut Window, cx: &mut A
         .position(|index| *index == active_index)
         .unwrap_or(0);
     let single_visible = visible.len() == 1;
+    // A TabBar scrolls even a single tab. Use its actual viewport after
+    // the optional toolbar buttons, so a title can ellipsize in a split.
+    let scroll =
+        window.use_keyed_state(("pane-title-scroll", group.node().as_u64()), cx, |_, _| {
+            gpui_kit::ScrollHandle::new()
+        });
+    let scroll = scroll.read(cx).clone();
+    let available = scroll.bounds().size.width;
     let tabs = visible
         .into_iter()
         .filter_map(|index| {
@@ -733,7 +743,7 @@ fn pane_group_title_bar(group: &TabGroupContext, window: &mut Window, cx: &mut A
             let title = handle.title(window, cx);
             let tab = Tab::new()
                 .selected(index == active_index)
-                .when(single_visible, |tab| tab.flex_1())
+                .when(single_visible, |tab| tab.flex_1().min_w_0().max_w_full())
                 .child(title)
                 .on_click({
                     let group = group.clone();
@@ -778,18 +788,22 @@ fn pane_group_title_bar(group: &TabGroupContext, window: &mut Window, cx: &mut A
 
     h_flex()
         .id("cobdeck-pane-title-bar")
-        .h(px(27.0))
+        .h(px(32.0))
         .flex_shrink_0()
         .items_center()
-        .bg(cx.theme().tab_bar)
+        .bg(cx.theme().background)
         .border_b_1()
-        .border_color(cx.theme().border)
+        .border_color(cx.theme().border.opacity(0.65))
         .child(
             TabBar::new(SharedString::from(format!(
                 "cobdeck-pane-tabs-{}",
                 group.node().as_u64()
             )))
             .underline()
+            .track_scroll(&scroll)
+            .when(single_visible && available > px(0.0), |bar| {
+                bar.max_width(available)
+            })
             .h_full()
             .flex_1()
             .min_w_0()
@@ -799,12 +813,15 @@ fn pane_group_title_bar(group: &TabGroupContext, window: &mut Window, cx: &mut A
             .suffix(
                 h_flex()
                     .flex_shrink_0()
-                    .gap_1()
-                    .children(
-                        buttons
-                            .into_iter()
-                            .map(|button| button.ghost().xsmall().tab_stop(false)),
-                    )
+                    .gap(px(3.0))
+                    .pr(px(4.0))
+                    .children(buttons.into_iter().map(|button| {
+                        button
+                            .ghost()
+                            .xsmall()
+                            .tab_stop(false)
+                            .text_color(cx.theme().muted_foreground)
+                    }))
                     .child(menu_button),
             ),
         )
@@ -933,18 +950,6 @@ fn title_button_supported(button: TerminalTitleButton, is_terminal: bool, deferr
     }
 }
 
-/// Append the configured shortcut to a title-bar tooltip, matching the
-/// command palette's `label（shortcut）` convention.
-fn title_button_tooltip(label: String, shortcut: Option<&str>) -> String {
-    match shortcut.map(str::trim).filter(|chord| !chord.is_empty()) {
-        Some(chord) => tr_args(
-            "{label}（{shortcut}）",
-            &[("label", label), ("shortcut", chord.to_string())],
-        ),
-        None => label,
-    }
-}
-
 impl PaneDockContent {
     fn observe(&self, cx: &mut Context<DockPanePanel>) -> Option<Subscription> {
         match self {
@@ -995,8 +1000,15 @@ impl Panel for DockPanePanel {
         Some(self.display_title(cx))
     }
 
-    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn title(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self.display_title(cx);
+        let full_title = title.clone();
+        // A dock group can be selected in every split at once. Only the
+        // terminal receiving keystrokes gets the coloured marker.
+        let focused = self
+            .content
+            .terminal()
+            .is_some_and(|pane| pane.read(cx).focus_handle(cx).is_focused(window));
         let menu_actions = PaneMenuActions::new(self, cx);
         let click_actions = menu_actions.clone();
         let drag_title = title.clone();
@@ -1007,14 +1019,40 @@ impl Panel for DockPanePanel {
                 preferred_placement: Rc::new(Cell::new(None)),
             })
         });
-        div()
+        h_flex()
             .w_full()
-            .pl(px(5.0))
+            .min_w_0()
+            .overflow_hidden()
+            .pl_2()
+            .gap_2()
             .id(SharedString::from(format!(
                 "dock-pane-title-{}",
                 self.pane_id
             )))
-            .child(Label::new(title).text_xs())
+            .tooltip(move |window, cx| Tooltip::new(full_title.clone()).build(window, cx))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(3.0))
+                    .h(px(14.0))
+                    .rounded(cx.theme().radius)
+                    .bg(if focused {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().border
+                    }),
+            )
+            .child(
+                Label::new(title)
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(if focused {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    }),
+            )
             .when_some(drag, move |this, drag| {
                 this.on_drag(drag, move |_, cursor_offset, _, cx| {
                     cx.stop_propagation();
@@ -1044,7 +1082,7 @@ impl Panel for DockPanePanel {
     }
     fn title_style(&self, cx: &App) -> Option<TitleStyle> {
         Some(TitleStyle {
-            background: cx.theme().tab_bar,
+            background: cx.theme().background,
             foreground: cx.theme().foreground,
         })
     }

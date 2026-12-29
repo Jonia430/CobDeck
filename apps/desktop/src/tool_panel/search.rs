@@ -476,31 +476,21 @@ impl ToolPanel {
                                     .text_ellipsis()
                                     .child(styled)
                             };
-                            container
-                                .child(
-                                    Icon::new(if has_code_extension(&hit.name) {
-                                        IconName::FileCode
-                                    } else {
-                                        IconName::FileText
-                                    })
-                                    .small()
-                                    .text_color(muted),
-                                )
-                                .child(
-                                    v_flex()
-                                        .pl_1()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            part(
-                                                &hit.name,
-                                                hit.path.len().saturating_sub(hit.name.len()),
-                                            )
-                                            .text_sm()
-                                            .font_semibold(),
+                            container.child(chrome::file_icon(&hit.name, cx)).child(
+                                v_flex()
+                                    .pl_1()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        part(
+                                            &hit.name,
+                                            hit.path.len().saturating_sub(hit.name.len()),
                                         )
-                                        .child(part(folder, 0).text_xs().text_color(muted)),
-                                )
+                                        .text_sm()
+                                        .font_semibold(),
+                                    )
+                                    .child(part(folder, 0).text_xs().text_color(muted)),
+                            )
                         }
                         Row::Group(i) => {
                             let file = &data.files[i];

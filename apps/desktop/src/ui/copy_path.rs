@@ -19,10 +19,12 @@ use crate::i18n::tr;
 pub(crate) fn copy_path_control(
     id: impl Into<ElementId>,
     path: impl Into<SharedString>,
+    detail: Option<SharedString>,
     label: Label,
     cx: &App,
 ) -> ObservedElement<Stateful<Div>> {
     let copied: SharedString = path.into();
+    let full_path = copied.clone();
     let hover = cx.theme().muted;
     div()
         .id(id)
@@ -30,7 +32,13 @@ pub(crate) fn copy_path_control(
         .rounded(cx.theme().radius)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .tooltip(move |window, cx| Tooltip::new(tr("复制路径")).build(window, cx))
+        .tooltip(move |window, cx| {
+            let tooltip = match &detail {
+                Some(detail) => format!("{}\n{full_path}\n{detail}", tr("复制路径")),
+                None => format!("{}\n{full_path}", tr("复制路径")),
+            };
+            Tooltip::new(tooltip).build(window, cx)
+        })
         .on_click(move |_, window, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()));
             window.push_notification(Notification::success(tr("已复制路径")), cx);

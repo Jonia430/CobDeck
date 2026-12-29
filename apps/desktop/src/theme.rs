@@ -26,7 +26,7 @@ use serde::Deserialize;
 include!(concat!(env!("OUT_DIR"), "/themes_generated.rs"));
 
 /// The theme a fresh install opens with. It must be one of the built-ins.
-pub const DEFAULT_THEME_ID: &str = "dawn";
+pub const DEFAULT_THEME_ID: &str = "tide";
 
 /// Parsed built-in packages, ordered by their data's `order` field.
 static CATALOG: LazyLock<Vec<ThemePackage>> = LazyLock::new(|| {
@@ -197,6 +197,21 @@ impl ThemePackage {
     /// grid paints one; the package authors it as part of the terminal half.
     pub fn selection(&self) -> u32 {
         self.terminal.selection
+    }
+
+    /// Sample the actual terminal colours without installing the package or
+    /// parsing any of the JSON strings while the picker is open.
+    pub fn terminal_sample(&self) -> [Hsla; 6] {
+        let colors = self.terminal;
+        [
+            colors.background,
+            colors.cursor,
+            colors.ansi[1],
+            colors.ansi[3],
+            colors.ansi[2],
+            colors.ansi[4],
+        ]
+        .map(|hex| gpui_kit::rgb(hex).into())
     }
 
     /// The colour of FILES tree icons. Falls back to the theme's `primary`
@@ -510,6 +525,37 @@ mod tests {
                 "theme {}: primary button text contrast too low",
                 theme.id
             );
+        }
+    }
+
+    #[test]
+    fn tide_and_sea_salt_keep_code_and_terminal_text_legible() {
+        for id in ["tide", "sea-salt"] {
+            let theme = get(id).unwrap();
+            let terminal = &theme.terminal;
+            assert!(contrast(terminal.foreground, terminal.background) >= 7.0);
+            assert!(contrast(terminal.dim_foreground, terminal.background) >= 4.5);
+            assert!(contrast(terminal.foreground, terminal.selection) >= 4.5);
+            // PowerShell and other CLIs use ANSI white for arguments, even
+            // on a light background. Preserve ANSI black as a dark fill.
+            for (index, &color) in terminal.ansi.iter().enumerate().skip(1) {
+                assert!(
+                    contrast(color, terminal.background) >= 4.5,
+                    "{id} ANSI {index} is hard to read on the terminal background"
+                );
+            }
+            let rgb = |color: Hsla| u32::from(color.to_rgb()) >> 8;
+            let editor = theme.chrome.highlight.as_ref().expect("syntax palette");
+            let active_line = rgb(editor.editor_active_line.unwrap());
+            for token in [
+                "comment", "keyword", "string", "function", "type", "number", "variable",
+            ] {
+                let color = rgb(editor.syntax.style(token).unwrap().color.unwrap());
+                assert!(
+                    contrast(color, active_line) >= 4.5,
+                    "{id} {token} is hard to read on the current line"
+                );
+            }
         }
     }
 

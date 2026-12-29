@@ -45,7 +45,7 @@ Local sessions run over PTY and remote sessions connect directly over SSH. Files
 - **Multiple SSH connections**: native SSH / SFTP with multi-host windows for several remote Linux hosts at once. Local and remote windows are strictly separated, known_hosts is verified, and credentials are encrypted with DPAPI.
 - **File editing and preview** — The editor supports syntax highlighting, autosave, find and replace, and Markdown preview (`Ctrl+Shift+V`).
 - **Side-by-side Git diffs** — Open a text file under Changes to edit the working copy on the right. Click a fold to reveal unchanged lines. After saving, use `+` to stage a hunk or `−` to discard it with confirmation. In the staged view, `−` unstages the hunk. The Commit dropdown includes fetch, fast-forward pull, push, stashes, and worktrees.
-- **Appearance**: Dusk by default, 12 built-in themes, Windows glass / Acrylic, and English/Chinese UI.
+- **Appearance** — New installations use Tide. Existing installations keep their selected theme. Open Settings → Appearance → Theme to preview the terminal colors of all 14 themes, including the light Sea Salt theme. The interface supports English and Chinese. [View screenshots](design/tide/README.md)
 
 ## Terminal model
 

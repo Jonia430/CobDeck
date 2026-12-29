@@ -110,6 +110,7 @@ use crate::tool_panel::{
 use crate::ui::agent_icon::{
     agent_icon as agent_identity_icon, session_icon as session_identity_icon,
 };
+use crate::ui::chrome::{self, title_button_tooltip};
 use crate::ui::motion::{StatusMotion, software_renderer, status_motion_permitted};
 use crate::ui::password_toggle::PasswordToggle;
 use crate::ui::status::{self, Flags, Indicator, StatusTone};
@@ -406,6 +407,11 @@ fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
         Cmd::ConnectSsh => (tr("连接 SSH…"), String::new()),
         Cmd::Refresh => (tr("刷新文件树与 Git 状态"), shortcut),
     }
+}
+
+fn command_tooltip(cmd: Cmd, cx: &App) -> String {
+    let (label, shortcut) = command_text(cmd, cx.global::<Prefs>());
+    title_button_tooltip(label, Some(&shortcut))
 }
 
 fn app_shortcut_command(action: &str) -> Option<Cmd> {
@@ -1007,6 +1013,16 @@ struct TabDrag {
     tab_id: String,
     source_index: usize,
     title: SharedString,
+}
+
+/// A preview can change files without changing its tab id. Other tabs can
+/// change focused panes without needing to scroll the strip.
+#[derive(PartialEq)]
+struct TabStripView {
+    dock_key: String,
+    preview_pane: Option<String>,
+    index: usize,
+    width: gpui_kit::Pixels,
 }
 
 /// Where a dragged top-level tab would land inside the visible pane area.
@@ -1702,10 +1718,19 @@ fn next_numbered_title<'a>(titles: impl Iterator<Item = &'a str>) -> String {
 }
 
 fn is_shell_session_title(title: &str) -> bool {
+    // Windows shells may publish the full executable path after a command.
+    // Keep the pane's readable title instead of a clipped System32 path.
+    let lower = title.to_ascii_lowercase();
+    let name = if lower.ends_with(".exe") {
+        lower.rsplit(['/', '\\']).next().unwrap_or(&lower)
+    } else {
+        &lower
+    };
     matches!(
-        title.to_ascii_lowercase().as_str(),
+        name,
         "windows powershell"
             | "powershell"
+            | "powershell.exe"
             | "powershell 7"
             | "pwsh"
             | "pwsh.exe"
@@ -1854,6 +1879,14 @@ mod sidebar_session_tests {
             sidebar_session_label(None, Some("PowerShell"), "pwsh.exe"),
             "pwsh.exe"
         );
+        assert_eq!(
+            sidebar_session_label(
+                None,
+                Some(r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"),
+                "Windows PowerShell",
+            ),
+            "Windows PowerShell"
+        );
     }
 
     #[test]
@@ -1919,7 +1952,8 @@ impl Render for ResizeDragGhost {
 #[derive(Clone)]
 struct SidebarSections {
     workspace_rows: Vec<SidebarRow>,
-    session_rows: Vec<SessionSidebarItem>,
+    sessions: SessionSidebarList,
+    width: f32,
     workspace_ratio: f32,
     collapsed: bool,
     sessions_show_all: bool,
@@ -1928,12 +1962,20 @@ struct SidebarSections {
     app: WeakEntity<DeckApp>,
 }
 
+#[derive(Clone, Default)]
+struct SessionSidebarList {
+    rows: Vec<SessionSidebarItem>,
+    /// The visibility command always targets the active workspace, even
+    /// when the list includes sessions from the entire host.
+    hidden_here: bool,
+}
+
 #[derive(Clone)]
 struct SessionSidebarItem {
     item: SidebarMenuItem,
     status_lamp: Option<SidebarStatusLamp>,
-    workspace_id: Option<String>,
-    pane_id: Option<String>,
+    workspace_id: String,
+    pane_id: String,
     collapsed: bool,
     drag: Option<SidebarRowDrag>,
     target: Option<SidebarRowTarget>,
@@ -1952,22 +1994,8 @@ impl SessionSidebarItem {
         Self {
             item,
             status_lamp: indicator.map(|indicator| SidebarStatusLamp { indicator, mark }),
-            workspace_id: Some(workspace_id),
-            pane_id: Some(pane_id),
-            collapsed: false,
-            drag: None,
-            target: None,
-            preview: SidebarRowPreview::default(),
-            drag_app: None,
-        }
-    }
-
-    fn placeholder(item: SidebarMenuItem) -> Self {
-        Self {
-            item,
-            status_lamp: None,
-            workspace_id: None,
-            pane_id: None,
+            workspace_id,
+            pane_id,
             collapsed: false,
             drag: None,
             target: None,
@@ -1990,11 +2018,8 @@ impl SessionSidebarItem {
         self
     }
 
-    fn key(&self) -> Option<SessionKey> {
-        Some(SessionKey::new(
-            self.workspace_id.as_deref()?,
-            self.pane_id.as_deref()?,
-        ))
+    fn key(&self) -> SessionKey {
+        SessionKey::new(&self.workspace_id, &self.pane_id)
     }
 
     fn priority_rank(&self) -> u8 {
@@ -2139,7 +2164,7 @@ impl SidebarItem for SidebarSections {
         let workspace_menu = v_flex()
             .id("v1-sidebar-workspaces")
             .w_full()
-            .gap_2()
+            .gap_1()
             .children(
                 self.workspace_rows
                     .into_iter()
@@ -2156,17 +2181,20 @@ impl SidebarItem for SidebarSections {
                     }),
             )
             .into_any_element();
+        let empty = (self.sessions.rows.is_empty() && !collapsed)
+            .then(|| session_empty_state(self.sessions.hidden_here, self.app.clone(), cx));
+        let compact_sort = self.width < cx.global::<Prefs>().ui_font_size * 14.0;
         let session_group = SidebarGroup::<SessionSidebarItem>::new(tr("会话"))
             .collapsed(collapsed)
             .suffix(move |_, _| {
                 session_sort_button(
                     "v1-session-sort",
                     session_sort_mode,
-                    false,
+                    compact_sort,
                     sort_weak.clone(),
                 )
             })
-            .children(self.session_rows)
+            .children(self.sessions.rows)
             .render("v1-sidebar-sessions", window, cx)
             .into_any_element();
         // The kit `Sidebar` renders its content through an intrinsic-height
@@ -2175,7 +2203,7 @@ impl SidebarItem for SidebarSections {
         // divider can only travel to the initial content height.
         let available_section_height = (window.viewport_size().height.as_f32()
             - TITLEBAR_HEIGHT
-            - TAB_STRIP_HEIGHT
+            - tab_strip_height(cx)
             - SIDEBAR_SECTION_PADDING)
             .max(1.0);
         let icon_rail_overhead = if collapsed {
@@ -2319,12 +2347,49 @@ impl SidebarItem for SidebarSections {
                                                     )),
                                             )
                                         })
-                                        .child(session_group),
+                                        .child(session_group)
+                                        .children(empty),
                                 ),
                         ),
                     ),
             )
     }
+}
+
+fn session_empty_state(hidden_here: bool, app: WeakEntity<DeckApp>, cx: &App) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    v_flex()
+        .w_full()
+        .py_5()
+        .items_center()
+        .gap_1()
+        .child(chrome::empty_icon(IconName::Bot, muted, cx))
+        .child(
+            Label::new(if hidden_here {
+                tr("暂无 Agent 会话")
+            } else {
+                tr("暂无会话")
+            })
+            .text_xs()
+            .text_color(muted),
+        )
+        .when(hidden_here, |this| {
+            this.child(
+                Button::new("v1-show-terminals")
+                    .ghost()
+                    .small()
+                    .icon(IconName::SquareTerminal)
+                    .label(tr("显示终端"))
+                    .text_color(cx.theme().primary)
+                    .on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |app, cx| {
+                            let id = app.active_ws.clone();
+                            app.toggle_workspace_terminals(&id, cx);
+                        });
+                    }),
+            )
+        })
+        .into_any_element()
 }
 
 fn session_sort_button(
@@ -2372,7 +2437,8 @@ fn session_sort_button(
 fn workspace_sidebar_header(
     collapsed: bool,
     app: WeakEntity<DeckApp>,
-    muted: Hsla,
+    workspace_count: Option<usize>,
+    cx: &App,
 ) -> impl IntoElement {
     let header_inset = if collapsed {
         SIDEBAR_HEADER_INSET_COLLAPSED
@@ -2382,9 +2448,9 @@ fn workspace_sidebar_header(
     // The collapsed kit inserts an 8px gap below the header. Shorten the
     // layout band by that amount so the list starts on the same Y as expanded.
     let header_band_height = if collapsed {
-        TAB_STRIP_HEIGHT - SIDEBAR_ICON_RAIL_GAP
+        tab_strip_height(cx) - SIDEBAR_ICON_RAIL_GAP
     } else {
-        TAB_STRIP_HEIGHT
+        tab_strip_height(cx)
     };
     // `w_full` because the slot is a flex row: without it the wrapper shrinks
     // to the label and the header's `justify_between` has no edge to reach.
@@ -2413,14 +2479,23 @@ fn workspace_sidebar_header(
                         .items_center()
                         .when(collapsed, |header| header.justify_center())
                         .when(!collapsed, |header| {
-                            header
-                                .justify_between()
-                                .child(Label::new(tr("工作区")).text_xs().text_color(muted))
+                            header.justify_between().child(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .child(
+                                        Label::new(tr("工作区"))
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(cx.theme().sidebar_foreground),
+                                    )
+                                    .children(workspace_count.map(|n| chrome::count(n, cx))),
+                            )
                         })
                         .child(
                             Button::new("v1-add-workspace")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Plus)
                                 .tooltip(tr("新建工作区 / 分组，或连接 SSH"))
                                 .dropdown_menu(move |menu, _window, _cx| {
@@ -2454,8 +2529,16 @@ fn style_workspace_sidebar_item(
     item: SidebarMenuItem,
     collapsed: bool,
     active: bool,
+    cx: &App,
 ) -> SidebarMenuItem {
-    let item = item.icon(Icon::new(workspace_sidebar_icon(active)).xsmall());
+    let icon = Icon::new(workspace_sidebar_icon(active))
+        .small()
+        .text_color(if active {
+            cx.theme().primary
+        } else {
+            cx.theme().muted_foreground
+        });
+    let item = item.icon(icon);
     if collapsed {
         // The kit's text branch fixes its row at h_7. Give the icon branch the
         // same fixed height so switching labels for icons cannot move the row.
@@ -3260,12 +3343,14 @@ mod tool_dock_animation_tests {
     }
 }
 
-/// The center folder-tab strip's content height: the bar's 4px top padding plus
-/// a 32px folder tab. The workspace header and the right dock header share that
-/// band, so their bottom edge lands on the tab bar's border and their content
-/// centers on the same line as a tab's.
-const TITLEBAR_HEIGHT: f32 = 34.0;
+const TITLEBAR_HEIGHT: f32 = 42.0;
 const TAB_STRIP_HEIGHT: f32 = 36.0;
+
+/// The kit's medium folder tab is 2rem with a 0.25rem top inset. Keep
+/// the workspace and tool headers on its baseline at every interface size.
+fn tab_strip_height(cx: &App) -> f32 {
+    (cx.theme().font_size.as_f32() * 2.25).max(TAB_STRIP_HEIGHT)
+}
 /// Top and bottom padding around the sidebar's virtualized content.
 const SIDEBAR_SECTION_PADDING: f32 = 24.0;
 /// A hovered folder tab paints 28px inside the strip, not the tab's full 32px:
@@ -3285,10 +3370,6 @@ const SIDEBAR_ICON_RAIL_PADDING: f32 = 8.0;
 const SIDEBAR_ICON_RAIL_GAP: f32 = 8.0;
 /// Height of a `SidebarGroup` header in gpui-kit (`h_8`).
 const SIDEBAR_GROUP_HEADER_HEIGHT: f32 = 32.0;
-/// The dock header draws its own 1px bottom border, and a fixed height keeps the
-/// border inside the box (the tab bar's wrapper adds its border on top of the
-/// strip), so it is one pixel taller to end on the same line.
-const TOOL_HEADER_HEIGHT: f32 = TAB_STRIP_HEIGHT + 1.0;
 const GIT_LOG_LIMIT: usize = 50;
 /// Refresh the session actor's 2s drag-hold timeout well before it expires.
 const PTY_DRAG_HOLD_REFRESH: Duration = Duration::from_millis(500);
@@ -3434,6 +3515,8 @@ struct GitFileRow {
 struct GitInfo {
     repo: bool,
     branch: SharedString,
+    /// Count paths before a partially staged file expands into two rows.
+    changed_files: usize,
     upstream: Option<String>,
     operation: String,
     ahead: u32,
@@ -3452,6 +3535,7 @@ impl Default for GitInfo {
         Self {
             repo: false,
             branch: "—".into(),
+            changed_files: 0,
             upstream: None,
             operation: String::new(),
             ahead: 0,
@@ -3472,6 +3556,7 @@ impl GitInfo {
     fn from_status(status: GitStatus, commits: Vec<GitCommit>) -> Self {
         Self {
             repo: true,
+            changed_files: status.files.len(),
             upstream: status.upstream.clone(),
             operation: status.operation.label().into(),
             branch: if status.branch.is_empty() {
@@ -3773,6 +3858,7 @@ mod server_git_tests {
         assert_eq!(info.commits[0].hash, "bbb");
         assert_eq!(info.commits[0].subject, "second");
         assert_eq!(info.commits[1].hash, "aaa");
+        assert_eq!(info.changed_files, 3);
         assert_eq!(info.files.len(), 4);
         assert_eq!(info.files[0].path, "src/staged.rs");
         assert_eq!(info.files[0].staged, true);
@@ -6545,6 +6631,8 @@ pub struct DeckApp {
     tab_layout_drop: Option<TabLayoutDropPreview>,
     /// Live drop target while a pane is dragged over the top-level tab strip.
     pane_tab_drop: Option<PaneTabDropPreview>,
+    tab_scroll: gpui_kit::ScrollHandle,
+    last_tab_view: Option<TabStripView>,
     sidebar_width: f32,
     search_generation: u64,
     /// Cooperative cancellation for the running local walk.
@@ -8335,6 +8423,8 @@ impl DeckApp {
             sidebar_drop_target: None,
             tab_layout_drop: None,
             pane_tab_drop: None,
+            tab_scroll: gpui_kit::ScrollHandle::new(),
+            last_tab_view: None,
             sidebar_width: layouts.sidebar.width,
             search_generation: 0,
             search_cancel: None,
@@ -9568,8 +9658,8 @@ impl DeckApp {
         if self.session_sort_mode == SessionSortMode::Priority {
             return false;
         }
-        let rows = self.session_sidebar_rows_for_mode(SessionSortMode::Default, cx);
-        let mut keys: Vec<SessionKey> = rows.iter().filter_map(SessionSidebarItem::key).collect();
+        let sessions = self.session_sidebar_rows_for_mode(SessionSortMode::Default, cx);
+        let mut keys: Vec<SessionKey> = sessions.rows.iter().map(SessionSidebarItem::key).collect();
         let source = SessionKey::new(workspace_id, pane_id);
         let target = SessionKey::new(target_workspace_id, target_pane_id);
         if !move_session_key_order(&mut keys, &source, &target, after_target) {
@@ -9732,13 +9822,11 @@ impl DeckApp {
                 },
             ) => {
                 let sessions = self.session_sidebar_rows_for_mode(SessionSortMode::Default, cx);
-                let source = sessions.iter().position(|item| {
-                    item.workspace_id.as_ref() == Some(workspace_id)
-                        && item.pane_id.as_ref() == Some(pane_id)
+                let source = sessions.rows.iter().position(|item| {
+                    &item.workspace_id == workspace_id && &item.pane_id == pane_id
                 });
-                let target = sessions.iter().position(|item| {
-                    item.workspace_id.as_ref() == Some(target_workspace)
-                        && item.pane_id.as_ref() == Some(target_pane)
+                let target = sessions.rows.iter().position(|item| {
+                    &item.workspace_id == target_workspace && &item.pane_id == target_pane
                 });
                 sidebar_drag_prefers_after(source, target)
             }
@@ -20993,6 +21081,154 @@ mod session_pane_zoom_tests {
     }
 
     #[gpui_kit::test]
+    fn title_controls_adapt_to_the_window_and_open_the_git_dock(cx: &mut TestAppContext) {
+        use gpui_kit::base::test_support::find;
+        use gpui_kit::{px, size};
+
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        shell.cx.simulate_resize(size(px(980.), px(620.)));
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.init_tool_dock(window, cx);
+                let git = &mut app.current_space_mut().unwrap().git;
+                git.repo = true;
+                git.branch =
+                    "feature/a-very-long-branch-name-that-cannot-fit-in-the-caption".into();
+                cx.notify();
+            });
+        });
+        draw_settings(&mut shell);
+        shell.cx.update(|window, _| {
+            assert!(find(window, &[], &"v1-branch".into()).is_none());
+            assert!(find(window, &[], &"v1-palette".into()).is_some());
+            assert!(find(window, &[], &"v1-empty-new-tab".into()).is_some());
+        });
+
+        shell.cx.simulate_resize(size(px(1380.), px(800.)));
+        draw_settings(&mut shell);
+        let branch = shell.cx.update(|window, _| {
+            let button = find(window, &[], &"v1-branch".into()).unwrap().bounds();
+            let settings = find(window, &[], &"v1-settings".into()).unwrap().bounds();
+            assert!(button.right() < settings.left());
+            button.center()
+        });
+        shell.cx.simulate_click(branch, Default::default());
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            assert!(app.tool_visible);
+            assert_eq!(app.tool_tab, super::ToolKind::Git);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn overflowing_tabs_reveal_a_new_selection_but_keep_manual_scroll(cx: &mut TestAppContext) {
+        use gpui_kit::{point, px, size};
+
+        let mut shell = open_shell(cx);
+        shell.cx.simulate_resize(size(px(980.), px(620.)));
+        let workspace = shell.workspace_a.clone();
+        let other = shell.workspace_b.clone();
+        let mut layout = Layout::new();
+        for index in 0..8 {
+            assert!(layout.add_tab(TabLayout::new(
+                format!("tab-{index}"),
+                format!("A long filename that should be shortened {index}.rs"),
+                format!("pane-{index}"),
+            )));
+        }
+        set_layout(&mut shell, &other, layout.clone());
+        set_layout(&mut shell, &workspace, layout);
+        draw_settings(&mut shell);
+        let scroll = shell
+            .cx
+            .update(|_, cx| shell.app.read(cx).tab_scroll.clone());
+        let assert_selected_visible = || {
+            let selected = scroll.bounds_for_item(7).unwrap();
+            assert!(scroll.offset().x < px(0.));
+            assert!(selected.right() + scroll.offset().x <= scroll.bounds().right() + px(1.));
+        };
+        assert_selected_visible();
+        scroll.set_offset(point(px(0.), px(0.)));
+        draw_settings(&mut shell);
+        assert_eq!(scroll.offset().x, px(0.));
+
+        // Restored workspaces can have identical tab ids and selection indices.
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.activate_workspace(&other, window, cx);
+            });
+        });
+        draw_settings(&mut shell);
+        assert_selected_visible();
+
+        // A second preview file takes over the same slot, even in the same workspace.
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, _| {
+                app.current_space_mut().unwrap().preview_file_tab_id = Some("tab-7".into());
+            });
+        });
+        draw_settings(&mut shell);
+        scroll.set_offset(point(px(0.), px(0.)));
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, _| {
+                app.current_space_mut().unwrap().layout.tabs[7] =
+                    TabLayout::new("tab-7", "next.rs", "pane-next");
+            });
+        });
+        draw_settings(&mut shell);
+        assert_selected_visible();
+    }
+
+    #[gpui_kit::test]
+    fn empty_sessions_only_offers_to_reveal_hidden_terminals(cx: &mut TestAppContext) {
+        use gpui_kit::base::test_support::find;
+        use gpui_kit::{px, size};
+
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        shell.cx.simulate_resize(size(px(1280.), px(800.)));
+        draw_settings(&mut shell);
+        shell.cx.update(|window, cx| {
+            assert!(find(window, &[], &"v1-show-terminals".into()).is_none());
+            shell.app.update(cx, |app, cx| {
+                app.create_terminal_tab(None, window, cx);
+                let list = app.session_sidebar_rows_for_mode(super::SessionSortMode::Default, cx);
+                assert!(list.rows.is_empty() && list.hidden_here);
+            });
+        });
+        draw_settings(&mut shell);
+        let reveal = shell.cx.update(|window, _| {
+            find(window, &[], &"v1-show-terminals".into())
+                .expect("hidden terminal action")
+                .bounds()
+                .center()
+        });
+        shell.cx.simulate_click(reveal, Default::default());
+        draw_settings(&mut shell);
+        shell.cx.update(|window, cx| {
+            assert!(find(window, &[], &"v1-show-terminals".into()).is_none());
+            shell.app.update(cx, |app, cx| {
+                let list = app.session_sidebar_rows_for_mode(super::SessionSortMode::Default, cx);
+                assert!(!list.hidden_here);
+                assert_eq!(list.rows.len(), 1);
+                assert!(
+                    app.workspaces
+                        .get(&shell.workspace_a)
+                        .unwrap()
+                        .show_terminals
+                );
+                assert!(
+                    !app.workspaces
+                        .get(&shell.workspace_b)
+                        .unwrap()
+                        .show_terminals
+                );
+            });
+        });
+    }
+
+    #[gpui_kit::test]
     fn settings_dialog_keyboard_and_mouse_navigation(cx: &mut TestAppContext) {
         let mut shell = open_shell(cx);
         shell.cx.update(|_, cx| {
@@ -21254,6 +21490,14 @@ mod session_pane_zoom_tests {
                 !app.settings_content_focused(window, cx),
                 "Enter on the dropdown moves focus to its popup menu"
             );
+            use gpui_kit::base::test_support::find;
+            let menu = find(window, &[], &"popup-menu".into()).expect("theme choices");
+            let selected = cx.global::<Prefs>().theme_package();
+            for (index, theme) in crate::theme::catalog().iter().enumerate() {
+                let item = find(window, menu.path(), &index.into()).expect("theme choice");
+                assert_eq!(item.label(), Some(theme.label(crate::i18n::is_english())));
+                assert_eq!(item.checked() == Some(true), theme.id == selected.id);
+            }
         });
         // Arrow keys belong to the open popup menu, not the page list.
         shell.cx.simulate_keystrokes("down");
@@ -22773,23 +23017,84 @@ impl DeckApp {
     fn title_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let primary = theme.primary;
-        let border = theme.border;
-        let bg = theme.title_bar;
+        let prefs = cx.global::<Prefs>();
+        let width = window.viewport_size().width.as_f32();
+        let compact = width < 1120.0 || prefs.ui_font_size > 17.0;
+        // Leave room for the English label at larger interface sizes. Give up
+        // the key hint before taking space away from the draggable caption.
+        let palette_width = if compact {
+            (prefs.ui_font_size * 11.5).max(160.0)
+        } else {
+            (width * 0.22).clamp((prefs.ui_font_size * 18.0).max(250.0), 340.0)
+        };
         let current = self
             .workspaces
             .get(&self.active_ws)
             .map(|workspace| workspace.root_display())
             .unwrap_or_default();
+        let palette_key = prefs.shortcuts.get("palette").map(String::as_str);
+        let palette_label = tr("命令面板");
+        let palette = Button::new("v1-palette")
+            .small()
+            .w(px(palette_width))
+            .h(px(28.0))
+            .px_2()
+            .bg(theme.background)
+            .border_color(theme.border)
+            .accessibility_label(palette_label.clone())
+            .tooltip(title_button_tooltip(palette_label.clone(), palette_key))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .text_color(muted)
+                    .child(Icon::new(IconName::Search).small())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .child(palette_label),
+                    )
+                    .when(!compact, |bar| {
+                        bar.children(
+                            palette_key
+                                .and_then(palette_shortcut_keystroke)
+                                .map(Kbd::new),
+                        )
+                    }),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_palette(window, cx);
+            }));
+        let branch = self.current_space().and_then(|space| {
+            let git = &space.git;
+            (git.repo && !matches!(git.branch.trim(), "" | "—") && !compact).then(|| {
+                Button::new("v1-branch")
+                    .ghost()
+                    .small()
+                    .max_w(px(174.0))
+                    .icon(Icon::new(IconName::GitBranch).text_color(theme.primary))
+                    .label(git.branch.clone())
+                    .tooltip(git.branch.clone())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_tool_tab(ToolKind::Git, cx);
+                        if !this.tool_visible {
+                            this.toggle_tool_dock(window, cx);
+                        }
+                    }))
+            })
+        });
         let sidebar_toggle = Button::new("v1-sidebar-toggle")
             .ghost()
-            .xsmall()
+            .small()
             .icon(if self.sidebar_collapsed {
                 IconName::PanelLeftOpen
             } else {
                 IconName::PanelLeftClose
             })
-            .tooltip(tr("折叠 / 展开工作区侧栏（Ctrl+Shift+B）"))
+            .tooltip(command_tooltip(Cmd::ToggleSidebar, cx))
             .on_click(cx.listener(|this, _, _window, cx| {
                 this.sidebar_collapsed = !this.sidebar_collapsed;
                 cx.notify();
@@ -22852,12 +23157,7 @@ impl DeckApp {
             })
             .child(Icon::new(IconName::WindowClose).small());
 
-        // ELY-style top bar: the tab strip carries only tabs; every action
-        // lives here. Only the empty middle is a caption area (`HTCAPTION` on
-        // Windows), so the window drags there while the button groups stay
-        // ordinary client hits. `TitleBar` cannot do this: its drag area wraps
-        // the children and swallows every press, and `start_window_move` is a
-        // no-op on Windows.
+        // Keep the launcher and the branch out of the native caption hitbox.
         div()
             .id("v1-title-bar")
             .relative()
@@ -22866,17 +23166,17 @@ impl DeckApp {
             .h(px(TITLEBAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
-            .bg(bg)
+            .bg(theme.title_bar)
             .border_b_1()
-            .border_color(border)
+            .border_color(theme.title_bar_border)
             .child(
                 h_flex()
                     .relative()
                     .h_full()
                     .w_full()
                     .items_center()
-                    .gap_1()
-                    .pl_2()
+                    .gap_2()
+                    .pl_3()
                     // macOS draws its traffic lights at the leading edge.
                     .when(cfg!(target_os = "macos"), |this| this.pl(px(80.0)))
                     // The brand, path and empty middle are the only caption
@@ -22890,59 +23190,58 @@ impl DeckApp {
                             .id("v1-title-drag")
                             .flex()
                             .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .h_full()
                             .items_center()
-                            .gap_1()
+                            .gap_2()
                             .window_control_area(gpui_kit::WindowControlArea::Drag)
-                            .child(img(APP_LOGO.clone()).flex_shrink_0().size(px(16.0)))
-                            .child(Label::new("CobDeck").text_xs().font_semibold())
-                            .children(
-                                self.active_host.as_ref().map(|host| {
-                                    Label::new(host.label()).text_xs().text_color(primary)
-                                }),
+                            .child(img(APP_LOGO.clone()).flex_shrink_0().size(px(20.0)))
+                            .child(
+                                Label::new(cob_brand::NAME)
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .font_semibold(),
                             )
-                            .child(Label::new(current).text_xs().text_color(muted)),
+                            .child(chrome::divider(cx).mx_1())
+                            .child(chrome::location(
+                                &current,
+                                self.active_host.as_ref().map(|host| host.label()),
+                                compact,
+                                cx,
+                            )),
                     )
+                    .child(palette)
                     .child(
                         h_flex()
                             .occlude()
+                            .flex_shrink_0()
                             .h_full()
-                            .gap_1()
+                            .gap_0p5()
                             .items_center()
-                            .child(
-                                Button::new("v1-palette")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Command)
-                                    .tooltip(tr("命令面板（Ctrl+Shift+P）"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_palette(window, cx);
-                                    })),
-                            )
+                            .children(branch)
                             .child(
                                 Button::new("v1-quick-commands")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::SquareTerminal)
-                                    .tooltip({
-                                        let (label, key) = command_text(Cmd::QuickCommands, cx.global::<Prefs>());
-                                        if key.is_empty() { label } else { format!("{label} ({key})") }
-                                    })
+                                    .tooltip(command_tooltip(Cmd::QuickCommands, cx))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.run_command(Cmd::QuickCommands, window, cx);
                                     })),
                             )
+                            .child(chrome::divider(cx).mx_1())
                             .child(sidebar_toggle)
                             .child(
                                 Button::new("v1-dock-toggle")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(if self.tool_visible {
                                         IconName::PanelRightClose
                                     } else {
                                         IconName::PanelRightOpen
                                     })
-                                    .tooltip(tr("显示 / 隐藏右侧面板（Ctrl+Shift+E）"))
+                                    .tooltip(command_tooltip(Cmd::ToggleDock, cx))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_tool_dock(window, cx);
                                     })),
@@ -22950,9 +23249,9 @@ impl DeckApp {
                             .child(
                                 Button::new("v1-settings")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Settings)
-                                    .tooltip(tr("设置（Ctrl+,）"))
+                                    .tooltip(command_tooltip(Cmd::Settings, cx))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_settings(window, cx);
                                     })),
@@ -22961,7 +23260,7 @@ impl DeckApp {
                     // macOS draws its own traffic lights; the other platforms
                     // get the three window buttons here.
                     .when(!cfg!(target_os = "macos"), |this| {
-                        this.child(div().w(px(8.0))).child(
+                        this.child(chrome::divider(cx)).child(
                             h_flex()
                                 .occlude()
                                 .h_full()
@@ -23178,7 +23477,7 @@ impl DeckApp {
                     if !enabled {
                         item = item.disable(true);
                     }
-                    item = style_workspace_sidebar_item(item, self.sidebar_collapsed, false);
+                    item = style_workspace_sidebar_item(item, self.sidebar_collapsed, false, cx);
                     if let Some(indicator) = indicator {
                         item = with_background_status_dot(item, indicator, cx);
                     }
@@ -23280,8 +23579,12 @@ impl DeckApp {
                             if !enabled {
                                 item = item.disable(true);
                             }
-                            item =
-                                style_workspace_sidebar_item(item, self.sidebar_collapsed, false);
+                            item = style_workspace_sidebar_item(
+                                item,
+                                self.sidebar_collapsed,
+                                false,
+                                cx,
+                            );
                             if let Some(indicator) = indicator {
                                 item = with_background_status_dot(item, indicator, cx);
                             }
@@ -23325,15 +23628,11 @@ impl DeckApp {
     /// Terminal sessions in the active workspace, or across every live
     /// workspace on this host when the session-area menu widens the scope.
     /// Plain terminals stay hidden until their workspace opts in, matching 0.1.
-    fn session_sidebar_rows(&self, cx: &mut Context<Self>) -> Vec<SessionSidebarItem> {
-        self.session_sidebar_rows_for_mode(self.session_sort_mode, cx)
-    }
-
     fn session_sidebar_rows_for_mode(
         &self,
         sort_mode: SessionSortMode,
         cx: &mut Context<Self>,
-    ) -> Vec<SessionSidebarItem> {
+    ) -> SessionSidebarList {
         let workspace_ids = session_workspace_ids(
             self.sessions_show_all,
             &self.active_ws,
@@ -23344,7 +23643,7 @@ impl DeckApp {
             &self.hidden_workspaces,
         );
         let mut rows = Vec::new();
-        let mut has_terminal_panes = false;
+        let mut hidden_here = false;
         for workspace_id in workspace_ids {
             let Some(workspace) = self.workspaces.get(&workspace_id) else {
                 continue;
@@ -23360,9 +23659,9 @@ impl DeckApp {
                 for pane_id in tab.leaves() {
                     let Some(pane)=space.panes.get(pane_id) else {continue};
                     let Some(pane_status)=pane.session_status(cx) else {continue};
-                    has_terminal_panes = true;
                     let has_agent = pane_status.agent.is_some();
                     if !sidebar_session_visible(show_terminals, has_agent) {
+                        hidden_here |= workspace_id == self.active_ws;
                         continue;
                     }
                     let title = if let Some(chat)=pane.chat(){chat.read(cx).topic()}else{
@@ -23390,7 +23689,7 @@ impl DeckApp {
                     let session_identity = session_identity_icon(pane_status.agent_id.as_deref());
                     let mut item = SidebarMenuItem::new(label)
                         .active(active)
-                        .icon(session_identity.clone().xsmall())
+                        .icon(session_identity.small())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.activate_session_pane(
                                 &click_workspace,
@@ -23476,9 +23775,9 @@ impl DeckApp {
             let session_order = workspace.session_order();
             if !session_order.is_empty() {
                 rows[workspace_row_start..].sort_by_key(|item| {
-                    item.pane_id
-                        .as_ref()
-                        .and_then(|pane_id| session_order.iter().position(|id| id == pane_id))
+                    session_order
+                        .iter()
+                        .position(|id| id == &item.pane_id)
                         .unwrap_or(usize::MAX)
                 });
             }
@@ -23487,19 +23786,20 @@ impl DeckApp {
             &mut rows,
             sort_mode,
             &self.session_manual_order,
-            SessionSidebarItem::key,
+            |item| Some(item.key()),
             SessionSidebarItem::priority_rank,
         );
-        if rows.is_empty() && !has_terminal_panes {
-            rows.push(SessionSidebarItem::placeholder(
-                SidebarMenuItem::new(tr("暂无会话")).disable(true),
-            ));
-        }
-        rows
+        SessionSidebarList { rows, hidden_here }
     }
 
     fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let workspace_count = (self.host_order.len() <= 1).then(|| {
+            self.workspaces
+                .workspaces()
+                .iter()
+                .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+                .count()
+        });
         // A multi-host window lists a row per host with its workspaces
         // beneath; with one host the original grouped list is unchanged.
         let rows: Vec<SidebarRow> = if self.host_order.len() > 1 {
@@ -23555,11 +23855,13 @@ impl DeckApp {
                     .header(workspace_sidebar_header(
                         self.sidebar_collapsed,
                         header_weak,
-                        muted,
+                        workspace_count,
+                        cx,
                     ))
                     .child(SidebarSections {
                         workspace_rows: rows,
-                        session_rows: self.session_sidebar_rows(cx),
+                        sessions: self.session_sidebar_rows_for_mode(self.session_sort_mode, cx),
+                        width: self.sidebar_width,
                         workspace_ratio: cx.global::<Prefs>().sidebar_workspaces_ratio,
                         collapsed: self.sidebar_collapsed,
                         sessions_show_all: self.sessions_show_all,
@@ -23610,7 +23912,7 @@ impl DeckApp {
             }
             this.activate_workspace(&activate_id, window, cx);
         }));
-        item = style_workspace_sidebar_item(item, self.sidebar_collapsed, active);
+        item = style_workspace_sidebar_item(item, self.sidebar_collapsed, active, cx);
         if closed && indicator.is_none() && !self.sidebar_collapsed {
             let muted = cx.theme().muted_foreground;
             item = item.suffix(move |_, _| {
@@ -23829,7 +24131,7 @@ impl DeckApp {
         .with_status_lamp(status_lamp)
     }
 
-    fn tab_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tab_bar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let drag_clear_owner = cx.entity().downgrade();
         let pane_drop_tab_owner = cx.entity().downgrade();
         let bg = cx.theme().tab_bar;
@@ -23845,6 +24147,29 @@ impl DeckApp {
         let tab_count = self
             .current_space()
             .map_or(0, |space| space.layout.tabs.len());
+        // TabBar reveals mouse clicks itself. Also reveal a file opened from
+        // the tree or keyboard without fighting a manual scroll between changes.
+        let view = self.current_space().and_then(|space| {
+            let tab = space.layout.tabs.get(active_index)?;
+            Some(TabStripView {
+                dock_key: pane_dock_key(
+                    self.active_host_id().as_deref().unwrap_or("local"),
+                    &space.workspace_id,
+                    &tab.id,
+                ),
+                preview_pane: if space.is_preview_tab(&tab.id) {
+                    tab.active_pane.clone()
+                } else {
+                    None
+                },
+                index: active_index,
+                width: self.tab_scroll.bounds().size.width,
+            })
+        });
+        if view.is_some() && self.last_tab_view != view {
+            self.tab_scroll.scroll_to_item(active_index);
+        }
+        self.last_tab_view = view;
         let pane_tab_drop = self.pane_tab_drop.clone().filter(|_| cx.has_active_drag());
 
         let tabs: Vec<Tab> = self
@@ -23914,15 +24239,20 @@ impl DeckApp {
                         let insert_after = pane_tab_drop.as_ref().is_some_and(|drop| {
                             drop.insertion_index == index + 1 && index + 1 < tab_count
                         });
+                        let glyph = if icon == IconName::FileText {
+                            chrome::file_icon(&tab.title, cx)
+                        } else {
+                            Icon::new(icon)
+                                .small()
+                                .text_color(if index == active_index {
+                                    cx.theme().primary
+                                } else {
+                                    muted
+                                })
+                        };
                         let mut tab_element = Tab::new()
-                            .label(title)
-                            .prefix(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .children(dot)
-                                    .child(Icon::new(icon).xsmall()),
-                            )
+                            .label(tab.title.clone())
+                            .prefix(h_flex().gap_1().items_center().children(dot).child(glyph))
                             .on_drag(drag, move |drag, _, _, cx| {
                                 let _ = drag_clear.update(cx, |this, cx| {
                                     this.clear_tab_layout_drop(cx);
@@ -23979,16 +24309,28 @@ impl DeckApp {
                                 }),
                             )
                             .suffix(
-                                h_flex().gap_1().items_center().children(zoom_badge).child(
-                                    Button::new(("v1-close-tab", index))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Close)
-                                        .text_color(muted)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.close_tab(index, window, cx);
-                                        })),
-                                ),
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .children(zoom_badge)
+                                    .when(dirty, |this| {
+                                        this.child(
+                                            div()
+                                                .size(px(6.0))
+                                                .rounded_full()
+                                                .bg(cx.theme().warning),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(("v1-close-tab", index))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Close)
+                                            .text_color(muted)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.close_tab(index, window, cx);
+                                            })),
+                                    ),
                             );
                         if preview {
                             tab_element = tab_element.italic();
@@ -24214,8 +24556,10 @@ impl DeckApp {
             .child(
                 TabBar::new("v1-main-tabs")
                     .folder()
+                    .track_scroll(&self.tab_scroll)
+                    .max_width(px(248.0))
                     // Keep the strip height when the workspace has no tabs.
-                    .min_h(px(TAB_STRIP_HEIGHT))
+                    .min_h(px(tab_strip_height(cx)))
                     .selected_index(active_index)
                     .on_click(cx.listener(|this, index: &usize, window, cx| {
                         this.select_tab(*index, window, cx);
@@ -24246,16 +24590,29 @@ impl DeckApp {
                             })),
                     )
                     .suffix(
-                        h_flex().px_2().gap_1().child(
-                            Button::new("v1-new-tab")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Plus)
-                                .tooltip(tr("新建标签页（Ctrl+Shift+T）"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.new_tab(window, cx);
-                                })),
-                        ),
+                        h_flex()
+                            .px_2()
+                            .gap_1()
+                            .child(
+                                Button::new("v1-new-chat")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(IconName::Bot).text_color(cx.theme().primary))
+                                    .tooltip(command_tooltip(Cmd::NewChat, cx))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_command(Cmd::NewChat, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("v1-new-tab")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .tooltip(command_tooltip(Cmd::NewTab, cx))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.new_tab(window, cx);
+                                    })),
+                            ),
                     ),
             )
             .children(pane_tab_hint)
@@ -24266,35 +24623,78 @@ impl DeckApp {
             return div().flex_1().into_any_element();
         };
         if space.layout.active().is_none() {
+            let prefs = cx.global::<Prefs>();
+            let available = window.viewport_size().width.as_f32()
+                - if self.sidebar_collapsed {
+                    0.0
+                } else {
+                    self.sidebar_width
+                }
+                - if self.tool_visible {
+                    self.tool_width
+                } else {
+                    0.0
+                };
+            let show_keys = available >= prefs.ui_font_size * 26.0;
+            let actions = [
+                ("v1-empty-new-tab", Cmd::NewTab, tr("新建终端")),
+                ("v1-empty-new-chat", Cmd::NewChat, tr("新建 Agent 对话")),
+                ("v1-empty-find", Cmd::FindFiles, tr("快速打开文件")),
+                (
+                    "v1-empty-new-workspace",
+                    Cmd::AddWorkspace,
+                    tr("新建工作区…"),
+                ),
+            ];
             return Empty::new()
                 .size_full()
                 .header(
-                    EmptyHeader::new().title(EmptyTitle::new().child(tr("这个工作区还没有标签页"))),
+                    EmptyHeader::new()
+                        .media(chrome::empty_icon(
+                            IconName::PanelsTopLeft,
+                            cx.theme().primary,
+                            cx,
+                        ))
+                        .title(EmptyTitle::new().child(tr("暂无标签页"))),
                 )
-                .content(
-                    EmptyContent::new().child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
+                .content(EmptyContent::new().max_w(rems(20.0)).gap_1().children(
+                    actions.into_iter().map(|(id, cmd, label)| {
+                        let (_, shortcut) = command_text(cmd, prefs);
+                        Button::new(id)
+                            .ghost()
+                            .w_full()
+                            .accessibility_label(label.clone())
+                            .when(!show_keys, |button| {
+                                button.tooltip(title_button_tooltip(label.clone(), Some(&shortcut)))
+                            })
                             .child(
-                                Button::new("v1-empty-new-workspace")
-                                    .icon(IconName::FolderPlus)
-                                    .label(tr("新建工作区…"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_add_workspace(window, cx);
-                                    })),
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(command_icon(cmd))
+                                            .small()
+                                            .text_color(cx.theme().primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_left()
+                                            .child(label),
+                                    )
+                                    .when(show_keys, |row| {
+                                        row.children(
+                                            palette_shortcut_keystroke(&shortcut).map(Kbd::new),
+                                        )
+                                    }),
                             )
-                            .child(
-                                Button::new("v1-empty-new-tab")
-                                    .primary()
-                                    .icon(IconName::Plus)
-                                    .label(tr("新建终端"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.new_tab(window, cx);
-                                    })),
-                            ),
-                    ),
-                )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.run_command(cmd, window, cx);
+                            }))
+                    }),
+                ))
                 .into_any_element();
         }
         self.pane_dock_area(window, cx)
@@ -24559,14 +24959,39 @@ impl DeckApp {
                     cx.notify();
                 }),
             );
-        let tool_tabs = [("FILES", tr("文件")), ("GIT", "Git".to_string())]
-            .into_iter()
-            .map(|(title, tooltip)| {
-                Tab::new()
-                    .flex_1()
-                    .label(title)
-                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            });
+        let changes = self
+            .current_space()
+            .map_or(0, |space| space.git.changed_files);
+        let show_icons = self.tool_width >= cx.global::<Prefs>().ui_font_size * 15.0 + 32.0;
+        let tool_tabs = [
+            (ToolKind::Files, tr("文件")),
+            (ToolKind::Git, "Git".to_string()),
+        ]
+        .into_iter()
+        .map(|(kind, title)| {
+            let active = (kind == ToolKind::Git) == (self.tool_tab == ToolKind::Git);
+            let tint = if active {
+                cx.theme().primary
+            } else {
+                cx.theme().muted_foreground
+            };
+            Tab::new()
+                .flex_1()
+                .aria_label(title.clone())
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .gap_1p5()
+                        .when(show_icons, |row| {
+                            row.child(Icon::new(kind.icon()).small().text_color(tint))
+                        })
+                        .child(div().min_w_0().truncate().child(title.clone()))
+                        .when(kind == ToolKind::Git && changes > 0, |row| {
+                            row.child(chrome::count(changes, cx))
+                        }),
+                )
+                .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+        });
 
         v_flex()
             .relative()
@@ -24578,7 +25003,8 @@ impl DeckApp {
             .child(
                 div()
                     .w_full()
-                    .h(px(TOOL_HEADER_HEIGHT))
+                    // The adjacent tab strip's border sits outside its height.
+                    .h(px(tab_strip_height(cx) + 1.0))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -24588,6 +25014,7 @@ impl DeckApp {
                     .child(
                         TabBar::new("v1-tool-tabs")
                             .segmented()
+                            .small()
                             .w_full()
                             .selected_index(usize::from(self.tool_tab == ToolKind::Git))
                             .on_click(cx.listener(|this, index: &usize, _window, cx| {
@@ -26263,21 +26690,12 @@ fn settings_view(
         })
         .page(
             SettingPage::new(tr("外观"))
-                .icon(IconName::Settings)
+                .icon(IconName::Palette)
                 .description(tr("主题、字体、字号与语言；修改立即保存"))
                 .default_open(true)
                 .group(
                     SettingGroup::new().items([
-                        SettingItem::new(
-                            tr("主题"),
-                            SettingField::dropdown(
-                                theme_options(),
-                                |cx| cx.global::<Prefs>().theme.clone(),
-                                |id, cx| {
-                                    prefs::update(cx, |prefs| prefs.theme = id);
-                                },
-                            ),
-                        ),
+                        theme_setting(),
                         SettingItem::new(
                             tr("圆角"),
                             SettingField::number_input(
@@ -27334,20 +27752,51 @@ fn default_local_root() -> PathBuf {
 const BUNDLED_FONT: &str = "内置 Nerd Font";
 const SYSTEM_UI_FONT: &str = "系统默认";
 
-/// Theme choices for the settings dropdown: the id is the persisted value and
-/// the label follows the interface language. Theme names are package data, not
-/// translated UI copy, so a new theme needs no locale entry.
-fn theme_options() -> Vec<(SharedString, SharedString)> {
-    let english = crate::i18n::is_english();
-    crate::theme::catalog()
-        .iter()
-        .map(|theme| {
-            (
-                SharedString::from(theme.id.clone()),
-                SharedString::from(theme.label(english)),
+/// Keep a single keyboard stop for the theme setting. The popup owns focus,
+/// arrow navigation, scrolling and the checked state just like a KIT dropdown.
+fn theme_setting() -> SettingItem {
+    let field = SettingField::<SharedString>::render(|options, _, cx| {
+        let selected = cx.global::<Prefs>().theme_package();
+        let english = crate::i18n::is_english();
+        let name = selected.label(english);
+        Button::new("v1-theme-picker")
+            .outline()
+            .with_size(options.size())
+            .disabled(options.is_disabled())
+            .accessibility_label(format!("{} {name}", tr("主题")))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_2()
+                    .child(chrome::theme_sample(selected, cx))
+                    .child(div().min_w_0().truncate().child(name)),
             )
-        })
-        .collect()
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let menu = menu.min_w(px(248.0)).max_h(px(408.0)).scrollable(true);
+                crate::theme::catalog().iter().fold(menu, |menu, theme| {
+                    let label = theme.label(english);
+                    menu.item(
+                        PopupMenuItem::element(move |_, cx| {
+                            h_flex()
+                                .gap_3()
+                                .child(chrome::theme_sample(theme, cx))
+                                .child(label)
+                        })
+                        .accessibility_label(label)
+                        .checked(theme.id == selected.id)
+                        .on_click(move |_, _, cx| {
+                            prefs::update(cx, |prefs| prefs.theme = theme.id.clone().into());
+                        }),
+                    )
+                })
+            })
+    });
+    SettingItem::new(tr("主题"), field).keywords(
+        crate::theme::catalog()
+            .iter()
+            .flat_map(|theme| [theme.label(true), theme.label(false)]),
+    )
 }
 
 /// Common interface families plus the platform default and bundled Nerd Font.

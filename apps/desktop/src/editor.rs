@@ -30,6 +30,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Editor, EditorState, GutterStyle, InputEvent},
     label::Label,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::*;
@@ -1838,7 +1839,7 @@ impl EditorPane {
 }
 
 impl Render for EditorPane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.first_paint_logged {
             self.first_paint_logged = true;
             // Evidence for the P1 large-file first-frame check. The KIT
@@ -1864,6 +1865,8 @@ impl Render for EditorPane {
         let external_dirty = self.external_dirty;
         let conflict = self.conflict;
         let error = self.error.clone();
+        let compact =
+            window.viewport_size().width < px(1120.0) || cx.global::<Prefs>().ui_font_size > 17.0;
         let image_controls = self.image.then(|| self.image_zoom_controls(cx));
         let wrap_control = (!self.image && !self.binary).then(|| {
             Button::new("v1-editor-soft-wrap")
@@ -1872,7 +1875,14 @@ impl Render for EditorPane {
                 .selected(self.soft_wrap)
                 .toggled(self.soft_wrap)
                 .tooltip(tr("自动换行（关闭时支持横向滚动）"))
-                .label(tr("换行"))
+                .accessibility_label(tr("换行"))
+                .map(|button| {
+                    if compact {
+                        button.icon(IconName::TextWrap)
+                    } else {
+                        button.label(tr("换行"))
+                    }
+                })
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_soft_wrap(window, cx);
                 }))
@@ -1902,20 +1912,42 @@ impl Render for EditorPane {
         let path_control = crate::ui::copy_path::copy_path_control(
             ("editor-path", entity_id),
             self.path.clone(),
-            Label::new(self.path.clone()).text_xs(),
+            Some(self.detail.clone()),
+            Label::new(self.path.clone()).text_xs().min_w_0().truncate(),
             cx,
         );
+        let detail = self.detail.clone();
         let title_area = crate::pane_dock::attach_pane_drag(
             h_flex()
                 .id(("v1-editor-title-drag", entity_id))
                 .flex_1()
                 .min_w_8()
                 .h_full()
-                .gap_2()
+                .gap(px(4.0))
                 .items_center()
-                .child(path_control)
-                .child(div().flex_1())
-                .child(Label::new(self.detail.clone()).text_xs().text_color(muted)),
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .min_w_0()
+                        .max_w_full()
+                        .child(path_control),
+                )
+                .when(!compact, |row| {
+                    row.child(div().flex_1()).child(
+                        div()
+                            .id(("editor-detail", entity_id))
+                            .min_w_0()
+                            .max_w(relative(0.55))
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(detail.clone())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(detail.clone()).build(window, cx)
+                            }),
+                    )
+                }),
             self.pane_drag.clone(),
             self.title.clone(),
         );
@@ -1931,7 +1963,9 @@ impl Render for EditorPane {
                         .flex_shrink_0()
                         .px_3()
                         .gap_2()
+                        .when(compact, |row| row.px_1().gap(px(3.0)))
                         .items_center()
+                        .bg(cx.theme().title_bar)
                         .border_b_1()
                         .border_color(border)
                         .child(title_area)
@@ -1982,7 +2016,9 @@ impl Render for EditorPane {
                                 } else {
                                     tr("预览 Markdown")
                                 })
-                                .label(if preview { tr("编辑") } else { tr("预览") })
+                                .when(!compact, |button| {
+                                    button.label(if preview { tr("编辑") } else { tr("预览") })
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_markdown_preview(window, cx);
                                 }))
