@@ -50,7 +50,7 @@ use crate::image_viewer::{
     image_clamp_pan, image_fit_scale, image_frame_index, schedule_image_frame,
 };
 use crate::markdown::{self, BlockLineSpan, ImageBases, MAX_PREVIEW_BYTES};
-use crate::pane_dock::{PaneDragSource, PaneZoomControl};
+use crate::pane_dock::{PaneDragSource, PaneHeaderControls};
 use crate::prefs::{self, AutoSaveMode, Prefs};
 
 const TCL_HIGHLIGHTS_QUERY: &str = r#"
@@ -295,8 +295,8 @@ pub struct EditorPane {
     first_paint_logged: bool,
     /// Drag handle supplied by the hosting Dock panel; `None` outside the Dock.
     pane_drag: Option<PaneDragSource>,
-    /// Maximize/restore handle supplied by the hosting Dock panel.
-    pane_zoom: Option<PaneZoomControl>,
+    /// Maximize/restore and close handles supplied by the hosting Dock panel.
+    pane_controls: Option<PaneHeaderControls>,
     /// Whether the hosting pane is currently zoomed.
     pane_zoomed: bool,
     _state_sub: Subscription,
@@ -533,7 +533,7 @@ impl EditorPane {
             opened_at: Instant::now(),
             first_paint_logged: false,
             pane_drag: None,
-            pane_zoom: None,
+            pane_controls: None,
             pane_zoomed: false,
             _state_sub: state_sub,
             _cursor_sub: cursor_sub,
@@ -546,12 +546,12 @@ impl EditorPane {
         cx.notify();
     }
 
-    pub(crate) fn set_pane_zoom_control(
+    pub(crate) fn set_pane_controls(
         &mut self,
-        control: Option<PaneZoomControl>,
+        controls: Option<PaneHeaderControls>,
         cx: &mut Context<Self>,
     ) {
-        self.pane_zoom = control;
+        self.pane_controls = controls;
         cx.notify();
     }
 
@@ -632,6 +632,12 @@ impl EditorPane {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    pub(crate) fn command_target(&self) -> Option<crate::quick_commands::Target> {
+        (!self.preview && !self.image && !self.read_only).then(|| {
+            crate::quick_commands::Target::new(&self.state, |state| state.is_editable())
+        })
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -1847,10 +1853,13 @@ impl Render for EditorPane {
         } else {
             None
         };
-        let zoom_control = self
-            .pane_zoom
-            .as_ref()
-            .map(|control| control.button("editor-pane-zoom", self.pane_zoomed, cx));
+        let (zoom_control, close_control) = match self.pane_controls.as_ref() {
+            Some(controls) => (
+                Some(controls.zoom_button("editor-pane-zoom", self.pane_zoomed, cx)),
+                Some(controls.close_button("editor-pane-close", cx)),
+            ),
+            None => (None, None),
+        };
 
         let key_context = if self.markdown {
             "MarkdownEditor"
@@ -1946,7 +1955,8 @@ impl Render for EditorPane {
                                 warning
                             })
                         }))
-                        .children(zoom_control),
+                        .children(zoom_control)
+                        .children(close_control),
                 )
             })
             .children(truncated.then(|| {

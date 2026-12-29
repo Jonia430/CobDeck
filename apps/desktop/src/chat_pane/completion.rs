@@ -490,6 +490,10 @@ impl ChatPane {
         }
     }
 
+    fn next_turn_permissions(&self) -> bool {
+        self.running() && self.record.agent == "codex"
+    }
+
     pub(super) fn permission_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.permissions;
         let (label, icon) = state
@@ -502,8 +506,10 @@ impl ChatPane {
             .small()
             .ghost()
             .icon(icon)
-            .tooltip(label)
-            .disabled(!self.can_chat() || self.running() || state.pending)
+            .tooltip(if self.next_turn_permissions() {
+                format!("{label} · {}", tr("权限更改从下一轮生效"))
+            } else { label })
+            .disabled(!self.can_chat() || self.stopping || state.pending)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.picker = false;
                 this.completion.close();
@@ -532,6 +538,10 @@ impl ChatPane {
                 this.permissions.open = false;
                 cx.notify();
             }));
+        if self.next_turn_permissions() && !self.permissions.choices.is_empty() {
+            panel = panel.child(Label::new(tr("权限更改从下一轮生效"))
+                .p_2().text_xs().text_color(cx.theme().muted_foreground));
+        }
         if self.permissions.choices.is_empty() {
             panel = panel.child(
                 div()
@@ -556,6 +566,7 @@ impl ChatPane {
             rows = rows.child(
                 h_flex()
                     .id(("chat-mode", ix))
+                    .debug_selector(move || format!("chat-mode-{ix}"))
                     .items_center()
                     .gap_2()
                     .h(px(34.))
@@ -582,8 +593,8 @@ impl ChatPane {
                     )
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.permissions.open = false;
-                        if !active
-                            && !this.running()
+                        if this.permissions.current != id
+                            && !this.stopping && !this.permissions.pending
                             && this.command(ChatInput::SetMode { id: id.clone() }, cx)
                         {
                             this.permissions.pending = true;

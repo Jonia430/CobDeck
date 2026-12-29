@@ -193,12 +193,18 @@ impl Protocol {
     }
 
     fn set_mode(&mut self,id:String){
-        if !self.ready || self.running || self.pending_mode.is_some() || !self.modes.iter().any(|m|m.id==id){
+        if self.pending_mode.is_some() {
+            // The outstanding control response will publish the authoritative mode.
+            return;
+        }
+        if !self.ready || self.cancelling || !self.modes.iter().any(|m|m.id==id){
             self.report_modes(Some("Unavailable permission mode".into()));
             return;
         }
         self.pending_mode=Some(id.clone());
         match self.driver{
+            // Codex binds sandboxPolicy and approvalPolicy at turn/start.
+            // Never answer a pending approval just because the mode changed.
             Driver::Codex=>self.mode_response(None),
             Driver::Claude=>self.write(claude_request("mode",json!({"subtype":"set_permission_mode","mode":id}))),
             Driver::Acp(_)=>self.write(rpc(9,"session/set_mode",json!({"sessionId":self.session,"modeId":id}))),
@@ -602,8 +608,13 @@ impl Protocol {
                 if !self.ready || msg["params"]["sessionId"].as_str() != self.session.as_deref() { return Ok(()); }
                 match str_at(update,"/sessionUpdate") {
                     "current_mode_update"=>{
-                        self.mode=str_at(update,"/currentModeId").to_owned();
-                        self.report_modes(None);
+                        let mode = str_at(update, "/currentModeId");
+                        if self.modes.iter().any(|m| m.id == mode) {
+                            self.mode = mode.to_owned();
+                            if self.pending_mode.is_none() {
+                                self.report_modes(None);
+                            }
+                        }
                     }
                     "agent_message_chunk" => self.text(str_at(update,"/content/text")),
                     "tool_call" | "tool_call_update" => self.activity(str_at(update,"/title")),

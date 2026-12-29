@@ -146,7 +146,8 @@ impl ChatPane {
             return false;
         }
         let read_only = matches!(cmd, "/status" | "/usage");
-        if !read_only && (self.running() || self.permissions.pending) {
+        if !read_only && (self.permissions.pending || self.stopping
+            || (self.running() && cmd != "/permissions")) {
             return true;
         }
         let args = text[cmd.len()..].trim();

@@ -17969,11 +17969,15 @@ impl DeckApp {
         match cmd {
             Cmd::NewTab => self.new_tab(window, cx),
             Cmd::QuickCommands => {
-                let target = self
-                    .current_space()
-                    .and_then(Space::active_pane)
-                    .and_then(PaneItem::terminal)
-                    .and_then(|pane| pane.read(cx).command_target());
+                let target = self.current_space().and_then(Space::active_pane).and_then(
+                    |pane| match &pane.kind {
+                        PaneKind::Terminal(term) => term.read(cx).command_target(),
+                        PaneKind::Chat(chat) => Some(chat.read(cx).command_target()),
+                        PaneKind::Editor(_) | PaneKind::Diff(_) => {
+                            pane.editor(cx)?.read(cx).command_target()
+                        }
+                    },
+                );
                 crate::quick_commands::open(target, window, cx);
             }
             Cmd::NewChat => {
@@ -22091,10 +22095,10 @@ mod session_pane_zoom_tests {
     #[gpui_kit::test]
     fn chat_header_closes_just_its_pane_then_the_last_tab(cx: &mut TestAppContext) {
         use gpui_kit::{ElementId, Modifiers, base::test_support::find_all};
-        fn click(shell: &mut TestShell<'_>, id: &'static str, count: usize) {
+        fn click(shell: &mut TestShell<'_>, id: &str, count: usize) {
             draw_settings(shell);
             let center = shell.cx.update(|window, _| {
-                let buttons = find_all(window, &[], &ElementId::from(id));
+                let buttons = find_all(window, &[], &ElementId::from(id.to_string()));
                 assert_eq!(buttons.len(), count, "{id}");
                 buttons
                     .into_iter()
@@ -22161,20 +22165,120 @@ mod session_pane_zoom_tests {
         draw_settings(&mut shell);
         assert!(matches!(commands.try_recv(),Ok(cob_server_protocol::ChatInput::Effort{level}) if level=="high"));
         click(&mut shell, "chat-split", 1);
-        click(&mut shell, "chat-close", 2);
+        let split = shell.cx.update(|_, cx| {
+            let space = &shell.app.read(cx).spaces[&ws];
+            space
+                .layout
+                .tab(&tab_id)
+                .unwrap()
+                .leaves()
+                .into_iter()
+                .find(|pane_id| *pane_id != first.as_str())
+                .map(str::to_string)
+                .expect("split chat pane")
+        });
+        click(&mut shell, &format!("chat-close-{split}"), 1);
         shell.cx.update(|_, cx| {
             let space = &shell.app.read(cx).spaces[&ws];
             assert_eq!(space.active_tab().unwrap().id, tab_id);
             assert_eq!(space.active_pane_id(), Some(first.as_str()));
             assert_eq!(space.active_tab().unwrap().leaves().len(), 1);
         });
-        click(&mut shell, "chat-close", 1);
+        click(&mut shell, &format!("chat-close-{first}"), 1);
         shell.cx.update(|_, cx| {
             let space = &shell.app.read(cx).spaces[&ws];
             assert_eq!(space.layout.tabs.len(), before);
             assert!(!space.panes.contains_key(&first));
             assert!(!space.layout.tabs.iter().any(|t| t.id == tab_id));
         });
+    }
+
+    #[gpui_kit::test]
+    fn editor_header_closes_its_pane(cx: &mut TestAppContext) {
+        use gpui_kit::{ElementId, Modifiers, base::test_support::find_all};
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        shell
+            .cx
+            .simulate_resize(gpui_kit::size(gpui_kit::px(1450.), gpui_kit::px(880.)));
+        let workspace_id = shell.workspace_a.clone();
+        let root = shell
+            .cx
+            .update(|_, cx| shell.app.read(cx).spaces[&workspace_id].root.clone());
+        std::fs::write(root.join("one.rs"), "fn one() {}\n").expect("write one.rs");
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "one.rs", "e1"));
+        set_layout(&mut shell, &workspace_id, layout);
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                let space = app.spaces.get_mut(&workspace_id).expect("workspace a");
+                let backend = space.backend.clone().expect("local backend");
+                let FsReply::Ready(Ok(content)) = backend.read_file("one.rs") else {
+                    panic!("local read of one.rs");
+                };
+                let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
+                DeckApp::install_editor(space, "e1".to_string(), editor, window, cx);
+            });
+        });
+        draw_settings(&mut shell);
+        let center = shell.cx.update(|window, _| {
+            let buttons = find_all(
+                window,
+                &[],
+                &ElementId::from("editor-pane-close-e1".to_string()),
+            );
+            assert_eq!(buttons.len(), 1, "editor pane close button");
+            buttons[0].bounds().center()
+        });
+        shell.cx.simulate_click(center, Modifiers::default());
+        draw_settings(&mut shell);
+        shell.cx.update(|_, cx| {
+            let space = &shell.app.read(cx).spaces[&workspace_id];
+            assert!(!space.panes.contains_key("e1"));
+            assert!(!space.layout.tabs.iter().any(|tab| tab.id == "t1"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn chat_permissions_are_selectable_during_generation(cx: &mut TestAppContext) {
+        use cob_server_protocol::{ChatEvent, ChatInput, ChatMode};
+        use gpui_kit::{Modifiers, base::test_support::find};
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        let (chat, commands) = shell.cx.update(|window, cx| {
+            let chat = shell.app.update(cx, |app, cx| app.new_chat(None, None, window, cx).unwrap());
+            let commands = chat.update(cx, |pane, cx| {
+                let commands = pane.mock_picker(cx);
+                pane.mock_event(ChatEvent::Modes {
+                    choices: ["default", "acceptEdits"].map(|id| ChatMode {
+                        id: id.into(), name: id.into(),
+                    }).to_vec(),
+                    current: "default".into(), error: None,
+                }, cx);
+                pane.focus(window, cx);
+                commands
+            });
+            (chat, commands)
+        });
+        draw_settings(&mut shell);
+        shell.cx.simulate_input("hello");
+        shell.cx.simulate_keystrokes("enter");
+        draw_settings(&mut shell);
+        assert!(matches!(commands.try_recv(), Ok(ChatInput::Prompt { .. })));
+        shell.cx.update(|window, cx| {
+            assert!(chat.read(cx).running());
+            let button = find(window, &[], &"chat-permission".into()).unwrap();
+            assert_ne!(button.disabled(), Some(true));
+        });
+        shell.cx.simulate_input("/permissions");
+        shell.cx.simulate_keystrokes("enter");
+        draw_settings(&mut shell);
+        let center = shell.cx.debug_bounds("chat-mode-1").unwrap().center();
+        shell.cx.simulate_click(center, Modifiers::default());
+        draw_settings(&mut shell);
+        assert!(matches!(commands.try_recv(), Ok(ChatInput::SetMode { id }) if id == "acceptEdits"));
+        assert!(commands.is_empty());
+        shell.cx.update(|_, cx| assert!(chat.read(cx).running()));
     }
 
     #[gpui_kit::test]
@@ -22925,6 +23029,19 @@ impl DeckApp {
                                     .tooltip(tr("命令面板（Ctrl+Shift+P）"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_palette(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("v1-quick-commands")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::SquareTerminal)
+                                    .tooltip({
+                                        let (label, key) = command_text(Cmd::QuickCommands, cx.global::<Prefs>());
+                                        if key.is_empty() { label } else { format!("{label} ({key})") }
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_command(Cmd::QuickCommands, window, cx);
                                     })),
                             )
                             .child(sidebar_toggle)

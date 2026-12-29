@@ -100,7 +100,6 @@ impl DeckApp {
                         cx.notify();
                     }
                     _ if ws != this.active_ws => {}
-                    ChatPaneEvent::Close => this.close_pane(&pane, window, cx),
                     ChatPaneEvent::Switch(record) => {
                         let existing=this.current_space().and_then(|space|space.panes.iter().find_map(|(id,pane)|{
                             let open=pane.chat()?.read(cx).record();

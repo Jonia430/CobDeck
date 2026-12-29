@@ -48,14 +48,21 @@ async fn remote(server:&ServerFs, record:ChatRecord, input:Receiver<ChatInput>, 
     // A turn and an account read can complete in either order. Neither
     // should put the other on the 45-second idle polling interval.
     let mut account_pending = false;
+    let mut mode_pending = false;
     let result = 'connection: loop {
         if matches!(action, ChatAction::Send { input: ChatInput::AccountUsage }) {
             account_pending = true;
         }
-        if matches!(action, ChatAction::Send{input: ChatInput::Prompt{..} | ChatInput::WithImages{..} | ChatInput::Compact | ChatInput::ListSessions | ChatInput::SetMode{..} | ChatInput::Model{..}}) { busy=true; }
+        if matches!(action, ChatAction::Send { input: ChatInput::SetMode { .. } }) {
+            mode_pending = true;
+        }
+        if matches!(action, ChatAction::Send{input: ChatInput::Prompt{..} | ChatInput::WithImages{..} | ChatInput::Compact | ChatInput::ListSessions | ChatInput::Model{..}}) { busy=true; }
         let reply=match exchange(action).await {Ok(reply)=>reply,Err(error)=>break Err(error)};
         let backlog=reply.events.len()==32;
         for event in reply.events {
+            if matches!(event, ChatEvent::Modes { .. }) {
+                mode_pending = false;
+            }
             if matches!(event, ChatEvent::AccountUsage { .. }) {
                 account_pending = false;
             }
@@ -63,7 +70,7 @@ async fn remote(server:&ServerFs, record:ChatRecord, input:Receiver<ChatInput>, 
             if output.send(event).await.is_err() {break 'connection Ok(());}
         }
         if reply.closed {return Ok(());}
-        let delay=if backlog {Duration::ZERO} else if busy || account_pending {Duration::from_millis(80)} else {Duration::from_secs(45)};
+        let delay=if backlog {Duration::ZERO} else if busy || account_pending || mode_pending {Duration::from_millis(80)} else {Duration::from_secs(45)};
         action=match tokio::time::timeout(delay,input.recv()).await {
             Ok(Ok(input))=>ChatAction::Send{input},
             Ok(Err(_))=>break Ok(()),

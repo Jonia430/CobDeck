@@ -189,16 +189,16 @@ pub(crate) fn dragged_pane_id(drag: &AnyDrag) -> Option<&str> {
         .map(|drag| drag.pane_id.as_str())
 }
 
-/// Maximize/restore handle supplied by the hosting Dock panel so editor and
-/// diff headers offer the same control as terminal title bars.
+/// Header controls supplied by the hosting Dock panel so editor, diff and chat
+/// headers offer the same maximized/close actions as terminal title bars.
 #[derive(Clone)]
-pub(crate) struct PaneZoomControl {
+pub(crate) struct PaneHeaderControls {
     owner: WeakEntity<DeckApp>,
     tab_id: String,
     pane_id: String,
 }
 
-impl PaneZoomControl {
+impl PaneHeaderControls {
     fn new(owner: WeakEntity<DeckApp>, tab_id: &str, pane_id: &str) -> Self {
         Self {
             owner,
@@ -208,7 +208,7 @@ impl PaneZoomControl {
     }
 
     /// Build the shared title-bar zoom button for this pane.
-    pub(crate) fn button(&self, id_prefix: &str, zoomed: bool, cx: &App) -> Button {
+    pub(crate) fn zoom_button(&self, id_prefix: &str, zoomed: bool, cx: &App) -> Button {
         let shortcut = cx
             .global::<Prefs>()
             .shortcuts
@@ -238,6 +238,25 @@ impl PaneZoomControl {
                 cx.stop_propagation();
                 let _ = owner.update(cx, |app, cx| {
                     app.dock_pane_toggle_zoom(&tab_id, &pane_id, cx);
+                });
+            })
+    }
+
+    /// Build the shared top-right close button for this pane.
+    pub(crate) fn close_button(&self, id_prefix: &str, cx: &App) -> Button {
+        let shortcut = cx.global::<Prefs>().shortcuts.get("close_pane").cloned();
+        let owner = self.owner.clone();
+        let pane_id = self.pane_id.clone();
+        Button::new(SharedString::from(format!("{id_prefix}-{}", self.pane_id)))
+            .icon(IconName::Close)
+            .tooltip(title_button_tooltip(tr("关闭窗格"), shortcut.as_deref()))
+            .ghost()
+            .xsmall()
+            .tab_stop(false)
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = owner.update(cx, |app, cx| {
+                    app.dock_pane_close(&pane_id, window, cx);
                 });
             })
     }
@@ -839,25 +858,25 @@ impl DockPanePanel {
     fn attach_pane_drag(&self, cx: &mut Context<Self>) {
         let source =
             PaneDragSource::for_panel(PanelId::from(cx.entity().entity_id()), self.pane_id.clone());
-        let zoom = PaneZoomControl::new(self.owner.clone(), &self.tab_id, &self.pane_id);
+        let controls = PaneHeaderControls::new(self.owner.clone(), &self.tab_id, &self.pane_id);
         match &self.content {
             PaneDockContent::Chat(pane) => {
-                pane.update(cx, |pane,cx| {
-                    pane.drag=Some(source);
-                    pane.zoom=Some(zoom);
+                pane.update(cx, |pane, cx| {
+                    pane.drag = Some(source);
+                    pane.controls = Some(controls);
                     cx.notify();
                 });
             }
             PaneDockContent::Editor(pane) => {
                 pane.update(cx, |pane, cx| {
                     pane.set_pane_drag(Some(source), cx);
-                    pane.set_pane_zoom_control(Some(zoom), cx);
+                    pane.set_pane_controls(Some(controls), cx);
                 });
             }
             PaneDockContent::Diff(pane) => {
                 pane.update(cx, |pane, cx| {
                     pane.set_pane_drag(Some(source), cx);
-                    pane.set_pane_zoom_control(Some(zoom), cx);
+                    pane.set_pane_controls(Some(controls), cx);
                 });
             }
             PaneDockContent::Terminal(_)
@@ -1056,8 +1075,8 @@ impl Panel for DockPanePanel {
             }
             match button {
                 TerminalTitleButton::Zoom => {
-                    let control = PaneZoomControl::new(owner.clone(), &tab_id, &pane_id);
-                    buttons.push(control.button("terminal-title-zoom", self.zoomed, cx));
+                    let control = PaneHeaderControls::new(owner.clone(), &tab_id, &pane_id);
+                    buttons.push(control.zoom_button("terminal-title-zoom", self.zoomed, cx));
                 }
                 TerminalTitleButton::LineTimestamps if is_terminal => {
                     let owner = owner.clone();
@@ -1168,27 +1187,8 @@ impl Panel for DockPanePanel {
                     );
                 }
                 TerminalTitleButton::Close => {
-                    let owner = owner.clone();
-                    let pane_id = pane_id.clone();
-                    buttons.push(
-                        Button::new(SharedString::from(format!(
-                            "terminal-title-close-{pane_id}"
-                        )))
-                        .icon(IconName::Close)
-                        .tooltip(title_button_tooltip(
-                            tr("关闭窗格"),
-                            shortcuts.get("close_pane").map(String::as_str),
-                        ))
-                        .ghost()
-                        .xsmall()
-                        .tab_stop(false)
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_close(&pane_id, window, cx);
-                            });
-                        }),
-                    );
+                    let control = PaneHeaderControls::new(owner.clone(), &tab_id, &pane_id);
+                    buttons.push(control.close_button("terminal-title-close", cx));
                 }
                 TerminalTitleButton::LineTimestamps | TerminalTitleButton::OpenWorkspace => {}
             }

@@ -328,6 +328,44 @@ fn chat_claude_queued_image_and_command_discovery() {
 }
 
 #[test]
+fn chat_claude_changes_mode_without_resolving_a_pending_approval() {
+    let mut p = Protocol::new(Driver::Claude, "/work".into(), None);
+    p.receive(&json!({"type":"control_response","response":{"request_id":"init","response":{}}})).unwrap();
+    p.input(ChatInput::Prompt { text: "go".into() }).unwrap();
+    p.receive(&json!({"type":"control_request","request_id":"tool","request":{
+        "subtype":"can_use_tool","tool_name":"Edit","input":{"file":"a"}
+    }})).unwrap();
+    let ticket = take(&mut p).1.into_iter().find_map(|e| match e {
+        Event::Permission { ticket, .. } => Some(ticket),
+        _ => None,
+    }).unwrap();
+    p.input(ChatInput::SetMode { id: "acceptEdits".into() }).unwrap();
+    let (writes, events) = take(&mut p);
+    assert!(events.is_empty());
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["request"]["subtype"], "set_permission_mode");
+    p.receive(&json!({"type":"control_response","response":{"request_id":"mode","subtype":"success"}})).unwrap();
+    assert!(matches!(&take(&mut p).1[..], [Event::Modes { current, error: None, .. }] if current == "acceptEdits"));
+    p.input(ChatInput::Permission { ticket, allow: false }).unwrap();
+    assert_eq!(take(&mut p).0[0]["response"]["request_id"], "tool");
+}
+
+#[test]
+fn chat_codex_mode_change_during_a_turn_applies_at_next_start() {
+    let mut p = Protocol::new(Driver::Codex, "/work".into(), None);
+    p.receive(&json!({"id":2,"result":{"thread":{"id":"t"}}})).unwrap();
+    p.input(ChatInput::Prompt { text:"one".into() }).unwrap();
+    take(&mut p);
+    p.input(ChatInput::SetMode { id:"acceptEdits".into() }).unwrap();
+    let (writes, events) = take(&mut p);
+    assert!(writes.is_empty());
+    assert!(matches!(&events[..], [Event::Modes { current, error: None, .. }] if current == "acceptEdits"));
+    p.receive(&json!({"method":"turn/completed","params":{"turn":{"status":"completed"}}})).unwrap();
+    p.input(ChatInput::Prompt { text:"two".into() }).unwrap();
+    assert_eq!(take(&mut p).0[0]["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+}
+
+#[test]
 fn codex_permission_changes_explicitly_restore_sandbox_and_reviewer() {
     let mut p=Protocol::new(Driver::Codex,"/work".into(),None);
     p.receive(&json!({"id":2,"result":{"thread":{"id":"t"}}})).unwrap();
@@ -368,10 +406,16 @@ fn acp_uses_only_advertised_modes_and_waits_for_reply(){
     take(&mut p);
     p.input(ChatInput::SetMode{id:"bypassPermissions".into()}).unwrap();
     assert!(take(&mut p).0.is_empty());
+    p.input(ChatInput::Prompt { text: "go".into() }).unwrap();
+    take(&mut p);
     p.input(ChatInput::SetMode{id:"edit".into()}).unwrap();
     let (writes,events)=take(&mut p);
     assert!(events.is_empty());
     assert_eq!(writes[0]["method"],"session/set_mode");
+    p.receive(&json!({"method":"session/update","params":{"sessionId":"s","update":{
+        "sessionUpdate":"current_mode_update","currentModeId":"edit"
+    }}})).unwrap();
+    assert!(take(&mut p).1.is_empty());
     p.receive(&json!({"id":9,"result":{}})).unwrap();
     assert!(matches!(&take(&mut p).1[0],Event::Modes{current,error:None,..} if current=="edit"));
 }

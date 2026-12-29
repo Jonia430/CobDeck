@@ -925,12 +925,12 @@ _version: 2
 "命令列表已更改，请重新打开":
   en: "Commands have changed. Reopen this dialog."
   zh-CN: "命令列表已更改，请重新打开"
-"请先切换到空闲的终端提示符":
-  en: "Switch to an idle shell prompt first"
-  zh-CN: "请先切换到空闲的终端提示符"
-"点击命令或按回车填入首条结果，不自动执行":
-  en: "Click a command or press Enter for the first match. Commands are inserted without running."
-  zh-CN: "点击命令或按回车填入首条结果，不自动执行"
+"请先切换到可输入的面板":
+  en: "Switch to an editable pane first"
+  zh-CN: "请先切换到可输入的面板"
+"双击命令填入当前面板，或按回车填入首条结果":
+  en: "Double-click to insert into the current pane, or press Enter for the first match."
+  zh-CN: "双击命令填入当前面板，或按回车填入首条结果"
 "暂无快捷命令":
   en: "No saved commands yet"
   zh-CN: "暂无快捷命令"
@@ -2530,6 +2530,9 @@ _version: 2
   en: "Permissions"
   zh-CN: "权限控制"
 
+"权限更改从下一轮生效":
+  en: "Permission changes apply next turn"
+  zh-CN: "权限更改从下一轮生效"
 "请求批准":
   en: "Ask for approval"
   zh-CN: "请求批准"

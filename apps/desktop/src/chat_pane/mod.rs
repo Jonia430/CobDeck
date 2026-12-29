@@ -22,7 +22,7 @@ use serde::{Deserialize,Serialize};
 
 use crate::backend::Backend;
 use crate::i18n::tr;
-use crate::pane_dock::{PaneDragSource, PaneZoomControl};
+use crate::pane_dock::{PaneDragSource, PaneHeaderControls};
 use crate::terminal_pane::PaneStatus;
 use crate::{prefs, runtime};
 
@@ -33,7 +33,6 @@ enum Notice {
 }
 
 pub(crate) enum ChatPaneEvent {
-    Close,
     Changed,
     Finished,
     Terminal { title: String, command: String },
@@ -116,7 +115,7 @@ pub(crate) struct ChatPane {
     branch: SharedString,
 
     pub(crate) drag: Option<PaneDragSource>,
-    pub(crate) zoom: Option<PaneZoomControl>,
+    pub(crate) controls: Option<PaneHeaderControls>,
     pub(crate) zoomed: bool,
     saves: async_channel::Sender<Vec<u8>>,
 }
@@ -280,7 +279,7 @@ impl ChatPane {
             sessions:Default::default(), notice:None, usage:None, account:None,
             completion:Default::default(), permissions:Default::default(), ready:false,
             drag: None,
-            zoom: None,
+            controls: None,
             zoomed: false,
             saves,
         };
@@ -438,6 +437,10 @@ impl ChatPane {
 
             cx.notify();
         }
+    }
+
+    pub(crate) fn command_target(&self) -> crate::quick_commands::Target {
+        crate::quick_commands::Target::new(&self.input, |input| input.is_editable())
     }
 
     pub(crate) fn focus(&self,window:&mut Window,cx:&mut App) {
@@ -725,7 +728,10 @@ impl ChatPane {
                 self.permissions.choices=choices;
                 self.permissions.current=current;
                 self.permissions.pending=false;
-                if error.is_some(){self.error=error;}
+                if let Some(message) = error {
+                    // A rejected mode change does not fail the running turn.
+                    self.notice = Some(Notice::Message(message));
+                }
             }
             ChatEvent::Models{choices}=>self.models=choices,
             ChatEvent::Text { text } => {

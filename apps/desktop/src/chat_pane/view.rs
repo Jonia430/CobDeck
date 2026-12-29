@@ -41,17 +41,14 @@ impl ChatPane {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatPaneEvent::NewTerminal))),
             )
             .children(
-                self.zoom
+                self.controls
                     .as_ref()
-                    .map(|control| control.button("chat-zoom", self.zoomed, cx)),
+                    .map(|controls| controls.zoom_button("chat-zoom", self.zoomed, cx)),
             )
-            .child(
-                Button::new("chat-close")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::X)
-                    .tooltip(tr("关闭窗格"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatPaneEvent::Close))),
+            .children(
+                self.controls
+                    .as_ref()
+                    .map(|controls| controls.close_button("chat-close", cx)),
             )
             .into_any_element()
     }

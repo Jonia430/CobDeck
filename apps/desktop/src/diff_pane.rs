@@ -32,7 +32,7 @@ use gpui_kit::{
 
 use crate::backend::Backend;
 use crate::i18n::{tr, tr_args};
-use crate::pane_dock::{PaneDragSource, PaneZoomControl};
+use crate::pane_dock::{PaneDragSource, PaneHeaderControls};
 use crate::prefs::{self, DiffViewMode, Prefs};
 use crate::runtime;
 use crate::server_backend::ServerFs;
@@ -228,8 +228,8 @@ pub struct DiffPane {
     selection_auto_scroll: AutoScroll,
     /// Drag handle supplied by the hosting Dock panel; `None` outside the Dock.
     pane_drag: Option<PaneDragSource>,
-    /// Maximize/restore handle supplied by the hosting Dock panel.
-    pane_zoom: Option<PaneZoomControl>,
+    /// Maximize/restore and close handles supplied by the hosting Dock panel.
+    pane_controls: Option<PaneHeaderControls>,
     /// Whether the hosting pane is currently zoomed.
     pane_zoomed: bool,
     _find_sub: Subscription,
@@ -345,7 +345,7 @@ impl DiffPane {
             selection_drag: None,
             selection_auto_scroll: AutoScroll::default(),
             pane_drag: None,
-            pane_zoom: None,
+            pane_controls: None,
             pane_zoomed: false,
             _find_sub: find_sub,
         };
@@ -358,12 +358,12 @@ impl DiffPane {
         cx.notify();
     }
 
-    pub(crate) fn set_pane_zoom_control(
+    pub(crate) fn set_pane_controls(
         &mut self,
-        control: Option<PaneZoomControl>,
+        controls: Option<PaneHeaderControls>,
         cx: &mut Context<Self>,
     ) {
-        self.pane_zoom = control;
+        self.pane_controls = controls;
         cx.notify();
     }
 
@@ -947,9 +947,14 @@ impl DiffPane {
                     }))
             }))
             .children(
-                self.pane_zoom
+                self.pane_controls
                     .as_ref()
-                    .map(|control| control.button("diff-pane-zoom", self.pane_zoomed, cx)),
+                    .map(|controls| controls.zoom_button("diff-pane-zoom", self.pane_zoomed, cx)),
+            )
+            .children(
+                self.pane_controls
+                    .as_ref()
+                    .map(|controls| controls.close_button("diff-pane-close", cx)),
             )
             .into_any_element()
     }

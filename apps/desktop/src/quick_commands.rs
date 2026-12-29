@@ -1,15 +1,14 @@
 use crate::{i18n::tr, prefs};
-use cob_term_gpui::TerminalView;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, Focusable as _, Render, Subscription, WeakEntity, Window, div, px,
+    App, Context, Entity, EntityInputHandler, Focusable as _, Render, Subscription, Window, div, px,
 };
 use std::path::Path;
 
@@ -51,12 +50,40 @@ fn save(path: &Path, previous: &[Command], commands: &[Command]) -> Result<(), S
     cob_persist::write_atomic(path, &bytes).map_err(|e| e.to_string())
 }
 
+/// Capture the original control before the dialog takes focus. Use the same
+/// text commit as typing so selection, undo and the clipboard stay native.
+#[derive(Clone)]
+pub(crate) struct Target(std::rc::Rc<dyn Fn(&str, &mut Window, &mut App) -> bool>);
+
+impl Target {
+    pub(crate) fn new<T: EntityInputHandler + 'static>(
+        entity: &Entity<T>,
+        editable: fn(&T) -> bool,
+    ) -> Self {
+        let weak = entity.downgrade();
+        Self(std::rc::Rc::new(move |text, window, cx| {
+            weak.update(cx, |input, cx| {
+                if !editable(input) {
+                    return false;
+                }
+                input.replace_text_in_range(None, text, window, cx);
+                true
+            })
+            .unwrap_or(false)
+        }))
+    }
+
+    pub(crate) fn insert(&self, text: &str, window: &mut Window, cx: &mut App) -> bool {
+        !text.trim().is_empty() && !text.chars().any(char::is_control) && (self.0)(text, window, cx)
+    }
+}
+
 struct Picker {
-    target: Option<WeakEntity<TerminalView>>,
+    target: Option<Target>,
     commands: Vec<Command>,
     query: Entity<InputState>,
     name: Entity<InputState>,
-    text: Entity<InputState>,
+    text: Entity<TextareaState>,
     editing: Option<usize>,
     deleting: bool,
     error: Option<String>,
@@ -67,12 +94,17 @@ fn path() -> std::path::PathBuf {
     prefs::ensure_state_dir().join("quick-commands.json")
 }
 
-pub(crate) fn open(target: Option<WeakEntity<TerminalView>>, window: &mut Window, cx: &mut App) {
+pub(crate) fn open(target: Option<Target>, window: &mut Window, cx: &mut App) {
     let picker =
         cx.new(|cx: &mut Context<Picker>| {
             let query = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索名称或命令")));
             let name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("命令名称（可选）")));
-            let text = cx.new(|cx| InputState::new(window, cx).placeholder(tr("输入单行命令")));
+            let text = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(12)
+                    .soft_wrap(true)
+                    .placeholder(tr("输入单行命令"))
+            });
             let search =
                 cx.subscribe_in(&query, window, |this, _, event: &InputEvent, window, cx| {
                     match event {
@@ -107,7 +139,7 @@ pub(crate) fn open(target: Option<WeakEntity<TerminalView>>, window: &mut Window
     let focus = picker.read(cx).query.read(cx).focus_handle(cx);
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
-            .w(px(620.))
+            .w(px(760.))
             .title(tr("快捷命令"))
             // The search field handles Enter. A miss must leave the dialog open.
             .on_ok(|_, _, _| false)
@@ -121,20 +153,14 @@ impl Picker {
         let Some(command) = self.commands.get(index) else {
             return;
         };
-        let focus = self.target.as_ref().and_then(|target| {
-            target
-                .update(cx, |view, cx| {
-                    view.insert_command(&command.text, cx)
-                        .then(|| view.focus_handle.clone())
-                })
-                .ok()
-                .flatten()
-        });
-        if let Some(focus) = focus {
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|target| target.insert(&command.text, window, cx))
+        {
             window.close_dialog(cx);
-            window.focus(&focus, cx);
         } else {
-            self.error = Some(tr("请先切换到空闲的终端提示符"));
+            self.error = Some(tr("请先切换到可输入的面板"));
             cx.notify();
         }
     }
@@ -212,7 +238,7 @@ impl Render for Picker {
         let body = v_flex().gap_3().w_full().text_sm();
         let body = if let Some(index) = self.editing {
             body.child(Input::new(&self.name))
-                .child(Input::new(&self.text))
+                .child(Textarea::new(&self.text).w_full().h(px(280.)))
                 .child(
                     div()
                         .text_xs()
@@ -275,7 +301,13 @@ impl Render for Picker {
                         el.child(div().truncate().child(cmd.name.clone()))
                     })
                     .child(div().truncate().text_color(muted).child(cmd.text.clone()))
-                    .on_click(cx.listener(move |this, _, w, cx| this.insert(i, w, cx)));
+                    .on_click(
+                        cx.listener(move |this, event: &gpui_kit::ClickEvent, w, cx| {
+                            if event.click_count() == 2 {
+                                this.insert(i, w, cx);
+                            }
+                        }),
+                    );
                 list = list.child(
                     h_flex().flex_shrink_0().gap_2().child(entry).child(
                         Button::new(("edit-command", i))
@@ -313,7 +345,7 @@ impl Render for Picker {
                 div()
                     .text_xs()
                     .text_color(muted)
-                    .child(tr("点击命令或按回车填入首条结果，不自动执行")),
+                    .child(tr("双击命令填入当前面板，或按回车填入首条结果")),
             )
         };
         body.children(
@@ -326,6 +358,33 @@ impl Render for Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::TestAppContext;
+    use gpui_kit::component::input::EditorState;
+
+    #[gpui_kit::test]
+    fn insert_replaces_selection_in_chat_and_editor(cx: &mut TestAppContext) {
+        cx.update(|cx| gpui_kit::init(cx));
+        cx.add_window_view(|window, cx| {
+            let chat = cx.new(|cx| TextareaState::new(window, cx).default_value("a-b"));
+            let editor = cx.new(|cx| EditorState::new(window, cx).default_value("a-b"));
+            chat.update(cx, |state, cx| {
+                state.set_selections(vec![(1..2, false)], cx)
+            });
+            editor.update(cx, |state, cx| {
+                state.set_selections(vec![(1..2, false)], cx)
+            });
+            let draft = Target::new(&chat, |input| input.is_editable());
+            let file = Target::new(&editor, |input| input.is_editable());
+            assert!(draft.insert("命令", window, cx));
+            assert!(file.insert("命令", window, cx));
+            assert_eq!(chat.read(cx).value().as_ref(), "a命令b");
+            assert_eq!(editor.read(cx).text().to_string(), "a命令b");
+            editor.update(cx, |state, cx| state.set_readonly(true, cx));
+            assert!(!file.insert("ignored", window, cx));
+            let view = cx.new(|_| gpui_kit::EmptyView);
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+    }
 
     fn sample() -> Command {
         Command {
