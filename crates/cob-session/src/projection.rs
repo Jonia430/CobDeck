@@ -89,8 +89,8 @@ impl From<Command> for ProjectionCommand {
             Command::Scroll(delta) => Self::Scroll(delta),
             Command::ScrollToBottom => Self::ScrollToBottom,
             Command::ScrollTo(offset) => Self::ScrollTo(offset),
-            Command::Search { query, limit } => Self::Search { query, limit },
-            Command::CopyRange(range) => Self::CopyRange(range),
+            Command::Search { query, limit, .. } => Self::Search { query, limit },
+            Command::CopyRange(range, _) => Self::CopyRange(range),
             Command::Focus(focused) => Self::Focus(focused),
             Command::SetAgent { agent, source } => Self::SetAgent { agent, source },
             Command::MarkSeen => Self::MarkSeen,
@@ -125,6 +125,12 @@ impl ProjectionPeer {
     /// suppressed). Returns whether a frame was published and the UI woken.
     pub fn publish_frame(&self, frame: Frame) -> bool {
         self.frames.publish(Arc::new(frame))
+    }
+
+    /// Initialize metadata before the first frame wakes the view. This is
+    /// the attach baseline, not a separate metadata change.
+    pub fn initialize_title(&self, title: String) {
+        Arc::make_mut(&mut *self.meta.lock()).title = Some(title);
     }
 
     /// Replace the metadata snapshot and wake the UI with [`SessionEvent::Meta`].

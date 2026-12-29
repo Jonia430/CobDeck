@@ -5,7 +5,7 @@
 #   .\scripts\dev.ps1 -Release     # release binary
 #   .\scripts\dev.ps1 -Watch       # rebuild + relaunch on every save
 #
-# This builds apps/desktop (Cargo package cobdeck).
+# The desktop and its local server use the same Cargo profile.
 #
 # `-Watch` needs cargo-watch: `cargo install cargo-watch`.
 
@@ -17,10 +17,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'env.ps1')
+. (Join-Path $PSScriptRoot 'release-common.ps1')
 Set-Location $root
 
 $profileName = if ($Release) { 'release' } else { 'debug' }
-$exe = Join-Path $root "target\$profileName\cobdeck.exe"
+$exeDir = Join-Path (Get-CobDeckTargetDirectory $root) $profileName
+$exe = Join-Path $exeDir 'cobdeck.exe'
+$server = Join-Path $exeDir 'cobdeck-server.exe'
 
 # Development runs use `.cobdeck` beside target\<profile>\cobdeck.exe.
 # An explicit COBDECK_STATE_DIR still wins.
@@ -35,8 +38,8 @@ $stateLabel = if ($env:COBDECK_STATE_DIR) {
 Install-ConPtyRuntime (Split-Path $exe)
 
 if ($NoBuild) {
-    if (-not (Test-Path $exe)) {
-        throw "no binary at $exe. Run .\scripts\dev.ps1 once without -NoBuild."
+    if (-not (Test-Path -LiteralPath $exe) -or -not (Test-Path -LiteralPath $server)) {
+        throw "incomplete desktop/server pair under $exeDir. Run .\scripts\dev.ps1 once without -NoBuild."
     }
     Write-Host "launching $exe (state: $stateLabel)"
     Start-Process -FilePath $exe -WorkingDirectory $root
@@ -49,17 +52,23 @@ if (-not $env:COBDECK_SERVER_ASSETS_DIR) {
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
 
+$serverArgs = @('build', '-p', 'cobdeck-server', '--bin', 'cobdeck-server')
 $cargoArgs = @('run', '-p', 'cobdeck', '--bin', 'cobdeck')
-if ($Release) { $cargoArgs += '--release' }
+if ($Release) {
+    $cargoArgs += '--release'
+    $serverArgs += '--release'
+}
 
 if ($Watch) {
     if (-not (Get-Command cargo-watch -ErrorAction SilentlyContinue)) {
         throw "cargo-watch is not installed. Run: cargo install cargo-watch"
     }
-    & cargo watch -x ($cargoArgs -join ' ')
+    & cargo watch -x ($serverArgs -join ' ') -x ($cargoArgs -join ' ')
     exit $LASTEXITCODE
 }
 
+& cargo @serverArgs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "state: $stateLabel"
 & cargo @cargoArgs
 exit $LASTEXITCODE

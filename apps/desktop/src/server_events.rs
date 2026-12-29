@@ -2,12 +2,19 @@
 //!
 //! `ServerFs::subscribe_events` delivers [`EventView`] frames. This module
 //! validates their workspace, generation and sequence position and maps them
-//! to the same refresh actions the local file watcher performs. Keeping the
+//! to refresh actions for the visible dock. Keeping the
 //! mapping free of GPUI lets the shell own the subscription task while these
 //! rules stay unit-testable.
 
 use cob_server_client::EventView;
-use cob_server_core::WatchBatch;
+/// UI invalidations decoded from the wire. No native watcher lives here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WatchBatch {
+    pub paths: Vec<String>,
+    pub tree_paths: Vec<String>,
+    pub overflow: bool,
+    pub git_changed: bool,
+}
 use cob_server_protocol::{
     EventsLaggedPayload, EventsSinceResult, FilesChangedPayload, GitChangedPayload,
     TOPIC_EVENTS_LAGGED, TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED,
@@ -349,7 +356,7 @@ mod tests {
         ));
         assert_eq!(
             decision,
-            EventDecision::Apply(ServerEventAction::Files(cob_server_core::WatchBatch {
+            EventDecision::Apply(ServerEventAction::Files(WatchBatch {
                 paths: vec!["src/new.rs".into()],
                 tree_paths: vec!["src/new.rs".into()],
                 overflow: false,
@@ -367,7 +374,7 @@ mod tests {
         event.payload["paths"] = serde_json::json!(["src/edited.rs"]);
         assert_eq!(
             cursor.on_event(&event),
-            EventDecision::Apply(ServerEventAction::Files(cob_server_core::WatchBatch {
+            EventDecision::Apply(ServerEventAction::Files(WatchBatch {
                 paths: vec!["src/edited.rs".into()],
                 ..Default::default()
             }))
@@ -380,7 +387,7 @@ mod tests {
         let decision = cursor.on_event(&files_event(41, 12, WORKSPACE, &[], true, false));
         assert_eq!(
             decision,
-            EventDecision::Apply(ServerEventAction::Files(cob_server_core::WatchBatch {
+            EventDecision::Apply(ServerEventAction::Files(WatchBatch {
                 paths: Vec::new(),
                 tree_paths: Vec::new(),
                 overflow: true,
@@ -552,14 +559,14 @@ mod tests {
             cursor.on_backfill(&result),
             BackfillDecision::Apply {
                 actions: vec![
-                    ServerEventAction::Files(cob_server_core::WatchBatch {
+                    ServerEventAction::Files(WatchBatch {
                         paths: vec!["src/a.rs".into()],
                         tree_paths: vec!["src/a.rs".into()],
                         overflow: false,
                         git_changed: true,
                     }),
                     ServerEventAction::Git,
-                    ServerEventAction::Files(cob_server_core::WatchBatch {
+                    ServerEventAction::Files(WatchBatch {
                         paths: Vec::new(),
                         tree_paths: Vec::new(),
                         overflow: true,

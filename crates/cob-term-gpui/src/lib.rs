@@ -586,6 +586,7 @@ pub struct TerminalView {
     /// Cell metrics last sent to the session actor, in device-independent
     /// pixels. Programs query them with CSI 14 t / 16 t.
     last_cell_size: (u16, u16),
+    measured_grid: Option<(u16, u16)>,
     /// A visual bell is showing until this instant. BEL arrives as a session
     /// event, so a dropped frame cannot swallow it.
     bell_until: Option<std::time::Instant>,
@@ -800,6 +801,7 @@ impl TerminalView {
             metrics_cache: RefCell::new(None),
             resize: ResizeState::default(),
             last_cell_size: (0, 0),
+            measured_grid: None,
             bell_until: None,
             exit: None,
             error: None,
@@ -995,6 +997,7 @@ impl TerminalView {
         // Under `ResizePolicy::Manual` (projection sessions) pane bounds only
         // change the display viewport; the authoritative grid stays put until
         // an explicit `resize_session`.
+        self.measured_grid = Some((cols, rows));
         if let Some(command) = self.resize.auto_resize(cols, rows) {
             self.send_resize(command);
             // Reflow moved the prompt; the grid anchor no longer names it.
@@ -1009,6 +1012,12 @@ impl TerminalView {
             ResizeCommand::Initial { cols, rows } => self.session.resize_initial(cols, rows),
             ResizeCommand::Resize { cols, rows } => self.session.resize(cols, rows),
         }
+    }
+
+    /// Most recent usable viewport, in cells. Reading it does not resize
+    /// the shared terminal. A manual view may offer this size to the user.
+    pub fn measured_grid(&self) -> Option<(u16, u16)> {
+        self.measured_grid
     }
 
     /// How pane measurements currently map to the session's logical grid.

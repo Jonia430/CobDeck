@@ -1504,7 +1504,6 @@ dependencies = [
  "cob-secret",
  "cob-server-bootstrap",
  "cob-server-client",
- "cob-server-core",
  "cob-server-protocol",
  "cob-session",
  "cob-ssh",
@@ -1523,6 +1522,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tree-sitter",
@@ -1537,11 +1537,14 @@ version = "0.2.7"
 dependencies = [
  "anyhow",
  "cob-brand",
+ "cob-layout",
+ "cob-persist",
  "cob-server-bootstrap",
  "cob-server-client",
  "cob-server-core",
  "cob-server-protocol",
  "cob-ssh",
+ "cob-workspace",
  "dirs 6.0.0",
  "env_logger",
  "libc",
@@ -1551,6 +1554,7 @@ dependencies = [
  "sha1",
  "tempfile",
  "tokio",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

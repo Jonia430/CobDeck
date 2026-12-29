@@ -224,7 +224,7 @@ async fn prepare_install(
     }
     let root = isolated_root(&install.state_root);
     let check = format!("if [ -d {} ]; then echo isolated; fi", shell_quote(&root));
-    let output = transport.exec(&check).await?;
+    let output = ServerTransport::exec(&transport, &check).await?;
     anyhow::ensure!(
         output.success,
         "Server runtime check failed: {}",

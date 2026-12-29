@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use cob_agent::{AgentHealth, AgentView, DiscoveryOptions, discover_local, resolve_registry};
+use crate::server_events::WatchBatch;
+use cob_agent::{AgentHealth, AgentView, resolve_registry};
 use cob_connections::{RecentEntry, RecentStore};
 use cob_fs::{Cancellation, DeleteOutcome, Entry, EntryKind, FindHit, FsError};
 use cob_git::{CommitOptions, GitCommit, GitStatus};
@@ -20,7 +21,6 @@ use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use cob_search::SearchOptions;
 use cob_secret::SecretString;
 use cob_server_client::Client;
-use cob_server_core::{WatchBatch, WorkspaceWatcher};
 use cob_server_protocol::{GitLogResult, GitStatusResult};
 use cob_ssh::{ConnectionState, SshAuth, SshConfig, SshControl};
 use cob_workspace::{SidebarNode, Workspace, WorkspaceSet};
@@ -447,58 +447,64 @@ fn palette_path_text(query: &str) -> Option<&str> {
     Some(text)
 }
 
-/// Resolve a command-palette query that names a real file. Relative paths are
-/// resolved from the active workspace, while absolute paths may point anywhere
-/// on the local machine.
-fn palette_file_path(query: &str, workspace_root: Option<&Path>) -> Option<PathBuf> {
-    let text = palette_path_text(query)?;
-    let requested = PathBuf::from(text);
-    let candidate = if requested.is_absolute() {
-        requested
-    } else {
-        workspace_root?.join(requested)
-    };
-    let canonical = std::fs::canonicalize(candidate).ok()?;
-    canonical.is_file().then_some(canonical)
+/// Classify a native path without touching the filesystem during render.
+/// Existence and file type are checked by the same server probe as on SSH.
+fn palette_local_path(query: &str, root: &Path) -> Option<PalettePath> {
+    use std::path::Component;
+    let requested = root.join(palette_path_text(query)?);
+    if !requested.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in requested.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    if normalized == root || normalized.file_name().is_none() {
+        return None;
+    }
+    let absolute = normalized.to_str()?.to_owned();
+    Some(match normalized.strip_prefix(root) {
+        Ok(relative) => PalettePath::Workspace {
+            relative: relative.to_str()?.replace('\\', "/"),
+            absolute,
+        },
+        Err(_) => PalettePath::External { absolute },
+    })
 }
 
-fn workspace_file_path(root: &Path, path: &Path) -> Option<String> {
-    let relative = path.strip_prefix(root).ok()?;
-    let relative = relative.to_string_lossy().replace('\\', "/");
-    (!relative.is_empty()).then_some(relative)
-}
-
-/// A remote file addressed by the command palette. Workspace-relative paths
-/// go through the workspace backend; absolute paths outside it get a backend
-/// rooted at their parent, like an external local file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum RemotePalettePath {
+enum PalettePath {
     Workspace { relative: String, absolute: String },
     External { absolute: String },
 }
 
-impl RemotePalettePath {
+impl PalettePath {
     fn into_target(self, ws_id: String) -> PaletteFileTarget {
         match self {
-            Self::Workspace { relative, absolute } => PaletteFileTarget::RemoteWorkspace {
+            Self::Workspace { relative, absolute } => PaletteFileTarget::Workspace {
                 ws_id,
                 relative,
                 absolute,
             },
-            Self::External { absolute } => PaletteFileTarget::RemoteExternal { ws_id, absolute },
+            Self::External { absolute } => PaletteFileTarget::External { ws_id, absolute },
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PaletteFileTarget {
-    Local(PathBuf),
-    RemoteWorkspace {
+    Workspace {
         ws_id: String,
         relative: String,
         absolute: String,
     },
-    RemoteExternal {
+    External {
         ws_id: String,
         absolute: String,
     },
@@ -507,22 +513,21 @@ enum PaletteFileTarget {
 impl PaletteFileTarget {
     fn label_path(&self) -> String {
         match self {
-            Self::Local(path) => path.to_string_lossy().into_owned(),
-            Self::RemoteWorkspace { absolute, .. } | Self::RemoteExternal { absolute, .. } => {
+            Self::Workspace { absolute, .. } | Self::External { absolute, .. } => {
                 absolute.clone()
             }
         }
     }
 }
 
-/// The asynchronous remote path probe behind the command palette.
+/// The asynchronous server path probe behind the command palette.
 #[derive(Default)]
-struct RemotePaletteLookup {
+struct PaletteLookup {
     /// The query whose probe is stored in `resolved`.
     query: String,
     /// Bumped per query/close; a late Server probe for an older query is dropped.
     generation: u64,
-    resolved: Option<RemotePalettePath>,
+    resolved: Option<PalettePath>,
 }
 
 /// Canonicalize a POSIX absolute path lexically. Remote paths are POSIX, so a
@@ -556,7 +561,7 @@ fn posix_relative_to(root: &str, path: &str) -> Option<String> {
 /// Interpret a command-palette query as a remote file path. Relative paths
 /// and `~/` are resolved against the active workspace root and the remote
 /// login directory; absolute paths outside the workspace stay absolute.
-fn palette_remote_path(query: &str, workspace_root: &str, home: &str) -> Option<RemotePalettePath> {
+fn palette_remote_path(query: &str, workspace_root: &str, home: &str) -> Option<PalettePath> {
     let text = palette_path_text(query)?;
     if text.contains('\0') || text.chars().any(char::is_control) {
         return None;
@@ -585,8 +590,8 @@ fn palette_remote_path(query: &str, workspace_root: &str, home: &str) -> Option<
         return None;
     }
     match posix_relative_to(&root, &absolute) {
-        Some(relative) => Some(RemotePalettePath::Workspace { relative, absolute }),
-        None => Some(RemotePalettePath::External { absolute }),
+        Some(relative) => Some(PalettePath::Workspace { relative, absolute }),
+        None => Some(PalettePath::External { absolute }),
     }
 }
 
@@ -3358,19 +3363,9 @@ fn loaded_dirs_for_watch(
     affected
 }
 
-fn watcher_event_is_current(
-    tool_visible: bool,
-    active_ws: &str,
-    watcher_ws: &str,
-    watcher_generation: u64,
-    current_generation: u64,
-) -> bool {
-    tool_visible && active_ws == watcher_ws && watcher_generation == current_generation
-}
-
 #[cfg(test)]
 mod watch_tests {
-    use super::{loaded_dirs_for_watch, watcher_event_is_current};
+    use super::loaded_dirs_for_watch;
     use std::collections::{HashMap, HashSet};
     #[test]
     fn only_loaded_directories_are_invalidated() {
@@ -3417,13 +3412,6 @@ mod watch_tests {
         );
     }
 
-    #[test]
-    fn watcher_events_are_scoped_to_the_active_workspace_generation() {
-        assert!(watcher_event_is_current(true, "w2", "w2", 7, 7));
-        assert!(!watcher_event_is_current(true, "w1", "w2", 7, 7));
-        assert!(!watcher_event_is_current(true, "w2", "w2", 6, 7));
-        assert!(!watcher_event_is_current(false, "w2", "w2", 7, 7));
-    }
 }
 
 static LAYOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -4340,19 +4328,9 @@ mod app_shortcut_tests {
 #[cfg(test)]
 mod command_palette_path_tests {
     use super::{
-        RemotePalettePath, normalize_posix_absolute, palette_file_path, palette_path_text,
-        palette_remote_path, workspace_file_path,
+        PalettePath, normalize_posix_absolute, palette_local_path, palette_path_text,
+        palette_remote_path,
     };
-    use std::path::PathBuf;
-
-    fn temp_root(name: &str) -> PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("cobdeck-palette-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        path
-    }
 
     #[test]
     fn copied_quoted_paths_are_accepted() {
@@ -4372,41 +4350,30 @@ mod command_palette_path_tests {
     }
 
     #[test]
-    fn workspace_and_external_files_resolve_to_canonical_paths() {
-        let root = temp_root("paths");
-        let workspace_file = root.join("inside.txt");
-        std::fs::write(&workspace_file, "inside").unwrap();
-        let canonical_workspace_file = std::fs::canonicalize(&workspace_file).unwrap();
-
+    fn native_paths_are_classified_before_the_server_probe() {
+        let root = std::env::temp_dir().join("workspace");
+        let file = root.join("inside.txt");
+        let expected = Some(PalettePath::Workspace {
+            absolute: file.display().to_string(),
+            relative: "inside.txt".into(),
+        });
+        assert_eq!(palette_local_path("./dir/../inside.txt", &root), expected);
         assert_eq!(
-            palette_file_path("inside.txt", Some(&root)),
-            Some(canonical_workspace_file.clone())
+            palette_local_path(&format!("\"{}\"", file.display()), &root),
+            expected
         );
         assert_eq!(
-            palette_file_path(&format!("\"{}\"", workspace_file.display()), Some(&root)),
-            Some(canonical_workspace_file.clone())
+            palette_local_path("../outside.txt", &root),
+            Some(PalettePath::External {
+                absolute: root
+                    .parent()
+                    .unwrap()
+                    .join("outside.txt")
+                    .display()
+                    .to_string(),
+            })
         );
-        assert_eq!(
-            workspace_file_path(
-                &std::fs::canonicalize(&root).unwrap(),
-                &canonical_workspace_file
-            ),
-            Some("inside.txt".to_string())
-        );
-
-        let outside_dir = temp_root("outside");
-        let outside_file = outside_dir.join("note.txt");
-        std::fs::write(&outside_file, "outside").unwrap();
-        assert_eq!(
-            palette_file_path(&outside_file.display().to_string(), Some(&root)),
-            Some(std::fs::canonicalize(&outside_file).unwrap())
-        );
-        assert_eq!(palette_file_path("missing.txt", Some(&root)), None);
-
-        std::fs::remove_file(workspace_file).unwrap();
-        std::fs::remove_dir(root).unwrap();
-        std::fs::remove_file(outside_file).unwrap();
-        std::fs::remove_dir(outside_dir).unwrap();
+        assert_eq!(palette_local_path(".", &root), None);
     }
 
     #[test]
@@ -4424,47 +4391,47 @@ mod command_palette_path_tests {
     fn remote_palette_paths_resolve_inside_and_outside_the_workspace() {
         assert_eq!(
             palette_remote_path("src/main.rs", "/srv/app", "/home/dev"),
-            Some(RemotePalettePath::Workspace {
+            Some(PalettePath::Workspace {
                 relative: "src/main.rs".to_string(),
                 absolute: "/srv/app/src/main.rs".to_string(),
             })
         );
         assert_eq!(
             palette_remote_path("\"/srv/app/README.md\"", "/srv/app/", "/home/dev"),
-            Some(RemotePalettePath::Workspace {
+            Some(PalettePath::Workspace {
                 relative: "README.md".to_string(),
                 absolute: "/srv/app/README.md".to_string(),
             })
         );
         assert_eq!(
             palette_remote_path("~/app/src/lib.rs", "/home/dev", "/home/dev"),
-            Some(RemotePalettePath::Workspace {
+            Some(PalettePath::Workspace {
                 relative: "app/src/lib.rs".to_string(),
                 absolute: "/home/dev/app/src/lib.rs".to_string(),
             })
         );
         assert_eq!(
             palette_remote_path("/srv/app/./a/../b.txt", "/srv/app", "/home/dev"),
-            Some(RemotePalettePath::Workspace {
+            Some(PalettePath::Workspace {
                 relative: "b.txt".to_string(),
                 absolute: "/srv/app/b.txt".to_string(),
             })
         );
         assert_eq!(
             palette_remote_path("/etc/hosts", "/srv/app", "/home/dev"),
-            Some(RemotePalettePath::External {
+            Some(PalettePath::External {
                 absolute: "/etc/hosts".to_string(),
             })
         );
         assert_eq!(
             palette_remote_path("../other/log.txt", "/srv/app", "/home/dev"),
-            Some(RemotePalettePath::External {
+            Some(PalettePath::External {
                 absolute: "/srv/other/log.txt".to_string(),
             })
         );
         assert_eq!(
             palette_remote_path("rootfile.txt", "/", "/home/dev"),
-            Some(RemotePalettePath::Workspace {
+            Some(PalettePath::Workspace {
                 relative: "rootfile.txt".to_string(),
                 absolute: "/rootfile.txt".to_string(),
             })
@@ -5437,7 +5404,9 @@ struct Space {
     /// handed to a local filesystem or Git call.
     root: PathBuf,
     remote_root: Option<String>,
-    /// `None` while a remote workspace's Server handle is still resolving.
+    workspace_id: String,
+    registry: ServerSessionRegistry,
+    /// None until workspace.open returns on the active server connection.
     backend: Option<Backend>,
     /// A Server connect is in flight; a second activation must not open one.
     backend_connecting: bool,
@@ -5479,72 +5448,30 @@ struct Space {
 }
 
 impl Space {
-    fn new_local(
+    fn new(
         window: &mut Window,
         cx: &mut Context<DeckApp>,
-        _id: String,
-        root: PathBuf,
-    ) -> Option<Self> {
-        let backend = Backend::local(&root).ok()?;
-        let (search_input, search_sub) = new_search_input(window, cx);
-        let root_label: SharedString = root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("workspace")
-            .to_string()
-            .into();
-        let workspace_root = root.to_string_lossy().into_owned();
-
-        let files = FileTree::new(cx, root_label, workspace_root, false);
-
-        Some(Self {
-            root,
-            remote_root: None,
-            backend: Some(backend),
-            backend_connecting: false,
-            remote_backend_error: None,
-            layout: Layout::new(),
-            panes: HashMap::new(),
-            preview_file_tab_id: None,
-            preview_diff_tab_id: None,
-            preview_open_generation: 0,
-            pending_remote_panes: HashMap::new(),
-            deferred_remote_terminals: HashMap::new(),
-            files,
-            git: GitInfo::default(),
-            search: SearchState::default(),
-            search_input,
-            _search_sub: search_sub,
-            search_mode: SearchMode::default(),
-            search_options: SearchQueryOptions::default(),
-            undo: Vec::new(),
-            git_committing: false,
-            git_operation: None,
-            git_message_error: None,
-        })
-    }
-
-    /// A remote workspace starts without a file backend; the window resolves
-    /// one Server handle and installs it, then loads the root listing.
-    fn new_remote(
-        window: &mut Window,
-        cx: &mut Context<DeckApp>,
-        _id: String,
+        workspace_id: String,
+        registry: ServerSessionRegistry,
         root: String,
+        remote: bool,
     ) -> Self {
-        let root_label: SharedString = root
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
+        let label = if remote {
+            root.trim_end_matches('/').rsplit('/').next()
+        } else {
+            Path::new(&root).file_name().and_then(|name| name.to_str())
+        };
+        let root_label = label
             .filter(|name| !name.is_empty())
             .unwrap_or("workspace")
-            .to_string()
-            .into();
-        let files = FileTree::new(cx, root_label, root.clone(), true);
+            .to_owned();
+        let files = FileTree::new(cx, root_label.into(), root.clone(), remote);
         let (search_input, search_sub) = new_search_input(window, cx);
         Self {
             root: PathBuf::from(&root),
-            remote_root: Some(root),
+            remote_root: remote.then_some(root),
+            workspace_id,
+            registry,
             backend: None,
             backend_connecting: false,
             remote_backend_error: None,
@@ -5566,6 +5493,16 @@ impl Space {
             git_committing: false,
             git_operation: None,
             git_message_error: None,
+        }
+    }
+
+    fn scope(&self, pane_id: &str) -> ServerSessionScope {
+        ServerSessionScope {
+            registry: self.registry.clone(),
+            key: ServerSessionKey {
+                workspace_id: self.workspace_id.clone(),
+                pane_id: pane_id.to_string(),
+            },
         }
     }
 
@@ -6380,6 +6317,20 @@ impl DeckApp {
     /// and all child entities before Rust destructors can send the PTY kill.
     /// The process can otherwise remain alive without a window and keep every
     /// Codex/OpenConsole tree running.
+    fn finish_local_writes(&mut self) -> impl std::future::Future<Output = ()> + use<> {
+        let barrier = self
+            .tree
+            .as_mut()
+            .and_then(session_tree::Tree::finish_local);
+        async move {
+            if let Some(ack) = barrier
+                && ack.recv().await.is_err()
+            {
+                log::warn!("local connection closed during layout save");
+            }
+        }
+    }
+
     fn kill_all_sessions(&mut self, cx: &mut Context<Self>) {
         // The active workspace was in use until the window closed, so its idle
         // retention clock starts now; closed/background workspaces keep theirs.
@@ -6497,6 +6448,9 @@ struct SettingsAgent {
 pub struct DeckApp {
     collaboration: collaboration::Collaboration,
     tree: Option<session_tree::Tree>,
+    local_host: Option<crate::local_server::LocalHost>,
+    local_client: Option<Arc<Client>>,
+    local_connecting: bool,
     workspaces: WorkspaceSet,
     active_ws: String,
     spaces: HashMap<String, Space>,
@@ -6563,20 +6517,11 @@ pub struct DeckApp {
     tool_tab: ToolKind,
     tool_width: f32,
     tool_visible: bool,
-    /// Recursive watcher for the active local workspace; present only while
-    /// the right dock is visible.
-    files_watcher: Option<WorkspaceWatcher>,
-    /// Workspace id owned by `files_watcher`; cleared with the watcher so an
-    /// event cannot cross a workspace or host switch.
-    files_watcher_workspace: Option<String>,
-
     /// Stop signal for the active server workspace event task; present only
     /// while the right dock is visible and the active backend is `Server`.
     server_events_stop: Option<async_channel::Sender<()>>,
     /// Invalidates queued server event results after hiding or switching.
     server_events_generation: u64,
-    /// Invalidates queued watcher events after hiding or switching workspaces.
-    watcher_generation: u64,
     /// Invalidates an older root/expanded-directory reload.
     files_generation: u64,
     /// One status-dot entity per workspace row and per tab, created outside
@@ -6633,7 +6578,7 @@ pub struct DeckApp {
     /// Remote command-palette path probing. Remote I/O cannot run
     /// synchronously from `render`, so the query callback resolves the
     /// candidate asynchronously and stores it here.
-    palette_remote_path: RemotePaletteLookup,
+    palette_lookup: PaletteLookup,
     settings_open: bool,
     /// Settings page selected by a keyboard page shortcut. The gpui-kit
     /// Settings component keeps its own selection for mouse clicks; a new
@@ -6762,11 +6707,24 @@ impl DeckApp {
     }
 
     fn new_local_shell(window: &mut Window, cx: &mut Context<Self>, initialize: bool) -> Self {
-        let workspaces_path = prefs::workspaces_path();
-        let layouts_path = prefs::layouts_path();
-        let mut workspaces = WorkspaceSet::load_or_default(&workspaces_path, default_local_root());
+        let ui = prefs::state_dir().join("local-ui");
+        let workspaces_path = ui.join("workspaces.json");
+        let layouts_path = ui.join("layouts.json");
+        let mut workspaces = WorkspaceSet::load(&workspaces_path)
+            .or_else(|| WorkspaceSet::load_readonly(&prefs::workspaces_path()))
+            .unwrap_or_default();
+        if workspaces.is_empty() {
+            workspaces.project_local(default_local_root());
+        }
         workspaces.validate_active();
-        let layouts = LayoutStore::load(&layouts_path);
+        // Only the sidebar and tool dock belong to the window. All tabs and
+        // pane identities come from tree.attach, including on the first run.
+        let mut layouts = if layouts_path.exists() {
+            LayoutStore::load(&layouts_path)
+        } else {
+            LayoutStore::load(&prefs::layouts_path())
+        };
+        layouts.workspaces.clear();
         let mut app = Self::assemble(
             window,
             cx,
@@ -6776,6 +6734,7 @@ impl DeckApp {
             layouts_path,
             None,
         );
+        app.local_host = Some(crate::local_server::LocalHost::for_app(cx));
         app.reconcile_marks(cx);
         if initialize {
             app.init_tool_dock(window, cx);
@@ -6923,7 +6882,7 @@ impl DeckApp {
         // The watcher belongs to the installed host. Drop it before moving
         // that host's state into the background so no old path tree can keep
         // receiving events while the target host is installed.
-        self.stop_files_watcher();
+        self.stop_file_updates();
         // Results that belong to the host being left must not land in the
         // next host's flat state, even when both use `w1` ids.
         self.host_generation = self.host_generation.wrapping_add(1);
@@ -7373,7 +7332,7 @@ impl DeckApp {
         self.git_generation = self.git_generation.wrapping_add(1);
         if self.active_host_id().as_deref() == Some(host_id) {
             self.cancel_search();
-            self.stop_files_watcher();
+            self.stop_file_updates();
             self.persist_layouts(cx);
             for space in self.spaces.values() {
                 for pane in space.panes.values() {
@@ -7439,7 +7398,7 @@ impl DeckApp {
         let is_active = self.active_host_id().as_deref() == Some(host_id);
         if is_active {
             self.cancel_search();
-            self.stop_files_watcher();
+            self.stop_file_updates();
             self.persist_layouts(cx);
             let ids: Vec<String> = self
                 .workspaces
@@ -8153,7 +8112,13 @@ impl DeckApp {
         app.hidden_workspaces = hidden;
         app.active_ws = space_id.clone();
         app.spaces.insert(space_id.clone(), space);
+        if !app.is_remote() {
+            app.local_host = Some(crate::local_server::LocalHost::for_app(cx));
+            app.connect_local_server(&space_id, window, cx);
+        }
         if let Some(space) = app.spaces.get_mut(&space_id) {
+            // An in-flight workspace.open callback belongs to the old window.
+            space.backend_connecting = false;
             Self::resubscribe_space(space, &space_id, window, cx);
         }
         // A workspace that was never opened has no tabs; do not hand over an
@@ -8172,7 +8137,7 @@ impl DeckApp {
         app.init_tool_dock(window, cx);
         app.refresh_tool_panels(cx);
         if app.tool_visible {
-            app.restart_files_watcher(window, cx);
+            app.restart_file_updates(window, cx);
             app.reload_files(window, cx);
             app.refresh_git(cx);
         }
@@ -8308,7 +8273,7 @@ impl DeckApp {
         });
         let app_quit_sub = cx.on_app_quit(|this, cx| {
             this.kill_all_sessions(cx);
-            std::future::ready(())
+            this.finish_local_writes()
         });
         let workspaces_baseline = workspaces.clone();
         let remote_window = remote.is_some();
@@ -8340,6 +8305,9 @@ impl DeckApp {
             #[cfg(test)]
             transport_fixture_home: None,
             tree: None,
+            local_host: None,
+            local_client: None,
+            local_connecting: false,
             host_generation: 0,
             server_sessions: ServerSessionRegistry::new(),
             root_focus: cx.focus_handle(),
@@ -8353,12 +8321,9 @@ impl DeckApp {
             tool_tab: ToolKind::Files,
             tool_width: layouts.tool.width,
             tool_visible: layouts.tool.visible,
-            files_watcher: None,
-            files_watcher_workspace: None,
 
             server_events_stop: None,
             server_events_generation: 0,
-            watcher_generation: 0,
             files_generation: 0,
             workspace_marks: HashMap::new(),
             tab_marks: HashMap::new(),
@@ -8383,7 +8348,7 @@ impl DeckApp {
             removed_layouts: Vec::new(),
             palette: None,
             palette_open: false,
-            palette_remote_path: RemotePaletteLookup::default(),
+            palette_lookup: PaletteLookup::default(),
             settings_open: false,
             settings_page: 0,
             settings_generation: 0,
@@ -8595,12 +8560,17 @@ impl DeckApp {
                                     } else {
                                         let _ = discard.update(cx, |this, cx| {
                                             this.kill_all_sessions(cx);
-                                        });
-                                        window.defer(cx, move |window, cx| {
-                                            window.remove_window();
-                                            if last_window {
-                                                cx.quit();
-                                            }
+                                            let writes = this.finish_local_writes();
+                                            cx.spawn_in(window, async move |this, cx| {
+                                                writes.await;
+                                                let _ = this.update_in(cx, |_, window, cx| {
+                                                    window.remove_window();
+                                                    if last_window {
+                                                        cx.quit();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
                                         });
                                     }
                                 }),
@@ -8713,7 +8683,7 @@ impl DeckApp {
             self.workspaces.touch_opened(&previous_ws, now);
         }
         self.workspaces.mark_opened(id, now);
-        self.stop_files_watcher();
+        self.stop_file_updates();
         self.active_ws = id.to_string();
         if previous_ws != self.active_ws {
             self.cancel_search();
@@ -8740,24 +8710,24 @@ impl DeckApp {
         }
         // A previous Server handshake may have failed or been dropped while the
         // workspace was in the background; opening it retries the backend.
-        if self.is_remote()
-            && let Some(root) = self
-                .current_space()
-                .filter(|space| {
-                    space.backend.as_ref().is_none_or(|backend| {
-                        backend.server().is_some_and(|fs| fs.client().is_closed())
-                    })
-                })
-                .and_then(|space| space.remote_root.clone())
+        if let Some(root) = self
+            .current_space()
+            .filter(|space| {
+                space
+                    .backend
+                    .as_ref()
+                    .is_none_or(|backend| backend.client().is_closed())
+            })
+            .map(Space::root_display)
         {
             let ws_id = self.active_ws.clone();
-            self.connect_remote_backend(ws_id, root, window, cx);
+            self.connect_server_backend(ws_id, root, window, cx);
         }
         // The dock owns all file-system loading. Start listening before the
         // first listing so a write between the snapshot and the watcher
         // registration is still observed.
         if self.tool_visible {
-            self.restart_files_watcher(window, cx);
+            self.restart_file_updates(window, cx);
         }
         // The watcher only reports changes from this point on, so a tree that
         // was loaded before this workspace went to the background can be stale
@@ -8791,7 +8761,19 @@ impl DeckApp {
     /// Explicitly close server sessions that have no live pane handle (for
     /// example a reclaimed persisted session or a removed deferred pane).
     fn close_server_sessions_by_id(&self, ids: Vec<String>) {
-        self.close_server_sessions_on(self.remote.as_ref(), ids);
+        if !ids.is_empty()
+            && let Some(client) = self.server_client()
+        {
+            crate::runtime::runtime().spawn(async move {
+                for session_id in ids {
+                    if let Err(error) = client.session_close(&session_id).await {
+                        log::warn!("closing session {session_id}: {error}");
+                    }
+                }
+            });
+        } else {
+            self.close_server_sessions_on(self.remote.as_ref(), ids);
+        }
     }
 
     fn close_server_sessions_on(&self, remote: Option<&RemoteWindow>, ids: Vec<String>) {
@@ -8904,48 +8886,29 @@ impl DeckApp {
         if self.spaces.contains_key(id) {
             return;
         }
-        if self.is_remote() {
-            // A disconnected host keeps its workspaces and layouts but opens
-            // no panes: every remote pane needs a live authenticated channel.
-            if !self.remote_connected() {
-                return;
-            }
-            let Some(root) = self
-                .workspaces
-                .get(id)
-                .and_then(|workspace| workspace.remote_root().map(str::to_string))
-            else {
-                return;
-            };
-            let mut space = Space::new_remote(window, cx, id.to_string(), root.clone());
-            if let Some(stored) = self.layouts.workspaces.get(id).cloned() {
-                self.restore_space_layout(&mut space, id, stored, window, cx);
-            }
-            self.spaces.insert(id.to_string(), space);
-            self.connect_remote_backend(id.to_string(), root, window, cx);
+        if self.is_remote() && !self.remote_connected() {
             return;
         }
-        let Some(root) = self
-            .workspaces
-            .get(id)
-            .and_then(|workspace| workspace.local_root().map(Path::to_path_buf))
-        else {
+        let Some(workspace) = self.workspaces.get(id) else {
             return;
         };
-        let Some(mut space) = Space::new_local(window, cx, id.to_string(), root.clone()) else {
-            window.push_notification(
-                Notification::error(tr_args(
-                    "无法打开工作区 {path}",
-                    &[("path", root.display().to_string())],
-                )),
-                cx,
-            );
+        if workspace.is_remote() != self.is_remote() {
             return;
-        };
+        }
+        let root = workspace.root_display();
+        let mut space = Space::new(
+            window,
+            cx,
+            id.to_owned(),
+            self.server_sessions.clone(),
+            root.clone(),
+            self.is_remote(),
+        );
         if let Some(stored) = self.layouts.workspaces.get(id).cloned() {
             self.restore_space_layout(&mut space, id, stored, window, cx);
         }
         self.spaces.insert(id.to_string(), space);
+        self.connect_server_backend(id.to_string(), root, window, cx);
     }
 
     fn remote_backend_failed(
@@ -8965,20 +8928,22 @@ impl DeckApp {
     }
 
     /// Resolve the workspace's Server backend and load the FILES root.
-    fn connect_remote_backend(
+    fn connect_server_backend(
         &mut self,
         ws_id: String,
         root: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(remote) = self.remote.clone() else {
-            return;
-        };
-        if !remote.control.is_connected_now() {
+        let remote = self.remote.clone();
+        if self.is_remote() && !self.remote_connected() {
             return;
         }
-        let client = remote.client.clone().filter(|client| !client.is_closed());
+        let client = self.server_client();
+        if client.is_none() && remote.is_none() {
+            self.connect_local_server(&ws_id, window, cx);
+            return;
+        }
         if client.is_some() && self.tree.as_ref().is_some_and(|tree| tree.awaiting(&ws_id)) {
             return;
         }
@@ -8989,7 +8954,7 @@ impl DeckApp {
             return;
         }
         if let Some(backend) = &space.backend {
-            if !backend.server().is_some_and(|fs| fs.client().is_closed()) {
+            if !backend.client().is_closed() {
                 return;
             }
             space.backend = None;
@@ -9006,6 +8971,7 @@ impl DeckApp {
                 // Read the tree before workspace.open can revive a detached
                 // entry from the desktop cache.
                 None => remote
+                    .expect("SSH bootstrap")
                     .deploy_server()
                     .await
                     .map(RemoteConnection::Deployed)
@@ -9024,7 +8990,7 @@ impl DeckApp {
             let connected = match connected {
                 Ok(result) => result,
                 Err(error) => {
-                    log::warn!("remote workspace {root}: Server backend unavailable: {error}");
+                    log::warn!("workspace {root}: Server backend unavailable: {error}");
                     let _ = this.update_in(cx, |this, window, cx| {
                         if this.host_generation != host_generation || !this.spaces.contains_key(&ws_id) {
                             return;
@@ -9038,7 +9004,7 @@ impl DeckApp {
                             ))
                         } else {
                             (RemoteBackendError::Workspace(pane_error), tr_args(
-                                "无法打开远程工作区 {root}：{error}",
+                                "无法打开工作区 {root}：{error}",
                                 &[("root", root), ("error", error)],
                             ))
                         };
@@ -9064,23 +9030,40 @@ impl DeckApp {
                         }
                         let active = this.active_ws.clone();
                         if active.is_empty() || !this.await_tree(&active, window, cx) {
-                            this.connect_remote_backend(ws_id, root, window, cx);
+                            this.connect_server_backend(ws_id, root, window, cx);
                         }
                         return;
                     }
                 };
                 let client = backend.client();
-                space.backend = Some(Backend::Server(backend));
-                for pane in pending_remote_terminals(space) {
-                    pane.update(cx, |pane, cx| {
-                        pane.attach_server_backend(client.clone(), cx)
-                    });
+                if client.is_local() {
+                    for item in space.panes.values() {
+                        if let Some(editor) = item.editor(cx).cloned() {
+                            editor.update(cx, |editor, cx| editor.reconnect_backend(backend.clone(), cx));
+                        }
+                        if let Some(diff) = item.diff() {
+                            diff.update(cx, |diff, _| diff.reconnect_backend(backend.clone()));
+                        }
+                        if let Some(chat) = item.chat() {
+                            chat.update(cx, |chat, cx| chat.reconnect_backend(backend.clone(), cx));
+                        }
+                    }
+                }
+                space.backend = Some(backend);
+                if !this.tree.as_ref().is_some_and(|tree| tree.deferred(&ws_id)) {
+                    for pane in pending_remote_terminals(space) {
+                        pane.update(cx, |pane, cx| pane.attach_server_backend(client.clone(), cx));
+                    }
                 }
                 this.restore_pending_remote_panes(&ws_id, window, cx);
+                if this.active_ws != ws_id {
+                    cx.notify();
+                    return;
+                }
                 if this.settings_open && this.active_ws == ws_id {
                     this.refresh_connection_status(cx);
                 }
-                this.restart_files_watcher(window, cx);
+                this.restart_file_updates(window, cx);
                 if this.tool_visible {
                     this.reload_files(window, cx);
                     this.refresh_git(cx);
@@ -9151,21 +9134,36 @@ impl DeckApp {
                 PendingRemotePane::Editor(record) => {
                     persist_now = false;
                     let path = record.path.clone().unwrap_or_default();
+                    let external = record.external;
                     // Keep the record pending until the read settles: another
                     // layout write while the Server read is in flight must still
                     // describe this tab as a file, not a terminal.
                     space
                         .pending_remote_panes
                         .insert(pane_id.clone(), PendingRemotePane::Editor(record));
-                    let reply = backend.read_file(&path);
                     let ws_id = ws_id.to_string();
                     let pane_id_for_task = pane_id.clone();
-                    let backend_for_task = backend.clone();
+                    let backend = backend.clone();
                     let path_for_task = path.clone();
+                    let (tx, rx) = async_channel::bounded(1);
+                    crate::runtime::runtime().spawn(async move {
+                        let result = if external {
+                            Backend::external_file(backend.client(), &path).await
+                        } else {
+                            backend
+                                .read_file(&path)
+                                .resolve()
+                                .await
+                                .map(|content| (backend, path, content))
+                        };
+                        let _ = tx.send(result).await;
+                    });
                     cx.spawn_in(window, async move |this, cx| {
-                        let mut result = reply.resolve().await;
-                        if let Ok(content) = &mut result {
-                            cache_remote_image(&backend_for_task, &path_for_task, content).await;
+                        let Ok(mut result) = rx.recv().await else {
+                            return;
+                        };
+                        if let Ok((fs, name, content)) = &mut result {
+                            cache_remote_image(fs, name, content).await;
                         }
                         let _ = this.update_in(cx, |this, window, cx| {
                             if this.host_generation != host_generation {
@@ -9180,10 +9178,14 @@ impl DeckApp {
                                 return;
                             }
                             match result {
-                                Ok(content) => {
+                                Ok((fs, name, content)) => {
                                     space.pending_remote_panes.remove(&pane_id_for_task);
                                     let editor = cx.new(|cx| {
-                                        EditorPane::new(window, cx, &content, backend_for_task)
+                                        if external {
+                                            EditorPane::new_external(window, cx, &content, fs, name)
+                                        } else {
+                                            EditorPane::new(window, cx, &content, fs)
+                                        }
                                     });
                                     editor.update(cx, |editor, cx| {
                                         editor.prefetch_remote_markdown_images(cx);
@@ -9210,7 +9212,7 @@ impl DeckApp {
                                 Err(error) => {
                                     window.push_notification(
                                         Notification::error(tr_args(
-                                            "无法恢复远程文件 {path}：{error}",
+                                            "无法恢复文件 {path}：{error}",
                                             &[
                                                 ("path", path_for_task.to_string()),
                                                 ("error", error.to_string()),
@@ -9229,6 +9231,19 @@ impl DeckApp {
                                             pane_id_for_task,
                                             context,
                                             start,
+                                            window,
+                                            cx,
+                                        );
+                                    } else if space
+                                        .backend
+                                        .as_ref()
+                                        .is_some_and(|b| !b.client().is_closed())
+                                    {
+                                        space.pending_remote_panes.remove(&pane_id_for_task);
+                                        Self::install_local_terminal(
+                                            space,
+                                            pane_id_for_task,
+                                            space.root.clone(),
                                             window,
                                             cx,
                                         );
@@ -9978,7 +9993,7 @@ impl DeckApp {
                 self.drop_workspace_pane_docks(&host, id);
             }
             if was_active && open_visible <= 1 {
-                self.stop_files_watcher();
+                self.stop_file_updates();
                 self.active_ws.clear();
             }
         }
@@ -10042,6 +10057,9 @@ impl DeckApp {
             }
         }
         self.server_sessions.remove_workspace(id);
+        if let Some(tree) = self.tree.as_mut() {
+            tree.detach(id);
+        }
         self.close_server_sessions_by_id(deferred_ids);
         self.drop_workspace_pane_docks(&host_id, id);
         self.layouts.workspaces.remove(id);
@@ -10092,8 +10110,7 @@ impl DeckApp {
             return;
         }
         self.ensure_space(id, window, cx);
-        // The new window reads layouts from disk; write the current
-        // arrangement first so it inherits the live split.
+        // Queue the current split and hand the live view to the new window.
         self.persist_layouts(cx);
         let Some(space) = self.detach_space_for_handover(id) else {
             return;
@@ -10112,7 +10129,7 @@ impl DeckApp {
             .filter(|workspace| workspace.id != id)
             .map(|workspace| workspace.id.clone())
             .collect();
-        let layouts = LayoutStore::load(&self.layouts_path);
+        let layouts = self.layouts.clone();
         let remote = self.remote.clone();
         let workspaces_path = self.workspaces_path.clone();
         let layouts_path = self.layouts_path.clone();
@@ -10413,8 +10430,14 @@ impl DeckApp {
         let font_size = px(prefs::terminal_size(cx));
         let pane_for_terminal = pane_id.clone();
         let pane = cx.new(|cx| {
-            TerminalPane::new(
+            TerminalPane::new_local(
                 cx,
+                space.scope(&pane_for_terminal),
+                space
+                    .backend
+                    .as_ref()
+                    .map(Backend::client)
+                    .filter(|c| !c.is_closed()),
                 pane_for_terminal,
                 cwd,
                 font_size,
@@ -10574,7 +10597,7 @@ impl DeckApp {
                         let Some(root) = this
                             .current_space()
                             .filter(|space| space.layout.pane_tab(&pane_id).is_some())
-                            .and_then(|space| space.remote_root.clone())
+                            .map(Space::root_display)
                         else {
                             return;
                         };
@@ -10583,7 +10606,7 @@ impl DeckApp {
                             space.remote_backend_error = None;
                         }
                         if !this.await_tree(&workspace_id, window, cx) {
-                            this.connect_remote_backend(workspace_id, root, window, cx);
+                            this.connect_server_backend(workspace_id, root, window, cx);
                         }
                     });
                 }
@@ -10878,6 +10901,18 @@ impl DeckApp {
         self.layouts.sidebar.width = self.sidebar_width;
         self.layouts.tool.width = self.tool_width;
         self.layouts.tool.visible = self.tool_visible;
+        if !self.is_remote() {
+            let ui = LayoutStore {
+                sidebar: self.layouts.sidebar.clone(),
+                tool: self.layouts.tool.clone(),
+                ..Default::default()
+            };
+            if let Err(error) = ui.save(&self.layouts_path) {
+                log::warn!("saving local dock preferences: {error}");
+            }
+            self.removed_layouts.clear();
+            return;
+        }
         match self
             .layouts
             .save_merged(&self.layouts_path, &workspaces, &self.removed_layouts)
@@ -11716,7 +11751,7 @@ impl DeckApp {
             return;
         }
         self.activate_pane(tab_id, pane_id, window, cx);
-        terminal.read(cx).write_text(&line);
+        terminal.update(cx, |pane, _| pane.write_text(&line));
     }
 
     fn focus_next_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -12349,65 +12384,17 @@ impl DeckApp {
 
     // -- FILES -----------------------------------------------------------
 
-    /// Drop the active watcher or server event subscription and invalidate
-    /// any event already queued for the UI thread. Hiding the dock calls this
-    /// immediately.
-    fn stop_files_watcher(&mut self) {
-        self.files_watcher = None;
-        self.files_watcher_workspace = None;
-        self.watcher_generation = self.watcher_generation.wrapping_add(1);
+    /// Invalidate UI work already queued by the previous subscription.
+    fn stop_file_updates(&mut self) {
         self.files_generation = self.files_generation.wrapping_add(1);
         self.stop_server_events();
     }
 
-    /// Watch the active workspace while the right dock is visible. Local
-    /// workspaces use the recursive `notify` watcher; server workspaces use
-    /// the connection's event subscription.
-    fn restart_files_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_files_watcher();
-        if !self.tool_visible {
-            return;
-        }
-        if self.current_server_backend().is_some() {
+    fn restart_file_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_file_updates();
+        if self.tool_visible {
             self.start_server_events(window, cx);
-            return;
         }
-        if self.is_remote() {
-            return;
-        }
-        let Some(Backend::Local(workspace)) = self.current_space().and_then(Space::backend) else {
-            return;
-        };
-        let (tx, rx) = async_channel::bounded(1);
-        let Some(watcher) = workspace.watch(move |batch| {
-            let _ = tx.send_blocking(batch);
-        }) else {
-            return;
-        };
-        self.files_watcher = Some(watcher);
-        let watcher_generation = self.watcher_generation;
-        let watcher_ws = self.active_ws.clone();
-        self.files_watcher_workspace = Some(watcher_ws.clone());
-
-        cx.spawn_in(window, async move |this, cx| {
-            while let Ok(batch) = rx.recv().await {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if this.files_watcher_workspace.as_deref() != Some(watcher_ws.as_str())
-                        || !watcher_event_is_current(
-                            this.tool_visible,
-                            &this.active_ws,
-                            &watcher_ws,
-                            watcher_generation,
-                            this.watcher_generation,
-                        )
-                    {
-                        return;
-                    }
-                    this.handle_watch_batch(batch, window, cx);
-                });
-            }
-        })
-        .detach();
     }
 
     fn stop_server_events(&mut self) {
@@ -12470,7 +12457,7 @@ impl DeckApp {
                 return;
             }
             let mut cursor = ServerEventCursor::new(
-                guard.workspace_id.clone(),
+                subscription.workspace_id().to_owned(),
                 subscription.generation(),
                 subscription.last_seq(),
             );
@@ -12788,13 +12775,9 @@ impl DeckApp {
         let Some(backend) = self.current_space().and_then(Space::backend).cloned() else {
             // A failed Server handshake leaves the workspace without a backend;
             // Refresh retries it instead of leaving FILES empty forever.
-            if self.is_remote()
-                && let Some(root) = self
-                    .current_space()
-                    .and_then(|space| space.remote_root.clone())
-            {
+            if let Some(root) = self.current_space().map(Space::root_display) {
                 let ws_id = self.active_ws.clone();
-                self.connect_remote_backend(ws_id, root, window, cx);
+                self.connect_server_backend(ws_id, root, window, cx);
             }
             return;
         };
@@ -13054,40 +13037,20 @@ impl DeckApp {
     ) {
         self.close_overlays(window, cx);
         match target {
-            PaletteFileTarget::Local(path) => {
-                self.open_palette_local_file(path, window, cx);
-            }
-            PaletteFileTarget::RemoteWorkspace {
+            PaletteFileTarget::Workspace {
                 ws_id, relative, ..
             } => {
                 self.open_file_at(&ws_id, &relative, None, window, cx);
             }
-            PaletteFileTarget::RemoteExternal { ws_id, absolute } => {
-                self.open_external_remote_file(&ws_id, &absolute, window, cx);
+            PaletteFileTarget::External { ws_id, absolute } => {
+                self.open_external_server_file(&ws_id, &absolute, window, cx);
             }
         }
     }
 
-    fn open_palette_local_file(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let root = self.current_space().map(|space| space.root.clone());
-        if let Some(root) = root
-            && let Some(relative) = workspace_file_path(&root, &path)
-        {
-            let ws_id = self.active_ws.clone();
-            self.open_file_at(&ws_id, &relative, None, window, cx);
-            return;
-        }
-        self.open_external_file(path, window, cx);
-    }
-
-    /// Open an absolute remote file that is outside the active workspace by
+    /// Open an absolute file that is outside the active workspace by
     /// rooting a standalone Server backend at its parent directory.
-    fn open_external_remote_file(
+    fn open_external_server_file(
         &mut self,
         ws_id: &str,
         absolute: &str,
@@ -13125,25 +13088,9 @@ impl DeckApp {
         }
 
         let backend = self.spaces.get(ws_id).and_then(Space::backend);
-        let control = backend.and_then(Backend::server).map(ServerFs::client);
+        let control = backend.map(ServerFs::client);
         let Some(control) = control else {
-            if backend.is_none() {
-                window.push_notification(
-                    Notification::info(tr("工作区正在连接远程文件系统，请稍候…")),
-                    cx,
-                );
-            } else {
-                window.push_notification(
-                    Notification::error(tr_args(
-                        "无法打开文件 {path}：{error}",
-                        &[
-                            ("path", path_label),
-                            ("error", tr("没有活动的 SSH 连接").to_string()),
-                        ],
-                    )),
-                    cx,
-                );
-            }
+            window.push_notification(Notification::info(tr("请先连接工作区")), cx);
             return;
         };
 
@@ -13155,7 +13102,7 @@ impl DeckApp {
             let task_path = path.clone();
             crate::runtime::runtime().spawn(async move {
                 let opened =
-                    crate::backend::Backend::external_remote_file(control, &task_path).await;
+                    crate::backend::Backend::external_file(control, &task_path).await;
                 let _ = tx.send(opened).await;
             });
             let opened = rx
@@ -13221,64 +13168,6 @@ impl DeckApp {
             });
         })
         .detach();
-    }
-
-    fn open_external_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let path_label = path.to_string_lossy().into_owned();
-        let existing = self.current_space().and_then(|space| {
-            space.panes.iter().find_map(|(pane_id, pane)| {
-                let editor = pane.editor(cx)?;
-                let is_match = {
-                    let editor = editor.read(cx);
-                    editor.is_external() && editor.path().as_ref() == path_label
-                };
-                is_match.then(|| (pane_id.clone(), editor.clone()))
-            })
-        });
-        if let Some((pane_id, editor)) = existing {
-            if let Some(tab_id) = self
-                .current_space()
-                .and_then(|space| space.layout.pane_tab(&pane_id))
-                .map(|tab| tab.id.clone())
-            {
-                self.activate_pane(&tab_id, &pane_id, window, cx);
-            }
-            editor.update(cx, |editor, cx| editor.check_external(window, cx));
-            return;
-        }
-
-        let (backend, backend_path, content) =
-            match crate::backend::Backend::external_local_file(&path) {
-                Ok(opened) => opened,
-                Err(error) => {
-                    window.push_notification(
-                        Notification::error(tr_args(
-                            "无法打开文件 {path}：{error}",
-                            &[("path", path_label), ("error", error.to_string())],
-                        )),
-                        cx,
-                    );
-                    return;
-                }
-            };
-        let editor =
-            cx.new(|cx| EditorPane::new_external(window, cx, &content, backend, backend_path));
-        let title = editor.read(cx).title().to_string();
-        let pane_id = self.fresh_id('p');
-        let ws_id = self.active_ws.clone();
-        let Some(space) = self.spaces.get_mut(&ws_id) else {
-            return;
-        };
-        Self::install_editor(space, pane_id.clone(), editor, window, cx);
-        if !self.place_file_tab(&ws_id, title, pane_id.clone(), PaneKindTag::Editor, cx) {
-            if let Some(space) = self.spaces.get_mut(&ws_id) {
-                space.panes.remove(&pane_id);
-            }
-            return;
-        }
-        self.focus_active_tab(window, cx);
-        self.persist_layouts(cx);
-        cx.notify();
     }
 
     /// Apply a FILES row click. Single clicks only select; double-clicking a
@@ -13900,10 +13789,12 @@ impl DeckApp {
             self.refresh_search_panel(cx);
             return;
         }
-        let timeout = match &backend {
-            Backend::Local(_) => Duration::from_millis(options.timeout_ms),
-            Backend::Server(_) if mode == SearchMode::Names => REMOTE_NAME_SEARCH_TIMEOUT,
-            Backend::Server(_) => REMOTE_CONTENT_SEARCH_TIMEOUT,
+        let timeout = if !backend.is_remote() {
+            Duration::from_millis(options.timeout_ms)
+        } else if mode == SearchMode::Names {
+            REMOTE_NAME_SEARCH_TIMEOUT
+        } else {
+            REMOTE_CONTENT_SEARCH_TIMEOUT
         };
         let cancel = Cancellation::new();
         self.search_cancel = Some(cancel.clone());
@@ -15209,7 +15100,6 @@ impl DeckApp {
     fn current_server_backend(&self) -> Option<ServerFs> {
         self.current_space()
             .and_then(Space::backend)
-            .and_then(Backend::server)
             .cloned()
     }
 
@@ -15704,14 +15594,14 @@ impl DeckApp {
     fn drop_palette(&mut self) {
         self.palette = None;
         self.palette_open = false;
-        self.reset_remote_palette_path();
+        self.reset_palette_path();
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = cx.new(|cx| CommandState::new(window, cx));
         self.palette = Some(state.clone());
         self.palette_open = true;
-        self.reset_remote_palette_path();
+        self.reset_palette_path();
         self.settings_open = false;
         self.add_ws_open = false;
         self.add_ws_input = None;
@@ -15724,34 +15614,30 @@ impl DeckApp {
         cx.notify();
     }
 
-    fn reset_remote_palette_path(&mut self) {
-        let generation = self.palette_remote_path.generation.wrapping_add(1);
-        self.palette_remote_path = RemotePaletteLookup {
+    fn reset_palette_path(&mut self) {
+        let generation = self.palette_lookup.generation.wrapping_add(1);
+        self.palette_lookup = PaletteLookup {
             generation,
-            ..RemotePaletteLookup::default()
+            ..PaletteLookup::default()
         };
     }
 
-    /// Called from the palette query callback. Local path candidates are
-    /// resolved in `palette_card`; remote candidates need a Server probe.
     fn palette_query_changed(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.palette_active() {
             return;
         }
-        if self.is_remote() {
-            self.resolve_remote_palette_path(query, window, cx);
-        }
+        self.resolve_palette_path(query, window, cx);
         cx.notify();
     }
 
-    fn resolve_remote_palette_path(
+    fn resolve_palette_path(
         &mut self,
         query: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let generation = self.palette_remote_path.generation.wrapping_add(1);
-        self.palette_remote_path = RemotePaletteLookup {
+        let generation = self.palette_lookup.generation.wrapping_add(1);
+        self.palette_lookup = PaletteLookup {
             query: query.to_string(),
             generation,
             resolved: None,
@@ -15760,32 +15646,15 @@ impl DeckApp {
             return;
         };
         let ws_id = self.active_ws.clone();
-        let backend = space.backend().cloned();
-        let root = backend
-            .as_ref()
-            .and_then(|backend| backend.server())
-            .map(|remote| remote.root().to_string())
-            .or_else(|| space.remote_root.clone());
-        let Some(root) = root else {
+        let Some(backend) = space.backend().cloned() else {
             return;
         };
-        let home = self
-            .remote
-            .as_ref()
-            .map(|remote| remote.home.clone())
-            .unwrap_or_default();
-        let Some(target) = palette_remote_path(query, &root, &home) else {
-            return;
+        let target = if let Some(remote) = self.remote.as_ref() {
+            palette_remote_path(query, backend.root(), &remote.home)
+        } else {
+            palette_local_path(query, &space.root)
         };
-        let control = backend
-            .as_ref()
-            .and_then(Backend::server)
-            .map(ServerFs::client);
-        match &target {
-            RemotePalettePath::Workspace { .. } if backend.is_none() => return,
-            RemotePalettePath::External { .. } if control.is_none() => return,
-            _ => {}
-        }
+        let Some(target) = target else { return };
         let host_generation = self.host_generation;
         cx.spawn_in(window, async move |this, cx| {
             // Typing a path must not cost one RPC round trip per keystroke.
@@ -15796,7 +15665,7 @@ impl DeckApp {
                 this.palette_active()
                     && this.host_generation == host_generation
                     && this.active_ws == ws_id
-                    && this.palette_remote_path.generation == generation
+                    && this.palette_lookup.generation == generation
             }) else {
                 return;
             };
@@ -15804,23 +15673,18 @@ impl DeckApp {
                 return;
             }
             let exists = match &target {
-                RemotePalettePath::Workspace { relative, .. } => {
-                    let Some(backend) = backend.as_ref() else {
-                        return;
-                    };
+                PalettePath::Workspace { relative, .. } => {
                     matches!(
                         backend.stat(relative).resolve().await,
                         Ok(entry) if entry.kind == EntryKind::File
                     )
                 }
-                RemotePalettePath::External { absolute } => {
-                    let Some(control) = control else {
-                        return;
-                    };
+                PalettePath::External { absolute } => {
+                    let control = backend.client();
                     let absolute = absolute.clone();
                     let (tx, rx) = async_channel::bounded(1);
                     crate::runtime::runtime().spawn(async move {
-                        let exists = crate::backend::Backend::remote_absolute_file_exists(
+                        let exists = crate::backend::Backend::absolute_file_exists(
                             control, &absolute,
                         )
                         .await;
@@ -15836,11 +15700,11 @@ impl DeckApp {
                 if !this.palette_active()
                     || this.host_generation != host_generation
                     || this.active_ws != ws_id
-                    || this.palette_remote_path.generation != generation
+                    || this.palette_lookup.generation != generation
                 {
                     return;
                 }
-                this.palette_remote_path.resolved = Some(target);
+                this.palette_lookup.resolved = Some(target);
                 cx.notify();
             });
         })
@@ -15855,69 +15719,13 @@ impl DeckApp {
             return;
         }
         self.agents_scanning = true;
-        if self.is_remote() {
-            self.scan_remote_agents(cx);
-        } else {
-            self.scan_local_agents(cx);
-        }
         cx.notify();
-    }
-
-    fn scan_local_agents(&mut self, cx: &mut Context<Self>) {
-        let registry = resolve_registry(&[], &[]);
-        let project_root = self.workspaces.active_local_root().map(Path::to_path_buf);
-        let host_generation = self.host_generation;
-        let (tx, rx) = async_channel::bounded(1);
-        crate::runtime::runtime().spawn_blocking(move || {
-            let views = discover_local(
-                &registry,
-                DiscoveryOptions {
-                    project_root: project_root.as_deref(),
-                    extra_path: None,
-                },
-            );
-            let views = views
-                .into_iter()
-                .map(|view| {
-                    let agent = &view.agent.definition;
-                    let chat_available = view.installed
-                        && cob_agent::chat::driver(&agent.id).is_some()
-                        && cob_agent::chat::executable(agent, true).is_some();
-                    SettingsAgent {
-                        view,
-                        chat_available,
-                    }
-                })
-                .collect::<Vec<_>>();
-            let _ = tx.send_blocking(views);
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(views) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.host_generation != host_generation || this.is_remote() {
-                    return;
-                }
-                this.agent_views = views;
-                this.agents_scanning = false;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn scan_remote_agents(&mut self, cx: &mut Context<Self>) {
-        let Some(remote) = self.remote.clone() else {
-            self.agents_scanning = false;
-            self.agent_views.clear();
-            return;
-        };
+        let client = self.server_client();
         let registry = resolve_registry(&[], &[]);
         let host_generation = self.host_generation;
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
-            let result = match remote.client {
+            let result = match client {
                 Some(client) => client
                     .agent_discover()
                     .await
@@ -15935,7 +15743,7 @@ impl DeckApp {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.host_generation != host_generation || !this.is_remote() {
+                if this.host_generation != host_generation {
                     return;
                 }
                 this.agent_views = registry
@@ -16474,6 +16282,9 @@ impl DeckApp {
     }
 
     fn recent_workspaces_path(&self) -> PathBuf {
+        if self.local_host.is_some() && !self.is_remote() {
+            return recent_workspaces_path(&prefs::workspaces_path());
+        }
         recent_workspaces_path(&self.workspaces_path)
     }
 
@@ -17616,7 +17427,7 @@ impl DeckApp {
             // input stops here and `focus_active_tab` below moves focus away.
             self.palette_open = false;
         }
-        self.reset_remote_palette_path();
+        self.reset_palette_path();
         self.add_ws_open = false;
         self.add_ws_input = None;
         self.add_ws_recent = RecentStore::default();
@@ -17644,57 +17455,52 @@ impl DeckApp {
         if raw.is_empty() {
             return;
         }
-        if self.is_remote() {
-            // Match 0.x/VS Code: resolve and check the typed directory before
-            // adding it, so a typo cannot create a workspace that only fails
-            // when its Server backend tries to connect.
-            let home = self
-                .remote
-                .as_ref()
-                .map(|remote| remote.home.clone())
-                .unwrap_or_default();
-            let expanded = expand_remote_tilde(&raw, &home);
-            let Some(client) = self
-                .remote
-                .as_ref()
-                .and_then(|remote| remote.client.clone())
-            else {
-                self.workspace_add_failed(tr("没有活动的 SSH 连接").to_string(), window, cx);
-                return;
-            };
-            let (tx, rx) = async_channel::bounded(1);
-            crate::runtime::runtime().spawn(async move {
-                let result = client
-                    .host_canonical_dir(&expanded)
-                    .await
-                    .map(|dir| dir.path);
-                let _ = tx.send(result).await;
-            });
-            cx.spawn_in(window, async move |this, cx| {
-                let Ok(result) = rx.recv().await else {
-                    return;
-                };
-                let _ = this.update_in(cx, |this, window, cx| match result {
-                    Ok(canonical) => match this.workspaces.add_remote(canonical) {
-                        Ok(workspace) => this.finish_add_workspace(workspace, window, cx),
-                        Err(error) => {
-                            this.workspace_add_failed(error.to_string(), window, cx);
-                        }
-                    },
-                    Err(error) => this.workspace_add_failed(error.to_string(), window, cx),
-                });
-            })
-            .detach();
+        self.open_workspace_path(raw, window, cx);
+    }
+
+    fn open_workspace_path(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.server_client() else {
+            self.workspace_add_failed(tr("请先连接工作区"), window, cx);
+            if !self.is_remote() {
+                self.connect_local_server(&self.active_ws.clone(), window, cx);
+            }
             return;
-        }
-        let mut path = PathBuf::from(&raw);
-        if path.is_relative() {
-            path = std::env::current_dir().unwrap_or_default().join(path);
-        }
-        match self.workspaces.add_local(path) {
-            Ok(workspace) => self.finish_add_workspace(workspace, window, cx),
-            Err(error) => self.workspace_add_failed(error.to_string(), window, cx),
-        }
+        };
+        let path = if let Some(remote) = self.remote.as_ref() {
+            expand_remote_tilde(&raw, &remote.home)
+        } else {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join(raw)
+                .display()
+                .to_string()
+        };
+        let generation = self.host_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let result = client.host_canonical_dir(&path).await.map(|dir| dir.path);
+            let _ = tx.send(result).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != generation {
+                    return;
+                }
+                let workspace = match result {
+                    Ok(root) if this.is_remote() => {
+                        this.workspaces.add_remote(root).map_err(|e| e.to_string())
+                    }
+                    Ok(root) => Ok(this.workspaces.project_local(root.into())),
+                    Err(error) => Err(error.to_string()),
+                };
+                match workspace {
+                    Ok(workspace) => this.finish_add_workspace(workspace, window, cx),
+                    Err(error) => this.workspace_add_failed(error, window, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     fn finish_add_workspace(
@@ -17768,7 +17574,7 @@ impl DeckApp {
                 .map(|workspace| workspace.id.clone()),
             None => self
                 .workspaces
-                .find_local(&cwd)
+                .find_projected_local(&cwd)
                 .map(|workspace| workspace.id.clone()),
         };
         match workspace_action(existing.clone(), self.workspaces.active_id()) {
@@ -17789,19 +17595,7 @@ impl DeckApp {
             }
             WorkspaceAction::Create => {
                 self.pending_workspace_group = None;
-                let added = match remote_root {
-                    Some(root) => self.workspaces.add_remote(root),
-                    None => self.workspaces.add_local(cwd),
-                };
-                match added {
-                    Ok(workspace) => {
-                        self.remember_recent_workspace(&workspace);
-                        let id = workspace.id.clone();
-                        self.save_workspaces();
-                        self.activate_workspace(&id, window, cx);
-                    }
-                    Err(error) => self.workspace_add_failed(error.to_string(), window, cx),
-                }
+                self.open_workspace_path(cwd.display().to_string(), window, cx);
             }
         }
     }
@@ -17870,7 +17664,7 @@ impl DeckApp {
             }).detach();
         }
         let Some(client) = remote.client.clone().filter(|client| !client.is_closed())
-            .or_else(|| space.and_then(|s| s.backend.as_ref()).and_then(Backend::server).map(ServerFs::client).filter(|c| !c.is_closed()))
+            .or_else(|| space.and_then(|s| s.backend.as_ref()).map(ServerFs::client).filter(|c| !c.is_closed()))
         else {
             rows.push((
                 tr("工作区服务"),
@@ -18443,9 +18237,9 @@ impl DeckApp {
         self.tool_visible = !self.tool_visible;
         if !self.tool_visible {
             self.cancel_search();
-            self.stop_files_watcher();
+            self.stop_file_updates();
         } else if !was_visible {
-            self.restart_files_watcher(window, cx);
+            self.restart_file_updates(window, cx);
             self.reload_files(window, cx);
             self.refresh_git_async(cx);
             self.start_search(SearchTrigger::Immediate, cx);
@@ -18513,10 +18307,10 @@ impl DeckApp {
 /// rather than a blank preview. Used by both a fresh open and tab restore: the
 /// cache file can be pruned between runs, so restore must re-create it.
 async fn cache_remote_image(backend: &Backend, path: &str, content: &mut cob_fs::FileContent) {
-    if !content.image || !backend.is_remote() {
+    if !content.image {
         return;
     }
-    match backend.read_remote_image(path).resolve().await {
+    match backend.read_bytes(path).resolve().await {
         Ok(image) => {
             match crate::image_cache::write_remote(&content.path, &image.etag, &image.bytes) {
                 Ok(cached) => content.abs_path = cached,
@@ -19439,7 +19233,7 @@ fn remote_pane_context_from(
     workspace_id: &str,
 ) -> RemotePaneContext {
     let backend = match &space.backend {
-        Some(Backend::Server(fs)) if !fs.client().is_closed() => {
+        Some(fs) if !fs.client().is_closed() => {
             RemotePaneBackend::Server(fs.client())
         }
         _ => RemotePaneBackend::Pending,
@@ -19481,8 +19275,7 @@ fn master_record_restore(
         }
         return;
     }
-    if let Some(context) = remote {
-        match record.kind {
+    match record.kind {
             PersistedPaneKind::Editor if record.path.is_some() => {
                 space
                     .pending_remote_panes
@@ -19511,6 +19304,7 @@ fn master_record_restore(
             }
             _ => {}
         }
+    if let Some(context) = remote {
         if let Some(identity) = record.server_session.as_ref() {
             context.scope(pane_id).seed(identity);
         }
@@ -19535,64 +19329,14 @@ fn master_record_restore(
         return;
     }
 
-    if record.kind == PersistedPaneKind::Diff
-        && record.comparison
-        && let (Some(left_path), Some(right_path)) = (record.orig_path.clone(), record.path.clone())
-        && let Some(backend) = space.backend.clone()
-    {
-        let diff =
-            cx.new(|cx| DiffPane::new_comparison(backend, left_path, right_path, window, cx));
-        DeckApp::install_diff(space, pane_id.to_string(), diff, window, cx);
-        return;
+    if let Some(identity) = record.server_session.as_ref() {
+        space.scope(pane_id).seed(identity);
     }
-
-    if record.kind == PersistedPaneKind::Diff
-        && let Some(revision) = record.commit.clone()
-        && let Some(backend) = space.backend.clone()
-    {
-        let diff = cx.new(|cx| DiffPane::new_commit(backend, revision, window, cx));
-        DeckApp::install_diff(space, pane_id.to_string(), diff, window, cx);
-        return;
-    }
-
-    if record.kind == PersistedPaneKind::Diff
-        && let Some(path) = record.path.clone()
-    {
-        let staged = record.staged.unwrap_or(false);
-        if let Some(backend) = space.backend.clone() {
-            let orig_path = record.orig_path.clone();
-            let diff = cx.new(|cx| DiffPane::new(backend, path, orig_path, staged, window, cx));
-            DeckApp::install_diff(space, pane_id.to_string(), diff, window, cx);
-            return;
-        }
-    }
-
-    if record.kind == PersistedPaneKind::Editor
-        && record.external
-        && let Some(path) = record.path.as_deref()
-        && let Ok((backend, backend_path, content)) = Backend::external_local_file(Path::new(path))
-    {
-        let editor =
-            cx.new(|cx| EditorPane::new_external(window, cx, &content, backend, backend_path));
-        DeckApp::install_editor(space, pane_id.to_string(), editor, window, cx);
-        return;
-    }
-
-    if record.kind == PersistedPaneKind::Editor
-        && let Some(path) = record.path.as_deref()
-        && let Some(backend) = space.backend.clone()
-        && let crate::backend::FsReply::Ready(Ok(content)) = backend.read_file(path)
-    {
-        let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
-        DeckApp::install_editor(space, pane_id.to_string(), editor, window, cx);
-        return;
-    }
-
     let cwd = record
         .cwd
         .as_deref()
         .map(PathBuf::from)
-        .filter(|path| path.is_dir())
+        .filter(|path| path.is_absolute())
         .unwrap_or_else(|| space.root.clone());
     let title = record.title;
     let pane = DeckApp::install_local_terminal_with_line_timestamps(
@@ -19996,7 +19740,6 @@ mod session_pane_zoom_tests {
         PaneKindTag, PaneNode, Prefs, SharedString, Space, SplitDirection, TabDrag, TabLayout,
         TabLayoutDropPreview, WorkspaceSet, pane_dock_key, prefs,
     };
-    use crate::backend::FsReply;
     use crate::editor::EditorPane;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
     use std::{cell::RefCell, rc::Rc};
@@ -20062,11 +19805,21 @@ mod session_pane_zoom_tests {
                     None,
                 );
                 app.tool_visible = false;
+                let client = crate::local_server::test_client();
                 for (id, root) in [
                     (workspace_a_for_app.clone(), root_a.clone()),
                     (workspace_b_for_app.clone(), root_b.clone()),
                 ] {
-                    let space = Space::new_local(window, cx, id.clone(), root).unwrap();
+                    let mut space = Space::new(
+                        window,
+                        cx,
+                        id.clone(),
+                        app.server_sessions.clone(),
+                        root.display().to_string(),
+                        false,
+                    );
+                    space.backend =
+                        Some(crate::backend::Backend::fixture(client.clone(), &root).unwrap());
                     app.spaces.insert(id, space);
                 }
                 app
@@ -20082,6 +19835,114 @@ mod session_pane_zoom_tests {
             cx,
             _dirs: [root_a_dir, root_b_dir, state_dir],
         }
+    }
+
+    #[track_caller]
+    fn wait_for_projection(
+        shell: &mut TestShell<'_>,
+        ready: impl Fn(&DeckApp, &gpui_kit::App) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            shell.cx.run_until_parked();
+            if shell.cx.update(|_, cx| ready(shell.app.read(cx), cx)) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "server projection timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn local_tree_reconnect_keeps_dirty_editor_and_saves_over_new_ipc(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        let state = shell._dirs[2].path().join("isolated");
+        let host = crate::local_server::LocalHost::new(state.clone());
+        let ws = shell.workspace_a.clone();
+        let file = shell._dirs[0].path().join("keep.txt");
+        std::fs::write(&file, "before").unwrap();
+        shell.cx.update(|window, cx| {
+            cx.global_mut::<Prefs>().auto_save = cob_config::AutoSaveMode::Off;
+            shell.app.update(cx, |app, cx| {
+                app.spaces.clear();
+                app.local_host = Some(host.clone());
+                app.activate_workspace(&ws, window, cx);
+            });
+        });
+        wait_for_projection(&mut shell, |app, cx| {
+            app.current_space()
+                .and_then(Space::active_pane)
+                .and_then(super::PaneItem::terminal)
+                .is_some_and(|p| p.read(cx).is_connected())
+        });
+        shell.cx.update(|window, cx| {
+            shell
+                .app
+                .update(cx, |app, cx| app.open_file(&ws, "keep.txt", window, cx));
+        });
+        wait_for_projection(&mut shell, |app, cx| {
+            app.current_space()
+                .and_then(Space::active_pane)
+                .and_then(|p| p.editor(cx))
+                .is_some()
+        });
+        let (editor, old) = shell.cx.update(|window, cx| {
+            let app = shell.app.read(cx);
+            let old = app.server_client().unwrap();
+            let editor = app
+                .current_space()
+                .unwrap()
+                .active_pane()
+                .unwrap()
+                .editor(cx)
+                .unwrap()
+                .clone();
+            let input = editor.read(cx).diff_state();
+            input.update(cx, |input, cx| input.focus(window, cx));
+            (editor, old)
+        });
+        draw_settings(&mut shell);
+        shell.cx.simulate_keystrokes("ctrl-a");
+        shell.cx.simulate_input("unsaved");
+        draw_settings(&mut shell);
+        wait_for_projection(&mut shell, |_, cx| editor.read(cx).is_dirty());
+        crate::runtime::runtime().spawn(async move { host.shutdown_child().await });
+        wait_for_projection(&mut shell, |app, _| {
+            old.is_closed()
+                && app
+                    .current_space()
+                    .and_then(Space::backend)
+                    .is_some_and(|fs| !fs.client().is_closed())
+        });
+        shell.cx.update(|window, cx| {
+            let app = shell.app.read(cx);
+            assert_eq!(
+                app.current_space()
+                    .unwrap()
+                    .active_pane()
+                    .unwrap()
+                    .editor(cx),
+                Some(&editor)
+            );
+            assert!(editor.read(cx).is_dirty());
+            editor.update(cx, |editor, cx| editor.save(window, cx, false));
+        });
+        wait_for_projection(&mut shell, |_, cx| !editor.read(cx).is_dirty());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "unsaved");
+        assert!(
+            state
+                .join("local-server/state/sessions/default.json")
+                .is_file()
+        );
+        assert!(
+            LayoutStore::load(&shell._dirs[2].path().join("layouts.json"))
+                .workspaces
+                .is_empty()
+        );
     }
 
     fn three_pane_layout() -> Layout {
@@ -20222,7 +20083,7 @@ mod session_pane_zoom_tests {
         let data: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let endpoint = data["endpoint"].as_str().unwrap().parse().unwrap();
-        let shell = open_shell(cx);
+        let mut shell = open_shell(cx);
         let (caller, token, peer) = shell.cx.update(|window, cx| {
             shell.app.update(cx, |app, cx| {
                 app.create_terminal_tab(None, window, cx);
@@ -20241,6 +20102,14 @@ mod session_pane_zoom_tests {
                 let token = space.panes[&id].terminal().unwrap().read(cx).test_token();
                 (id, token, peer)
             })
+        });
+        wait_for_projection(&mut shell, |app, cx| {
+            app.current_space()
+                .unwrap()
+                .panes
+                .values()
+                .filter_map(super::PaneItem::terminal)
+                .all(|p| p.read(cx).is_connected())
         });
         let start = |args: &[&str]| {
             let id = caller.clone();
@@ -20579,16 +20448,12 @@ mod session_pane_zoom_tests {
                 {
                     let space = app.spaces.get_mut(&workspace_id).expect("workspace a");
                     let backend = space.backend.clone().expect("local backend");
-                    let FsReply::Ready(Ok(content)) = backend.read_file("one.rs") else {
-                        panic!("local read of one.rs");
-                    };
+                    let content = backend.read_file("one.rs").fixture();
                     let editor =
                         cx.new(|cx| EditorPane::new(window, cx, &content, backend.clone()));
                     DeckApp::install_editor(space, "old".to_string(), editor, window, cx);
                     space.preview_file_tab_id = Some("preview".to_string());
-                    let FsReply::Ready(Ok(content)) = backend.read_file("two.rs") else {
-                        panic!("local read of two.rs");
-                    };
+                    let content = backend.read_file("two.rs").fixture();
                     let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
                     DeckApp::install_editor(space, "new".to_string(), editor, window, cx);
                 }
@@ -20732,6 +20597,7 @@ mod session_pane_zoom_tests {
                 )
             })
         });
+        wait_for_projection(&mut shell, |_, cx| pane.read(cx).is_connected());
         let token = shell.cx.update(|_, cx| pane.read(cx).test_token());
         let exchange = |shell: &mut TestShell<'_>, token: &str, scope: Option<&str>, command| {
             let frame = serde_json::json!({"caller":"control-pane","token":token,"workspace_id":scope,
@@ -20800,6 +20666,7 @@ mod session_pane_zoom_tests {
 
     #[gpui_kit::test]
     fn deleting_a_workspace_kills_its_terminals(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
         let mut shell = open_shell(cx);
         let workspace_id = shell.workspace_b.clone();
         let mut layout = Layout::new();
@@ -20818,6 +20685,7 @@ mod session_pane_zoom_tests {
                 super::DeckApp::install_local_terminal(space, "p1".to_string(), root, window, cx)
             })
         });
+        wait_for_projection(&mut shell, |_, cx| terminal.read(cx).is_connected());
         shell.cx.update(|_, cx| {
             assert!(
                 terminal.read(cx).is_connected(),
@@ -20868,7 +20736,7 @@ mod session_pane_zoom_tests {
     #[ignore = "opt-in stress test: spawns local shells; set COBDECK_STRESS_LOCAL_PANES to scale"]
     fn local_pane_creation_stress(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        let shell = open_shell(cx);
+        let mut shell = open_shell(cx);
         let workspace_id = shell.workspace_a.clone();
         let count = stress_count("COBDECK_STRESS_LOCAL_PANES", 16);
         let created = std::time::Instant::now();
@@ -20879,6 +20747,15 @@ mod session_pane_zoom_tests {
                     app.split_active(SplitDirection::Row, false, window, cx);
                 }
             });
+        });
+        wait_for_projection(&mut shell, |app, cx| {
+            app.spaces[&workspace_id]
+                .panes
+                .values()
+                .filter_map(super::PaneItem::terminal)
+                .filter(|p| p.read(cx).is_connected())
+                .count()
+                == count
         });
         let creation = created.elapsed();
         let render_started = std::time::Instant::now();
@@ -21414,12 +21291,14 @@ mod session_pane_zoom_tests {
                 .update(cx, |app, cx| app.open_settings(window, cx));
         });
         draw_settings(&mut shell);
-        // Editor page (index 2): first control is a dropdown, second a switch.
+        // The editor page starts with auto-save, cursor navigation, then preview tabs.
         shell.cx.simulate_keystrokes("ctrl-3");
         draw_settings(&mut shell);
         shell.cx.simulate_keystrokes("left");
         draw_settings(&mut shell);
         shell.cx.simulate_keystrokes("right");
+        draw_settings(&mut shell);
+        shell.cx.simulate_keystrokes("down");
         draw_settings(&mut shell);
         shell.cx.simulate_keystrokes("down");
         draw_settings(&mut shell);
@@ -21853,6 +21732,12 @@ mod session_pane_zoom_tests {
             });
         }
         shell.cx.simulate_keystrokes("down enter");
+        wait_for_projection(&mut shell, |app, cx| {
+            app.current_space()
+                .and_then(super::Space::active_pane)
+                .and_then(|p| p.editor(cx))
+                .is_some()
+        });
         draw_settings(&mut shell);
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
@@ -21951,7 +21836,7 @@ mod session_pane_zoom_tests {
                 app.tool_visible = true;
                 app.init_tool_dock(window, cx);
                 app.open_search(super::SearchMode::Content, window, cx);
-                app.stop_files_watcher();
+                app.stop_file_updates();
             });
         });
         draw_settings(&mut shell);
@@ -22218,9 +22103,7 @@ mod session_pane_zoom_tests {
             shell.app.update(cx, |app, cx| {
                 let space = app.spaces.get_mut(&workspace_id).expect("workspace a");
                 let backend = space.backend.clone().expect("local backend");
-                let FsReply::Ready(Ok(content)) = backend.read_file("one.rs") else {
-                    panic!("local read of one.rs");
-                };
+                let content = backend.read_file("one.rs").fixture();
                 let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
                 DeckApp::install_editor(space, "e1".to_string(), editor, window, cx);
             });
@@ -25199,17 +25082,12 @@ impl DeckApp {
         let query_app = weak.clone();
         let prefs = cx.global::<Prefs>().clone();
         let query = state.read(cx).query(cx);
-        let workspace_root = self.current_space().map(|space| space.root.as_path());
-        let path_candidate = if self.is_remote() {
-            let lookup = &self.palette_remote_path;
-            let query_text: &str = query.as_ref();
-            (lookup.query.as_str() == query_text)
-                .then(|| lookup.resolved.clone())
-                .flatten()
-                .map(|path| path.into_target(self.active_ws.clone()))
-        } else {
-            palette_file_path(&query, workspace_root).map(PaletteFileTarget::Local)
-        };
+        let lookup = &self.palette_lookup;
+        let query_text: &str = query.as_ref();
+        let path_candidate = (lookup.query.as_str() == query_text)
+            .then(|| lookup.resolved.clone())
+            .flatten()
+            .map(|path| path.into_target(self.active_ws.clone()));
         let mut items = Vec::with_capacity(COMMANDS.len() + usize::from(path_candidate.is_some()));
         let mut command = Command::new(state);
         let mut has_previous_group = false;

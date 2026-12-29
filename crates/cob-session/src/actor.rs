@@ -420,6 +420,7 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::Search {
             query: query.into(),
             limit,
+            reply: None,
         });
     }
 
@@ -430,7 +431,28 @@ impl SessionHandle {
     /// through [`SessionEvent::Clipboard`]. Empty ranges leave the clipboard
     /// untouched.
     pub fn copy_range(&self, range: GridRange) {
-        let _ = self.cmd.send(Command::CopyRange(range));
+        let _ = self.cmd.send(Command::CopyRange(range, None));
+    }
+
+    /// Server-side queries use a private reply slot. Two attached clients
+    /// must never consume each other's selection or search results.
+    pub fn query_search(&self, query: String, limit: usize) -> Option<SearchSnapshot> {
+        self.query(|reply| Command::Search {
+            query,
+            limit,
+            reply: Some(reply),
+        })
+    }
+
+    pub fn query_range(&self, range: GridRange) -> Option<Option<String>> {
+        self.query(|reply| Command::CopyRange(range, Some(reply)))
+    }
+
+    fn query<T>(&self, build: impl FnOnce(CbSender<T>) -> Command) -> Option<T> {
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        self.cmd.send_deadline(build(reply), deadline).ok()?;
+        rx.recv_deadline(deadline).ok()
     }
 
     /// Results of the last [`Self::search`] call. `generation` tells the caller
@@ -507,9 +529,10 @@ pub(crate) enum Command {
     Search {
         query: String,
         limit: usize,
+        reply: Option<CbSender<SearchSnapshot>>,
     },
     /// Format a scrollback-stable cell range as plain text for the clipboard.
-    CopyRange(GridRange),
+    CopyRange(GridRange, Option<CbSender<Option<String>>>),
     Focus(bool),
     SetAgent {
         agent: Option<AgentRef>,
@@ -1666,22 +1689,31 @@ impl Actor {
                 self.publish(false);
                 true
             }
-            Command::Search { query, limit } => {
+            Command::Search {
+                query,
+                limit,
+                reply,
+            } => {
                 let matches = self.terminal.search(&query, limit);
                 let generation = self.terminal.generation();
-                *self.search.lock() = SearchSnapshot {
+                let snapshot = SearchSnapshot {
                     query,
                     generation,
                     matches,
                 };
-                // Search only reads the grid; no frame has to be rebuilt.
-                let _ = self.events.try_send(SessionEvent::Search);
+                if let Some(reply) = reply {
+                    let _ = reply.try_send(snapshot);
+                } else {
+                    *self.search.lock() = snapshot;
+                    let _ = self.events.try_send(SessionEvent::Search);
+                }
                 true
             }
-            Command::CopyRange(range) => {
-                if let Some(text) = self.terminal.text_in_range(range)
-                    && !text.is_empty()
-                {
+            Command::CopyRange(range, reply) => {
+                let text = self.terminal.text_in_range(range).filter(|t| !t.is_empty());
+                if let Some(reply) = reply {
+                    let _ = reply.try_send(text);
+                } else if let Some(text) = text {
                     let _ = self.events.try_send(SessionEvent::Clipboard(text));
                 }
                 true

@@ -336,6 +336,59 @@ pub fn run_daemon(layout: &StateLayout, config: ServerConfig, core: Core) -> any
         .capabilities
         .push(cob_server_protocol::METHOD_UPGRADE_WHEN_IDLE.into());
     spawn_session_reaper(&core, config.session_idle_ttl_secs);
+    serve_endpoint(endpoint, config, core)
+}
+
+/// The desktop holds the write end of stdin for its entire lifetime. A
+/// second window gets a new connection, not another process. Even a crash
+/// closes this pipe, without relying on PID polling or a shutdown RPC.
+pub fn run_local(layout: &StateLayout, mut config: ServerConfig, core: Core) -> anyhow::Result<()> {
+    let core = Arc::new(core.with_session_store(layout.sessions_dir())?);
+    config
+        .capabilities
+        .push(cob_server_protocol::CAPABILITY_LOCAL.into());
+    spawn_session_reaper(&core, config.session_idle_ttl_secs);
+    #[cfg(windows)]
+    let endpoint =
+        IpcEndpoint::NamedPipe(format!(r"\\.\pipe\cobdeck-local-{}", uuid::Uuid::new_v4()));
+    #[cfg(not(windows))]
+    let endpoint = ipc_endpoint(layout)?;
+    let notice = cob_server_protocol::LocalEndpoint {
+        endpoint: endpoint.display(),
+        pid: std::process::id(),
+    };
+    let (done, wait) = sync_channel(2);
+    let owner = done.clone();
+    std::thread::Builder::new()
+        .name("desktop-lifetime".into())
+        .spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            let _ = owner.send(Ok(()));
+        })?;
+    let shared = core.clone();
+    std::thread::Builder::new()
+        .name("desktop-ipc".into())
+        .spawn(move || {
+            let _ = done.send(serve_endpoint(endpoint, config, shared));
+        })?;
+    // The endpoint is disclosed only through the inherited pipe. The
+    // client retries while the first listener instance is being created.
+    writeln!(io::stdout(), "{}", serde_json::to_string(&notice)?)?;
+    io::stdout().flush()?;
+    let result = wait.recv()?;
+    for session in core.sessions().list() {
+        let _ = core.sessions().close(session.id());
+    }
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(notice.endpoint);
+    result
+}
+
+fn serve_endpoint(
+    endpoint: IpcEndpoint,
+    config: ServerConfig,
+    core: Arc<Core>,
+) -> anyhow::Result<()> {
     match endpoint {
         #[cfg(unix)]
         IpcEndpoint::UnixSocket(path) => serve_unix(&path, config, core),

@@ -1,29 +1,15 @@
-//! Local and Server workspace file operations.
-//! Remote reads/writes always run off the UI thread. A local directory
-//! listing also runs on the blocking pool; a local file read stays
-//! synchronous because opening a file is short, while a local save is only
-//! worth moving to a worker once the editor flow is ready for it.
-
+//! UI adapters shared by local IPC and SSH. All workspace operations run on Server.
+use async_channel::Receiver;
+use cob_fs::{EntryKind, FileContent, FindHit, FsError};
+use cob_server_client::Client;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
-
-use async_channel::Receiver;
-use cob_fs::{
-    Cancellation, DeleteOutcome, Entry, EntryKind, FileContent, FindHit, FsError, LineEnding,
-    Listing, TextEncoding, WriteResult,
-};
-use cob_search::SearchOptions;
-use cob_server_client::Client;
-use cob_server_core::NativeWorkspace;
 mod git;
+use crate::search_model::ContentFileRow;
+pub(crate) use crate::server_backend::ServerFs as Backend;
 pub(crate) use git::RepoCommand;
 
-use crate::runtime;
-use crate::search_model::ContentFileRow;
-use crate::server_backend::ServerFs;
-
-/// Remote content hits plus the walk caps the local backend also reports.
+/// Content hits and server walk limits.
 #[derive(Default)]
 pub(crate) struct RemoteContentResult {
     pub files: Vec<ContentFileRow>,
@@ -39,21 +25,21 @@ pub(crate) struct NameSearchResult {
     pub timed_out: bool,
 }
 
-/// A result a synchronous backend can return immediately and an asynchronous
-/// one delivers through a channel.
+/// Validation errors can be returned immediately. RPC replies arrive on a channel.
 pub(crate) enum FsReply<T> {
     Ready(Result<T, FsError>),
     Pending(Receiver<Result<T, FsError>>),
 }
 
-/// Raw bytes and the content revision used to key a cached remote image.
-pub(crate) struct RemoteImage {
-    pub bytes: Vec<u8>,
-    pub etag: String,
-}
-
 impl<T> FsReply<T> {
-    /// Await either kind, so a caller is written once for both backends.
+    #[cfg(test)]
+    pub(crate) fn fixture(self) -> T {
+        match self {
+            Self::Ready(result) => result.unwrap(),
+            Self::Pending(rx) => rx.recv_blocking().unwrap().unwrap(),
+        }
+    }
+
     pub(crate) async fn resolve(self) -> Result<T, FsError> {
         match self {
             Self::Ready(result) => result,
@@ -66,365 +52,78 @@ impl<T> FsReply<T> {
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum Backend {
-    Local(NativeWorkspace),
-    Server(ServerFs),
-}
-
 impl Backend {
+    /// Host locality controls UI affordances, never the implementation of IO.
+    pub(crate) fn is_remote(&self) -> bool {
+        !self.client().is_local()
+    }
+
+    pub(crate) fn can_recycle(&self) -> bool {
+        // The server never silently downgrades a trash request to permanent deletion.
+        true
+    }
+
+    #[cfg(test)]
     pub(crate) fn local(root: &Path) -> Result<Self, FsError> {
-        NativeWorkspace::new(root).map(Self::Local)
+        Self::fixture(crate::local_server::test_client(), root)
     }
 
-    /// Open one explicit local file that is outside the active workspace.
-    ///
-    /// The backend is rooted at the file's parent, so the editor keeps the
-    /// usual containment checks for reloads and saves while the command
-    /// palette can still address a file anywhere the user points it at.
-    pub(crate) fn external_local_file(path: &Path) -> Result<(Self, String, FileContent), FsError> {
-        let canonical = std::fs::canonicalize(path)
-            .map_err(|_| FsError::NotFound(path.display().to_string()))?;
-        if !canonical.is_file() {
-            return Err(FsError::BadPath(path.display().to_string()));
-        }
-        let parent = canonical
-            .parent()
-            .ok_or_else(|| FsError::BadPath(canonical.display().to_string()))?
-            .to_path_buf();
-        let backend_path = canonical
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| FsError::BadPath(canonical.display().to_string()))?
-            .to_string();
-        let backend = Self::local(&parent)?;
-        let content = match backend.read_file(&backend_path) {
-            FsReply::Ready(result) => result?,
-            FsReply::Pending(_) => {
-                return Err(FsError::Unsupported(
-                    "local file read returned asynchronously".to_string(),
-                ));
-            }
-        };
-        let mut content = content;
-        content.path = canonical.to_string_lossy().into_owned();
-        content.abs_path = canonical;
-        content.root = Some(parent);
-        Ok((backend, backend_path, content))
+    #[cfg(test)]
+    pub(crate) fn fixture(client: Arc<Client>, root: &Path) -> Result<Self, FsError> {
+        let root = root.to_string_lossy().into_owned();
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let _ = tx.send(Self::open(client, &root).await).await;
+        });
+        rx.recv_blocking().expect("open fixture workspace")
     }
 
-    /// Check whether an absolute remote path names a readable file. This runs
-    /// on the SSH runtime so the command palette can probe a path outside the
-    /// active workspace without blocking the render thread.
-    pub(crate) async fn remote_absolute_file_exists(client: Arc<Client>, absolute: &str) -> bool {
-        let Ok((parent, name)) = split_remote_absolute(absolute) else {
-            return false;
-        };
-        let Ok(fs) = ServerFs::open(client, &parent).await else {
+    pub(crate) async fn absolute_file_exists(client: Arc<Client>, absolute: &str) -> bool {
+        let Ok((fs, name)) = Self::file_parent(client, absolute).await else {
             return false;
         };
         matches!(fs.stat(&name).resolve().await, Ok(entry) if entry.kind == EntryKind::File)
     }
 
-    /// Open one explicit remote file outside the active workspace. The
-    /// returned backend is rooted at the file's parent, mirroring
-    /// [`Self::external_local_file`], so reload and save keep the usual
-    /// containment checks.
-    pub(crate) async fn external_remote_file(
+    pub(crate) async fn file_parent(
+        client: Arc<Client>,
+        absolute: &str,
+    ) -> Result<(Self, String), FsError> {
+        let (parent, name) = if client.is_local() {
+            let path = Path::new(absolute);
+            if !path.is_absolute() || absolute.contains('\0') {
+                return Err(FsError::BadPath(absolute.into()));
+            }
+            let parent = path
+                .parent()
+                .and_then(Path::to_str)
+                .ok_or_else(|| FsError::BadPath(absolute.into()))?;
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| FsError::BadPath(absolute.into()))?;
+            (parent.to_owned(), name.to_owned())
+        } else {
+            split_remote_absolute(absolute)?
+        };
+        Ok((Self::open_parent(client, &parent).await?, name))
+    }
+
+    pub(crate) async fn external_file(
         client: Arc<Client>,
         absolute: &str,
     ) -> Result<(Self, String, FileContent), FsError> {
-        let (parent, name) = split_remote_absolute(absolute)?;
-        let fs = ServerFs::open(client, &parent).await?;
-        let root = fs.root().to_string();
+        let (fs, name) = Self::file_parent(client, absolute).await?;
         let mut content = fs.read_file(&name).resolve().await?;
-        let canonical = remote_abs_path(&root, &name);
-        content.path = canonical.clone();
-        content.abs_path = PathBuf::from(canonical);
-        content.root = None;
-        Ok((Self::Server(fs), name, content))
+        let canonical = if fs.is_remote() {
+            PathBuf::from(remote_abs_path(fs.root(), &name))
+        } else {
+            Path::new(fs.root()).join(&name)
+        };
+        content.path = canonical.to_string_lossy().into_owned();
+        content.abs_path = canonical;
+        Ok((fs, name, content))
     }
-
-    pub(crate) fn is_remote(&self) -> bool {
-        matches!(self, Self::Server(_))
-    }
-
-    /// The `cobdeck-server` filesystem when this backend drives one.
-    pub(crate) fn server(&self) -> Option<&ServerFs> {
-        match self {
-            Self::Local(_) => None,
-            Self::Server(fs) => Some(fs),
-        }
-    }
-
-    /// List one directory. Even a local listing runs on the blocking pool:
-    /// a large or cold directory on a slow disk would otherwise stall the UI
-    /// thread while the FILES tree loads.
-    pub(crate) fn list(&self, path: &str, show_hidden: bool) -> FsReply<Listing> {
-        match self {
-            Self::Local(fs) => {
-                let fs = fs.clone();
-                let path = path.to_string();
-                blocking(move || fs.list(&path, show_hidden))
-            }
-            Self::Server(fs) => fs.list(path, show_hidden),
-        }
-    }
-
-    pub(crate) fn read_file(&self, path: &str) -> FsReply<FileContent> {
-        match self {
-            Self::Local(fs) => FsReply::Ready(fs.read_file(path)),
-            Self::Server(fs) => fs.read_file(path),
-        }
-    }
-
-    /// Raw bytes and etag for a remote image preview. Local images already
-    /// have a readable absolute path and do not use this path.
-    pub(crate) fn read_remote_image(&self, path: &str) -> FsReply<RemoteImage> {
-        match self {
-            Self::Local(_) => FsReply::Ready(Err(FsError::Unsupported(
-                "local images are read from their absolute path".to_string(),
-            ))),
-            Self::Server(fs) => {
-                let fs = fs.clone();
-                let path = path.to_string();
-                pending(async move {
-                    fs.read_bytes(&path)
-                        .resolve()
-                        .await
-                        .map(|file| RemoteImage {
-                            bytes: file.bytes,
-                            etag: file.etag,
-                        })
-                })
-            }
-        }
-    }
-
-    pub(crate) fn write_file_encoded(
-        &self,
-        path: &str,
-        text: &str,
-        encoding: TextEncoding,
-        eol: LineEnding,
-        expected_etag: Option<&str>,
-        force: bool,
-    ) -> FsReply<WriteResult> {
-        match self {
-            Self::Local(fs) => FsReply::Ready(
-                fs.write_file_encoded(path, text, encoding, eol, expected_etag, force)
-                    .inspect(|_| fs.invalidate_search(&[path.to_owned()])),
-            ),
-            Self::Server(fs) => {
-                fs.write_file_encoded(path, text, encoding, eol, expected_etag, force)
-            }
-        }
-    }
-
-    pub(crate) fn stat(&self, path: &str) -> FsReply<Entry> {
-        match self {
-            Self::Local(fs) => FsReply::Ready(fs.stat(path)),
-            Self::Server(fs) => fs.stat(path),
-        }
-    }
-
-    /// Whether an entry exists, without requiring metadata for a missing
-    /// destination. Copy naming probes an absent candidate and only needs to
-    /// distinguish it from an existing entry.
-    pub(crate) fn exists(&self, path: &str) -> FsReply<bool> {
-        match self {
-            Self::Local(fs) => FsReply::Ready(match fs.stat(path) {
-                Ok(_) => Ok(true),
-                Err(FsError::NotFound(_)) => Ok(false),
-                Err(error) => Err(error),
-            }),
-            Self::Server(fs) => fs.exists(path),
-        }
-    }
-
-    /// Both hosts search a workspace-local path index.
-    pub(crate) fn find_names(
-        &self,
-        query: &str,
-        options: SearchOptions,
-        timeout: Duration,
-        cancel: Option<Cancellation>,
-    ) -> FsReply<NameSearchResult> {
-        match self {
-            Self::Local(fs) => {
-                let index = fs.search_index();
-                let mut options = options;
-                options.timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-                let query = query.to_owned();
-                blocking(move || {
-                    index
-                        .find(&query, &options, cancel.as_ref())
-                        .map(|result| NameSearchResult {
-                            hits: result.hits,
-                            truncated: result.truncated,
-                            timed_out: result.timed_out,
-                        })
-                        .map_err(|error| FsError::Io(error.to_string()))
-                })
-            }
-            Self::Server(fs) => fs.find_names(query, options, timeout, cancel),
-        }
-    }
-
-    /// Whether a delete can offer undo: the local system trash, or a server
-    /// workspace whose host moves entries to its system trash.
-    pub(crate) fn can_recycle(&self) -> bool {
-        match self {
-            Self::Local(fs) => fs.can_recycle(),
-            Self::Server(_) => true,
-        }
-    }
-
-    pub(crate) fn create_file(&self, path: &str) -> FsReply<()> {
-        match self {
-            Self::Local(fs) => FsReply::Ready(
-                fs.create_file(path)
-                    .map(|_| ())
-                    .inspect(|_| fs.invalidate_search(&[path.to_owned()])),
-            ),
-            Self::Server(fs) => fs.create_file(path),
-        }
-    }
-
-    pub(crate) fn create_dir(&self, path: &str) -> FsReply<()> {
-        match self {
-            Self::Local(fs) => FsReply::Ready(
-                fs.create_dir(path)
-                    .map(|_| ())
-                    .inspect(|_| fs.invalidate_search(&[path.to_owned()])),
-            ),
-            Self::Server(fs) => fs.create_dir(path),
-        }
-    }
-
-    pub(crate) fn rename(&self, from: &str, to: &str) -> FsReply<()> {
-        match self {
-            Self::Local(fs) => FsReply::Ready(
-                fs.rename(from, to)
-                    .inspect(|_| fs.invalidate_search(&[from.to_owned(), to.to_owned()])),
-            ),
-            Self::Server(fs) => fs.rename(from, to),
-        }
-    }
-
-    pub(crate) fn copy(&self, from: &str, to: &str) -> FsReply<()> {
-        match self {
-            Self::Local(fs) => FsReply::Ready(
-                fs.copy(from, to)
-                    .inspect(|_| fs.invalidate_search(&[to.to_owned()])),
-            ),
-            Self::Server(fs) => fs.copy(from, to),
-        }
-    }
-
-    /// Delete one entry, preferring the system trash on a local backend and
-    /// the server host's trash on a `Server` backend.
-    pub(crate) fn delete(
-        &self,
-        path: &str,
-        recursive: bool,
-        trash: bool,
-    ) -> FsReply<DeleteOutcome> {
-        match self {
-            Self::Local(fs) => {
-                let path = path.to_string();
-                if trash {
-                    if fs.can_recycle() {
-                        FsReply::Ready(
-                            fs.delete_to_trash(&path)
-                                .inspect(|_| fs.invalidate_search(&[path.clone()])),
-                        )
-                    } else {
-                        // Never turn a requested recycle into a silent
-                        // permanent delete; the caller asks again.
-                        FsReply::Ready(Err(FsError::Unsupported(
-                            "the system trash is not writable".to_string(),
-                        )))
-                    }
-                } else {
-                    FsReply::Ready(
-                        fs.delete(&path, recursive)
-                            .inspect(|_| fs.invalidate_search(&[path.clone()]))
-                            .map(|()| DeleteOutcome::Permanent),
-                    )
-                }
-            }
-            Self::Server(fs) => fs.delete(path, recursive, trash),
-        }
-    }
-
-    /// Restore the most recently trashed copy of `path` from the local or
-    /// server host's system trash.
-    pub(crate) fn restore_trash(&self, path: &str) -> FsReply<()> {
-        match self {
-            Self::Local(fs) => FsReply::Ready(
-                fs.restore_from_trash(path)
-                    .inspect(|_| fs.invalidate_search(&[path.to_owned()])),
-            ),
-            Self::Server(fs) => fs.restore_trash(path),
-        }
-    }
-
-    /// Read and verify matches on the host that owns the workspace.
-    pub(crate) fn search_content(
-        &self,
-        query: &str,
-        options: SearchOptions,
-        timeout: Duration,
-        cancel: Option<Cancellation>,
-    ) -> FsReply<RemoteContentResult> {
-        match self {
-            Self::Local(fs) => {
-                let index = fs.search_index();
-                let query = query.to_owned();
-                let mut options = options;
-                options.timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-                blocking(move || {
-                    let result = index
-                        .search(&query, &options, cancel.as_ref())
-                        .map_err(|e| FsError::Io(e.to_string()))?;
-                    Ok(RemoteContentResult {
-                        files: crate::search_model::group_search_hits(result.hits),
-                        truncated: result.truncated,
-                        timed_out: result.timed_out,
-                    })
-                })
-            }
-            Self::Server(fs) => fs.search_content(query, options, timeout, cancel),
-        }
-    }
-}
-
-/// Run one synchronous local operation on the blocking pool.
-fn blocking<T, F>(work: F) -> FsReply<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, FsError> + Send + 'static,
-{
-    let (tx, rx) = async_channel::bounded(1);
-    let _ = runtime::runtime().spawn_blocking(move || {
-        let _ = tx.send_blocking(work());
-    });
-    FsReply::Pending(rx)
-}
-
-/// Run one remote future on the SSH runtime and return its channel.
-fn pending<T, F>(work: F) -> FsReply<T>
-where
-    T: Send + 'static,
-    F: std::future::Future<Output = Result<T, FsError>> + Send + 'static,
-{
-    let (tx, rx) = async_channel::bounded(1);
-    runtime::runtime().spawn(async move {
-        let result = work.await;
-        let _ = tx.send(result).await;
-    });
-    FsReply::Pending(rx)
 }
 
 /// Absolute POSIX path for a workspace-relative remote entry. Only display
@@ -466,7 +165,10 @@ fn split_remote_absolute(path: &str) -> Result<(String, String), FsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server_backend::ServerFs;
+    use cob_search::SearchOptions;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use cob_server_protocol::{
         ClientMessage, ErrorCode, FileBytes as ProtocolFileBytes, FileEntry as ProtocolFileEntry,
@@ -505,13 +207,18 @@ mod tests {
         assert_eq!(content.resolve().await.unwrap().files.len(), 1);
     }
 
-    #[test]
-    fn an_external_file_keeps_save_and_reload_inside_its_parent() {
+    #[tokio::test]
+    async fn an_external_file_keeps_save_and_reload_inside_its_parent() {
         let root = temp_dir("external-file");
         let file = root.join("outside.txt");
         std::fs::write(&file, "before\n").unwrap();
 
-        let (backend, backend_path, content) = Backend::external_local_file(&file).unwrap();
+        let client = crate::local_server::test_client();
+        let (backend, backend_path, content) =
+            Backend::external_file(client.clone(), file.to_str().unwrap())
+                .await
+                .unwrap();
+        assert!(client.attach_tree().await.unwrap().workspaces.is_empty());
         assert_eq!(backend_path, "outside.txt");
         assert_eq!(content.text, "before\n");
         assert_eq!(
@@ -519,17 +226,17 @@ mod tests {
             std::fs::canonicalize(&file).unwrap().display().to_string()
         );
 
-        let result = match backend.write_file_encoded(
-            &backend_path,
-            "after\n",
-            content.encoding,
-            content.eol,
-            Some(&content.etag),
-            false,
-        ) {
-            FsReply::Ready(result) => result,
-            FsReply::Pending(_) => panic!("a local write must complete synchronously"),
-        };
+        let result = backend
+            .write_file_encoded(
+                &backend_path,
+                "after\n",
+                content.encoding,
+                content.eol,
+                Some(&content.etag),
+                false,
+            )
+            .resolve()
+            .await;
         assert!(result.is_ok());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
 
@@ -537,20 +244,14 @@ mod tests {
         std::fs::remove_dir(root).unwrap();
     }
 
-    #[test]
-    fn exists_distinguishes_present_and_missing_local_entries() {
+    #[tokio::test]
+    async fn exists_distinguishes_present_and_missing_local_entries() {
         let root = temp_dir("exists");
         std::fs::write(root.join("present.txt"), "present\n").unwrap();
         let backend = Backend::local(&root).unwrap();
 
-        let present = match backend.exists("present.txt") {
-            FsReply::Ready(result) => result.unwrap(),
-            FsReply::Pending(_) => panic!("a local existence check must complete synchronously"),
-        };
-        let missing = match backend.exists("missing.txt") {
-            FsReply::Ready(result) => result.unwrap(),
-            FsReply::Pending(_) => panic!("a local existence check must complete synchronously"),
-        };
+        let present = backend.exists("present.txt").resolve().await.unwrap();
+        let missing = backend.exists("missing.txt").resolve().await.unwrap();
         assert!(present);
         assert!(!missing);
 
@@ -727,17 +428,15 @@ mod tests {
                 .unwrap();
         assert_eq!(welcome.protocol_version, PROTOCOL_VERSION);
         let fs = ServerFs::open(Arc::new(client), SERVER_ROOT).await.unwrap();
-        (Backend::Server(fs), requests)
+        (fs, requests)
     }
 
     #[tokio::test]
     async fn absolute_probe_opens_parent_and_stats_only_the_file_name() {
         let (backend, requests) = open_backend_server().await;
-        let client = backend.server().unwrap().client();
-        assert!(
-            Backend::remote_absolute_file_exists(client.clone(), "/srv/project/note.txt").await
-        );
-        assert!(!Backend::remote_absolute_file_exists(client, "/srv/project/missing.txt").await);
+        let client = backend.client();
+        assert!(Backend::absolute_file_exists(client.clone(), "/srv/project/note.txt").await);
+        assert!(!Backend::absolute_file_exists(client, "/srv/project/missing.txt").await);
         let recorded = requests.lock().unwrap();
         assert_eq!(recorded[1].0, METHOD_WORKSPACE_OPEN);
         assert_eq!(recorded[2].0, METHOD_FILES_STAT);
@@ -748,7 +447,6 @@ mod tests {
     async fn server_backend_is_remote_and_uses_server_trash() {
         let (backend, requests) = open_backend_server().await;
         assert!(backend.is_remote());
-        assert!(backend.server().is_some());
         assert!(backend.can_recycle());
 
         backend.restore_trash("note.txt").resolve().await.unwrap();
@@ -768,11 +466,7 @@ mod tests {
         assert!(backend.exists("note.txt").resolve().await.unwrap());
         assert!(!backend.exists("missing.txt").resolve().await.unwrap());
 
-        let image = backend
-            .read_remote_image("preview.bin")
-            .resolve()
-            .await
-            .unwrap();
+        let image = backend.read_bytes("preview.bin").resolve().await.unwrap();
         assert_eq!(image.bytes, b"\x89PNG");
         assert_eq!(image.etag, "image-etag");
 

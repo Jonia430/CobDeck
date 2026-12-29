@@ -15,11 +15,9 @@
 //! the projection relay's `Kill` and detaches the remote session instead of
 //! being kept alive by the driver.
 //!
-//! Local-only [`ProjectionCommand`] variants are ignored by this adapter:
-//! `Scroll`, `ScrollToBottom`, `ScrollTo`, `Search`, `CopyRange`, `Focus`, `SetAgent`,
-//! `HoldPty`, `HoldResize`, `SetCellSize`, `SetLineTimestamps`,
-//! `SetFrameInterval`, and `SetVisible`. They either belong to the local UI or
-//! have no authoritative-server counterpart. `MarkSeen` is forwarded as
+//! The terminal.view capability routes scrollback, search, range copy and
+//! display settings to the owning actor. Older peers keep their original
+//! projection behavior. MarkSeen is forwarded as
 //! `agent.seen` when the server advertises the `agent` capability and the
 //! projected session currently has `finished_unread` latched; otherwise it is
 //! a no-op. The cleared latch arrives through the `agent.changed` push.
@@ -681,6 +679,15 @@ async fn drive(
         }
     };
 
+    let initial = attached.initial_info();
+    if let Some(handle) = handle.upgrade() {
+        if let Some(cwd) = &initial.cwd {
+            handle.report_cwd(PathBuf::from(cwd));
+        }
+        if !initial.title.is_empty() {
+            peer.initialize_title(initial.title.clone());
+        }
+    }
     let initial_frame = attached.frame().clone();
     peer.publish_frame(initial_frame.clone());
     shared.set_resume(SessionResume {
@@ -730,6 +737,17 @@ async fn drive(
                     peer.emit_event(SessionEvent::Clipboard(text));
                 }
                 SessionEventDto::Bell => peer.emit_event(SessionEvent::Bell),
+                SessionEventDto::Activity {
+                    running_processes,
+                    observed,
+                } => {
+                    if let Some(handle) = handle.upgrade() {
+                        handle.observe_process_activity(cob_session::ProcessActivity {
+                            running_processes,
+                            observed,
+                        });
+                    }
+                }
                 SessionEventDto::Meta { title, cwd } => {
                     if let Some(handle) = handle.upgrade() {
                         let mut meta = (*handle.meta()).clone();
@@ -859,20 +877,68 @@ async fn handle_command(
                 },
             }
         }
-        // Local UI commands with no authoritative-server counterpart.
-        ProjectionCommand::HoldPty(_)
-        | ProjectionCommand::HoldResize(_)
-        | ProjectionCommand::SetCellSize { .. }
-        | ProjectionCommand::Scroll(_)
-        | ProjectionCommand::ScrollToBottom
-        | ProjectionCommand::ScrollTo(_)
-        | ProjectionCommand::Search { .. }
-        | ProjectionCommand::CopyRange(_)
-        | ProjectionCommand::Focus(_)
-        | ProjectionCommand::SetAgent { .. }
-        | ProjectionCommand::SetLineTimestamps(_)
-        | ProjectionCommand::SetFrameInterval(_)
-        | ProjectionCommand::SetVisible(_) => None,
+        ProjectionCommand::SetAgent { .. } | ProjectionCommand::SetVisible(_) => None,
+        other => {
+            use cob_server_protocol::{
+                CAPABILITY_TERMINAL_VIEW, TerminalViewAction as Action, TerminalViewResult as Reply,
+            };
+            if !client
+                .welcome()
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_TERMINAL_VIEW)
+            {
+                return None;
+            }
+            let action = match other {
+                ProjectionCommand::Scroll(delta) => Action::Scroll { delta },
+                ProjectionCommand::ScrollToBottom => Action::ScrollTo { offset: 0 },
+                ProjectionCommand::ScrollTo(offset) => Action::ScrollTo { offset },
+                ProjectionCommand::Search { query, limit } => Action::Search { query, limit },
+                ProjectionCommand::CopyRange(range) => Action::CopyRange {
+                    start: range.start,
+                    end: range.end,
+                },
+                ProjectionCommand::Focus(focused) => Action::Focus { focused },
+                ProjectionCommand::SetCellSize { width, height } => {
+                    Action::CellSize { width, height }
+                }
+                ProjectionCommand::SetLineTimestamps(enabled) => Action::LineTimestamps { enabled },
+                ProjectionCommand::SetFrameInterval(interval) => Action::FrameInterval {
+                    millis: interval.as_millis() as u64,
+                },
+                ProjectionCommand::HoldPty(held) => Action::HoldPty { held },
+                ProjectionCommand::HoldResize(held) => Action::HoldResize { held },
+                _ => unreachable!("handled above"),
+            };
+            match client.terminal_view(session_id, action).await {
+                Ok(Reply::Search {
+                    query,
+                    generation,
+                    matches,
+                }) => {
+                    peer.publish_search(cob_session::SearchSnapshot {
+                        query,
+                        generation,
+                        matches: matches
+                            .into_iter()
+                            .map(|m| cob_term_core::SearchMatch {
+                                line: m.line,
+                                start_col: m.start_col,
+                                end_line: m.end_line,
+                                end_col: m.end_col,
+                            })
+                            .collect(),
+                    });
+                }
+                Ok(Reply::Copy { text: Some(text) }) => {
+                    peer.emit_event(SessionEvent::Clipboard(text))
+                }
+                Ok(_) => {}
+                Err(error) => return rpc_end(peer, session_id, label, error),
+            }
+            None
+        }
     }
 }
 
@@ -1917,12 +1983,14 @@ pub(crate) mod test_support {
         assert_eq!(meta.task.as_deref(), Some("run cargo test"));
         assert_eq!(meta.exit_code, Some(3));
         assert_eq!(
-            meta.title, None,
-            "the snapshot title must not replace the terminal title"
+            meta.title.as_deref(),
+            Some("bash"),
+            "the agent snapshot must preserve the title from session.attach"
         );
-        assert!(
-            handle.current_dir().is_none(),
-            "the snapshot cwd waits for terminal meta handling"
+        assert_eq!(
+            handle.current_dir(),
+            Some(std::path::PathBuf::from("/srv")),
+            "the agent snapshot must preserve the cwd from session.attach"
         );
         assert_eq!(
             meta.agent,

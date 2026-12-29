@@ -1,5 +1,4 @@
-//! The same event stream feeds the pane for a local worker or a workspace
-//! hosted by cobdeck-server. Dropping the sender closes only this conversation.
+//! Both transports exchange typed requests with the workspace host.
 use async_channel::{Receiver, Sender};
 use cob_server_protocol::{ChatAction, ChatEvent, ChatInput, ChatRecord, ChatReply, ChatRequest, METHOD_CHAT};
 use std::time::Duration;
@@ -10,32 +9,18 @@ pub(super) fn connect(backend: Backend, record: ChatRecord) -> (Sender<ChatInput
     let (tx,input) = async_channel::bounded(32);
     let (output,rx) = async_channel::bounded(256);
     runtime::runtime().spawn(async move {
-        let result = match backend {
-            Backend::Local(fs) => {
-                match cob_server_core::chat::Session::open(fs.root().to_path_buf(), &record.agent, record.session, false) {
-                    Ok(session) => loop {
-                        tokio::select! {
-                            command = input.recv() => {
-                                let Ok(command)=command else {break Ok(())};
-                                if let Err(error)=session.send(command) {break Err(error.message);}
-                            }
-                            event = session.next() => {
-                                let Some(event)=event else { break Ok(()) };
-                                if output.send(event).await.is_err() {break Ok(());}
-                            }
-                        }
-                    },
-                    Err(error) => Err(error.message),
-                }
-            }
-            Backend::Server(server) => remote(&server, record, input, &output).await,
-        };
+        let result = drive(&backend, record, input, &output).await;
         if let Err(message)=result { let _=output.send(ChatEvent::Error{message}).await; }
     });
     (tx,rx)
 }
 
-async fn remote(server:&ServerFs, record:ChatRecord, input:Receiver<ChatInput>, output:&Sender<ChatEvent>) -> Result<(),String> {
+async fn drive(
+    server: &ServerFs,
+    record: ChatRecord,
+    input: Receiver<ChatInput>,
+    output: &Sender<ChatEvent>,
+) -> Result<(), String> {
     let client = server.client();
     let handle = if client.is_session_host() {
         record.history_id.clone()

@@ -1126,12 +1126,18 @@ _version: 2
 "无法列出远程目录：{error}":
   en: "Could not list the remote folder: {error}"
   zh-CN: "无法列出远程目录：{error}"
+"将终端大小调整为当前窗格":
+  en: "Fit terminal to pane"
+  zh-CN: "将终端大小调整为当前窗格"
+"本地服务连接失败，请点击工作区重试：{error}":
+  en: "Could not connect to the local server. Select a workspace to retry. {error}"
+  zh-CN: "本地服务连接失败，请点击工作区重试：{error}"
 "无法刷新文件树：{error}":
   en: "Could not refresh the file tree: {error}"
   zh-CN: "无法刷新文件树：{error}"
-"无法恢复远程文件 {path}：{error}":
-  en: "Could not restore remote file {path}: {error}"
-  zh-CN: "无法恢复远程文件 {path}：{error}"
+"无法恢复文件 {path}：{error}":
+  en: "Could not restore file {path}: {error}"
+  zh-CN: "无法恢复文件 {path}：{error}"
 "无法打开 Git 仓库：{error}":
   en: "Could not open the Git repository: {error}"
   zh-CN: "无法打开 Git 仓库：{error}"
@@ -1153,9 +1159,9 @@ _version: 2
 "无法打开远程工作区":
   en: "Could not open the remote workspace"
   zh-CN: "无法打开远程工作区"
-"无法打开远程工作区 {root}：{error}":
-  en: "Could not open remote workspace {root}: {error}"
-  zh-CN: "无法打开远程工作区 {root}：{error}"
+"无法打开工作区 {root}：{error}":
+  en: "Could not open workspace {root}: {error}"
+  zh-CN: "无法打开工作区 {root}：{error}"
 "无法添加工作区：{error}":
   en: "Could not add the workspace: {error}"
   zh-CN: "无法添加工作区：{error}"

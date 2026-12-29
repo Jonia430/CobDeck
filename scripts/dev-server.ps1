@@ -2,7 +2,9 @@
 param([ValidateSet('debug','release')][string]$ProfileName = 'debug')
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'env.ps1')
+. (Join-Path $PSScriptRoot 'release-common.ps1')
 Set-Location $root
+$targetDir = Get-CobDeckTargetDirectory $root
 if ($env:COBDECK_SERVER_ASSETS_DIR) { return }
 $installed = rustup target list --installed
 foreach ($arch in 'x86_64','aarch64') {
@@ -19,9 +21,9 @@ foreach ($arch in 'x86_64','aarch64') {
     $env:ZIG_GLOBAL_CACHE_DIR="$root\target\zig-global-cache"
     cargo build --release --locked -p cobdeck-server --target $target
     if ($LASTEXITCODE) { throw "Server build failed for $target" }
-    $binary = "$root\target\$target\release\cobdeck-server"
+    $binary = "$targetDir\$target\release\cobdeck-server"
     $hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
-    foreach ($dir in "$root\target\server-assets\$target","$root\target\$ProfileName\server\$target") {
+    foreach ($dir in "$targetDir\server-assets\$target","$targetDir\$ProfileName\server\$target") {
         New-Item -ItemType Directory -Force $dir | Out-Null
         $dest = Join-Path $dir 'cobdeck-server'
         if (!(Test-Path $dest) -or (Get-FileHash -LiteralPath $dest).Hash -ne $hash) {

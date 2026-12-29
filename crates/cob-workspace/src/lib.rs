@@ -377,24 +377,36 @@ impl WorkspaceSet {
         }
         let canonical = fs::canonicalize(&root)
             .map_err(|error| WorkspaceError::Canonicalize(root.clone(), error.to_string()))?;
-        let canonical = simplify_path(canonical);
-        if let Some(existing) = self.workspaces.iter().find(|workspace| {
+        Ok(self.project_local(canonical))
+    }
+
+    /// Match a canonical path reported by our local server, without doing
+    /// filesystem work on the window thread.
+    pub fn find_projected_local(&self, root: &Path) -> Option<&Workspace> {
+        let canonical = simplify_path(root.to_path_buf());
+        self.workspaces.iter().find(|workspace| {
             workspace
                 .local_root()
                 .is_some_and(|root| same_path(root, &canonical))
-        }) {
+        })
+    }
+
+    /// Insert or activate a directory already resolved by the local server.
+    pub fn project_local(&mut self, canonical: PathBuf) -> Workspace {
+        if let Some(existing) = self.find_projected_local(&canonical) {
             let existing = existing.clone();
             self.active_workspace = Some(existing.id.clone());
-            return Ok(existing);
+            return existing;
         }
 
+        let canonical = simplify_path(canonical);
         let id = format!("w{}", self.next_id);
         self.next_id += 1;
         let workspace = Workspace::new_local(id.clone(), canonical);
         self.workspaces.push(workspace.clone());
         self.normalize_sidebar();
         self.active_workspace = Some(id);
-        Ok(workspace)
+        workspace
     }
 
     /// Add or activate a remote workspace root. There is no local filesystem
@@ -979,6 +991,16 @@ impl WorkspaceSet {
     /// directory the SSH shell reported. Returns `None` when the file is
     /// missing or unreadable.
     pub fn load(path: &Path) -> Option<Self> {
+        Self::load_with_error_handler(path, log_broken)
+    }
+
+    /// A migration source belongs to the old version. Even a malformed or
+    /// unsupported source must remain byte-for-byte intact at its old path.
+    pub fn load_readonly(path: &Path) -> Option<Self> {
+        Self::load_with_error_handler(path, |_, _| {})
+    }
+
+    fn load_with_error_handler(path: &Path, on_error: fn(&Path, &str)) -> Option<Self> {
         let text = fs::read_to_string(path).ok()?;
         match serde_json::from_str::<PersistedState>(&text) {
             Ok(mut state) => {
@@ -987,7 +1009,7 @@ impl WorkspaceSet {
                 // next save would overwrite the user's state; preserve the
                 // file and start fresh instead.
                 if state.version > STATE_VERSION {
-                    log_broken(
+                    on_error(
                         path,
                         &format!(
                             "state version {} is newer than this build's {STATE_VERSION}",
@@ -1039,7 +1061,7 @@ impl WorkspaceSet {
                 Some(set)
             }
             Err(error) => {
-                log_broken(path, &error.to_string());
+                on_error(path, &error.to_string());
                 None
             }
         }

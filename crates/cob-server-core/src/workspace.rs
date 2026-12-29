@@ -110,6 +110,7 @@ const IDEMPOTENT_FILE_METHODS: &[&str] = &[
     METHOD_FILES_UPLOAD_FINISH,
 ];
 const GIT_WRITES: &[&str] = &[
+    cob_server_protocol::METHOD_GIT_WORKTREE_CREATE,
     cob_server_protocol::METHOD_GIT_ACTION,
     METHOD_GIT_STAGE,
     METHOD_GIT_UNSTAGE,
@@ -857,7 +858,7 @@ impl Core {
         if let Some(existing) = inner
             .workspaces
             .iter()
-            .find(|workspace| workspace.root == canonical)
+            .find(|workspace| !workspace.id.starts_with("parent-") && workspace.root == canonical)
         {
             let info = existing.info();
             manager.open(&info)?;
@@ -910,9 +911,45 @@ impl Core {
         Ok(info)
     }
 
+    /// Give an external editor a contained file handle without attaching
+    /// its parent to the user's session or watching an entire drive.
+    pub fn open_file_parent(&self, root: &str) -> Result<WorkspaceInfo, CoreError> {
+        let fs = NativeWorkspace::new(root).map_err(CoreError::from_fs)?;
+        let mut inner = self.lock_inner();
+        inner.next_id += 1;
+        let id = format!("parent-{}", inner.next_id);
+        let workspace = Workspace {
+            chats: Default::default(),
+            root: fs.root().to_owned(),
+            name: String::new(),
+            state: Arc::new(WorkspaceState::with_transfer_log_limits(
+                id.clone(),
+                self.transfer_progress_log_limit,
+                self.transfer_lifecycle_log_limit,
+            )),
+            id,
+            fs,
+            _watcher: None,
+        };
+        let info = workspace.info();
+        inner.workspaces.push(workspace);
+        Ok(info)
+    }
+
+    pub fn release_file_parent(&self, id: &str) {
+        if id.starts_with("parent-") {
+            self.release_workspace(id, false);
+        }
+    }
+
     pub fn list_workspaces(&self) -> Vec<WorkspaceInfo> {
         let inner = self.lock_inner();
-        inner.workspaces.iter().map(Workspace::info).collect()
+        inner
+            .workspaces
+            .iter()
+            .filter(|w| !w.id.starts_with("parent-"))
+            .map(Workspace::info)
+            .collect()
     }
 
     /// Close one workspace. Returns `false` when the id is not open.
@@ -1337,9 +1374,30 @@ impl Core {
             }
             METHOD_GIT_SHOW => {
                 let query = git::Query::new(cancel)?;
+                let complete = params
+                    .get("allow_large")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let params: GitShowParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
+                    if complete {
+                        let mut result = query.show_native(
+                            &workspace.id,
+                            &workspace.root,
+                            workspace.state.generation(),
+                            params,
+                        )?;
+                        if result.patch.len() > cob_server_protocol::MAX_FRAME_BYTES / 7
+                            && serde_json::to_vec(&result).map_or(true, |bytes| {
+                                bytes.len() > cob_server_protocol::MAX_FRAME_BYTES - 1024
+                            })
+                        {
+                            result.patch.clear();
+                            result.truncated = true;
+                        }
+                        return Ok(result);
+                    }
                     query.show(
                         &workspace.id,
                         &workspace.root,
@@ -1458,6 +1516,16 @@ impl Core {
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_git_write(&workspace_id, |workspace| {
                     self.pushes.run(&workspace.root, params)
+                })?;
+                to_value(&result)
+            }
+            cob_server_protocol::METHOD_GIT_WORKTREE_CREATE => {
+                let params: GitBranchParams = parse_params(params)?;
+                let result = self.with_git_write(&params.workspace_id, |workspace| {
+                    cob_git::GitRepo::new(&workspace.root)
+                        .and_then(|repo| repo.create_worktree(&params.name))
+                        .map_err(CoreError::from_git)?;
+                    Ok(cob_server_protocol::OperationResult::ok())
                 })?;
                 to_value(&result)
             }

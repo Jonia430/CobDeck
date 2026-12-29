@@ -28,10 +28,38 @@ fn title(value: &str) -> Result<String, Error> {
 }
 
 impl DeckApp {
+    pub(crate) fn control_directory(
+        &self,
+        q: &Query,
+        list: &api::ListResult,
+    ) -> Result<(std::sync::Arc<cob_server_client::Client>, PathBuf), Error> {
+        if list.workspace_id != self.active_ws || self.is_remote() {
+            return Err(denied());
+        }
+        let (target, cwd) = match &q.command {
+            C::Split(s) => (s.pane_id.as_deref(), &s.cwd),
+            C::NewTab(n) => (None, &n.cwd),
+            _ => return Err(denied()),
+        };
+        let (_, pane) = dispatch::target(list, &q.caller, target)?;
+        let space = self.current_space().ok_or_else(denied)?;
+        let client = space.backend().ok_or_else(denied)?.client();
+        let base = pane
+            .cwd
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| space.root.clone());
+        Ok((
+            client,
+            cwd.as_ref().map(|dir| base.join(dir)).unwrap_or(base),
+        ))
+    }
+
     pub(crate) fn collaborate(
         &mut self,
         q: &Query,
         list: api::ListResult,
+        directory: Option<PathBuf>,
         wait: &mut WaitState,
         elapsed: Duration,
         window: &mut Window,
@@ -85,7 +113,7 @@ impl DeckApp {
         let result = match &q.command {
             C::Send(s) => {
                 let text = dispatch::input(&s.text, s.enter);
-                pane.read(cx).write_text(&text);
+                pane.update(cx, |pane, _| pane.write_text(&text));
                 R::Send(api::SendResult {
                     pane_id,
                     bytes: text.len() as u64,
@@ -101,7 +129,10 @@ impl DeckApp {
                     .map(|r| r.map(R::Wait));
             }
             C::Kill(_) => {
-                pane.update(cx, |pane, cx| pane.kill(cx));
+                pane.update(cx, |pane, cx| {
+                    pane.close_server_session(cx);
+                    pane.kill(cx);
+                });
                 self.collaboration.panes.remove(&pane.entity_id());
                 R::Kill(api::KillResult {
                     pane_id,
@@ -119,21 +150,13 @@ impl DeckApp {
                 R::RenamePane(api::RenamePaneResult { pane_id, title })
             }
             C::Split(_) | C::NewTab(_) => {
-                let (cwd, cmd, name, no_focus, split) = match &q.command {
-                    C::Split(s) => (&s.cwd, &s.cmd, &s.title, s.no_focus, Some(s)),
-                    C::NewTab(n) => (&n.cwd, &n.cmd, &n.title, n.no_focus, None),
+                let (cmd, name, no_focus, split) = match &q.command {
+                    C::Split(s) => (&s.cmd, &s.title, s.no_focus, Some(s)),
+                    C::NewTab(n) => (&n.cmd, &n.title, n.no_focus, None),
                     _ => unreachable!(),
                 };
                 let name = name.as_deref().map(title).transpose()?;
-                let base = p
-                    .cwd
-                    .as_ref()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| space.root.clone());
-                let cwd = cwd.as_ref().map(|dir| base.join(dir)).unwrap_or(base);
-                if !cwd.is_dir() {
-                    return Err(invalid("invalid working directory"));
-                }
+                let cwd = directory.ok_or_else(|| invalid("invalid working directory"))?;
                 let child = self.fresh_id('p');
                 let mut layout = space.layout.clone();
                 let previous = layout.active_tab.clone();
@@ -190,7 +213,7 @@ impl DeckApp {
                 }
 
                 if let Some(cmd) = cmd {
-                    new.read(cx).write_text(&dispatch::input(cmd, true))
+                    new.update(cx, |pane, _| pane.launch_agent(cmd));
                 }
                 if no_focus {
                     space.layout.active_tab = previous;

@@ -24,6 +24,33 @@ use tokio::sync::mpsc;
 use crate::{Client, ClientError, EventView, decode_payload, decode_result, protocol_violation};
 
 impl Client {
+    /// The transport must be owned by this desktop. A remote peer cannot
+    /// obtain the pane token by advertising local capabilities.
+    pub async fn session_create_local(
+        &self,
+        launch: &cob_server_protocol::SessionLaunch,
+    ) -> Result<SessionCreateResult, ClientError> {
+        if !self.is_local() {
+            return Err(protocol_violation("desktop IPC required for local session"));
+        }
+        self.request_typed(METHOD_SESSION_CREATE, launch).await
+    }
+
+    pub async fn terminal_view(
+        &self,
+        session_id: &str,
+        action: cob_server_protocol::TerminalViewAction,
+    ) -> Result<cob_server_protocol::TerminalViewResult, ClientError> {
+        self.request_typed(
+            cob_server_protocol::METHOD_TERMINAL_VIEW,
+            &cob_server_protocol::TerminalViewParams {
+                session_id: session_id.into(),
+                action,
+            },
+        )
+        .await
+    }
+
     /// `session.create` RPC.
     pub async fn session_create(
         &self,
@@ -163,7 +190,19 @@ impl Client {
         params: &SessionAttachParams,
         current: Option<Frame>,
     ) -> Result<AttachedSession, ClientError> {
-        let receiver = self.event_receiver().await;
+        let id = params.session_id.clone();
+        let receiver = self
+            .events_matching(move |e| {
+                matches!(
+                    e.topic.as_str(),
+                    TOPIC_TERMINAL_SNAPSHOT | TOPIC_TERMINAL_DELTA | TOPIC_SESSION_EVENT
+                ) && e
+                    .payload
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|s| s == id)
+            })
+            .await;
         let result = self.session_attach(params).await?;
         if result.session.session_id != params.session_id {
             return Err(protocol_violation(format!(
@@ -184,7 +223,7 @@ impl Client {
                     .ok_or_else(|| protocol_violation("snapshot attach carried no snapshot"))?;
                 Ok(AttachedSession {
                     receiver,
-                    session_id: params.session_id.clone(),
+                    info: result.session,
                     generation: result.generation,
                     seq: result.seq,
                     frame: snapshot.into(),
@@ -251,7 +290,7 @@ impl Client {
                 }
                 Ok(AttachedSession {
                     receiver,
-                    session_id: params.session_id.clone(),
+                    info: result.session,
                     generation: result.generation,
                     seq: result.seq,
                     frame,
@@ -290,7 +329,7 @@ pub enum SessionUpdate {
 #[derive(Debug)]
 pub struct AttachedSession {
     receiver: mpsc::UnboundedReceiver<EventView>,
-    session_id: String,
+    info: cob_server_protocol::SessionInfo,
     generation: u64,
     seq: u64,
     frame: Frame,
@@ -298,7 +337,12 @@ pub struct AttachedSession {
 
 impl AttachedSession {
     pub fn session_id(&self) -> &str {
-        &self.session_id
+        &self.info.session_id
+    }
+
+    /// Initial metadata may predate this connection's event subscription.
+    pub fn initial_info(&self) -> &cob_server_protocol::SessionInfo {
+        &self.info
     }
 
     /// Session generation the mirror frame and deltas belong to.
@@ -332,7 +376,7 @@ impl AttachedSession {
                 TOPIC_TERMINAL_SNAPSHOT => {
                     let envelope: TerminalSnapshotEnvelope =
                         decode_payload(TOPIC_TERMINAL_SNAPSHOT, &event.payload)?;
-                    if envelope.session_id != self.session_id {
+                    if envelope.session_id != self.info.session_id {
                         continue;
                     }
                     if envelope.generation < self.generation {
@@ -352,7 +396,7 @@ impl AttachedSession {
                 TOPIC_TERMINAL_DELTA => {
                     let envelope: TerminalDeltaEnvelope =
                         decode_payload(TOPIC_TERMINAL_DELTA, &event.payload)?;
-                    if envelope.session_id != self.session_id {
+                    if envelope.session_id != self.info.session_id {
                         continue;
                     }
                     if envelope.generation < self.generation {
@@ -384,7 +428,7 @@ impl AttachedSession {
                 TOPIC_SESSION_EVENT => {
                     let envelope: SessionEventEnvelope =
                         decode_payload(TOPIC_SESSION_EVENT, &event.payload)?;
-                    if envelope.session_id != self.session_id {
+                    if envelope.session_id != self.info.session_id {
                         continue;
                     }
                     return Ok(SessionUpdate::Event(envelope.event));

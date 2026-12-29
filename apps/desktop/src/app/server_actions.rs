@@ -64,7 +64,7 @@ impl DeckApp {
                     Ok(UpdateResult::Uploaded) => {
                         if let Some(root) = this.current_space().and_then(|s| s.remote_root.clone())
                         {
-                            this.connect_remote_backend(this.active_ws.clone(), root, window, cx);
+                            this.connect_server_backend(this.active_ws.clone(), root, window, cx);
                         }
                         Notification::success(tr_args(
                             "已重新上传 Server 到 {host}",
@@ -160,17 +160,17 @@ impl DeckApp {
             return;
         };
         if client.is_closed() {
-            self.stop_files_watcher();
+            self.stop_file_updates();
             if let Some(root) = self.current_space().and_then(|s| s.remote_root.clone()) {
-                self.connect_remote_backend(self.active_ws.clone(), root, window, cx);
+                self.connect_server_backend(self.active_ws.clone(), root, window, cx);
             }
         } else if client.workspace_channel().is_some() {
-            self.restart_files_watcher(window, cx);
+            self.restart_file_updates(window, cx);
             if self.tool_visible {
                 self.start_search(SearchTrigger::Immediate, cx);
             }
         } else {
-            self.stop_files_watcher();
+            self.stop_file_updates();
         }
         self.refresh_tool_panels(cx);
         cx.notify();

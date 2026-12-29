@@ -1,6 +1,7 @@
-//! `cobdeck-server`: remote workspace server for CobDeck.
+//! `cobdeck-server`: local and remote workspace server for CobDeck.
 //!
 //! Modes:
+//!   --local          desktop-owned IPC server, exits on parent stdin EOF
 //!   --stdio          serve the protocol on stdin/stdout (standalone process)
 //!   --daemon         run a persistent daemon holding the shared workspace core
 //!   --attach         bridge stdin/stdout to a daemon, starting one when absent
@@ -36,10 +37,13 @@ use cob_server_protocol::{
 use cobdeck_server::state::{LockError, ServerLock, StateLayout};
 use cobdeck_server::{ServerConfig, server_host_home, transport};
 
+mod local;
+
 const USAGE: &str = "\
-cobdeck-server — remote workspace server for CobDeck
+cobdeck-server — workspace server for CobDeck
 
 USAGE:
+    cobdeck-server --local --state-dir DESKTOP_STATE_DIR
     cobdeck-server --stdio [--state-dir PATH] [--heartbeat-ms N]
                    [--upload-progress-ms N] [--download-progress-ms N]
                    [--transfer-progress-log-limit N]
@@ -59,6 +63,7 @@ USAGE:
     cobdeck-server --version
 
 MODES:
+    --local                        run private IPC until the launching desktop closes stdin
     --stdio                        serve one protocol connection on stdin/stdout
     --daemon                       run a persistent local daemon sharing one workspace core
     --session-host                 own PTYs, agent conversations and workspace layouts
@@ -77,6 +82,7 @@ OPTIONS:
 
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
+    Local,
     Stdio,
     Daemon,
     Attach,
@@ -125,6 +131,7 @@ where
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--local" => set_mode(&mut mode, Mode::Local)?,
             "--stdio" => set_mode(&mut mode, Mode::Stdio)?,
             "--daemon" => set_mode(&mut mode, Mode::Daemon)?,
             "--session-host" | "--attach-session-host" | "--service" | "--attach-service" => {
@@ -200,6 +207,9 @@ where
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    if mode == Some(Mode::Local) && state_dir.as_ref().is_none_or(|p| p.as_os_str().is_empty()) {
+        return Err("--local requires --state-dir DESKTOP_STATE_DIR".into());
+    }
     Ok(Args {
         role,
         mode: mode.unwrap_or(Mode::Help),
@@ -216,7 +226,8 @@ where
 fn set_mode(slot: &mut Option<Mode>, mode: Mode) -> Result<(), String> {
     if slot.is_some() {
         return Err(
-            "choose exactly one of --stdio, --daemon, --attach, --info or --version".to_string(),
+            "choose exactly one of --local, --stdio, --daemon, --attach, --info or --version"
+                .to_string(),
         );
     }
     *slot = Some(mode);
@@ -258,7 +269,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Mode::Daemon => match serve_daemon(args) {
+        Mode::Daemon | Mode::Local => match serve_daemon(args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("cobdeck-server: {error:#}");
@@ -359,6 +370,14 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn serve_daemon(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    if args.mode == Mode::Local {
+        let desktop = args.state_dir.as_deref().expect("validated --state-dir");
+        let layout = StateLayout::new(desktop.join("local-server"));
+        let _lock = ServerLock::acquire(&layout)?;
+        local::import_once(desktop, &layout)?;
+        transport::run_local(&layout, server_config(&args), build_core(&args, &layout))?;
+        return Ok(());
+    }
     let layout = resolve_layout(&args)?;
     layout.ensure()?;
     let config = server_config(&args);

@@ -571,6 +571,38 @@ impl EditorPane {
         &self.path
     }
 
+    /// Reconnect the transport without touching the buffer, saved etag or undo stack.
+    pub(crate) fn reconnect_backend(&mut self, backend: Backend, cx: &mut Context<Self>) {
+        if !self.backend.client().is_closed() {
+            return;
+        }
+        if !self.is_external() {
+            self.backend = backend;
+            return;
+        }
+        let path = self.path.to_string();
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let _ = tx
+                .send(Backend::file_parent(backend.client(), &path).await)
+                .await;
+        });
+        cx.spawn(async move |this, cx| match rx.recv().await {
+            Ok(Ok((fs, name))) => {
+                let _ = this.update(cx, |editor, cx| {
+                    if editor.backend.client().is_closed() && !fs.client().is_closed() {
+                        editor.backend = fs;
+                        editor.backend_path = name.into();
+                        cx.notify();
+                    }
+                });
+            }
+            Ok(Err(error)) => log::warn!("reopening editor directory: {error}"),
+            Err(_) => {}
+        })
+        .detach();
+    }
+
     pub(crate) fn is_external(&self) -> bool {
         self.path != self.backend_path
     }
@@ -679,7 +711,7 @@ impl EditorPane {
     /// links added to the buffer without re-fetching images that are already
     /// cached or in flight.
     pub(crate) fn prefetch_remote_markdown_images(&mut self, cx: &mut Context<Self>) {
-        if !self.markdown || !self.backend.is_remote() {
+        if !self.markdown {
             return;
         }
         let text = self.state.read(cx).text().to_string();
@@ -715,7 +747,7 @@ impl EditorPane {
                     return;
                 }
 
-                let result = backend.read_remote_image(&target.path).resolve().await;
+                let result = backend.read_bytes(&target.path).resolve().await;
                 let cached = match result {
                     Ok(image) if image.bytes.len() as u64 <= markdown::MAX_PREVIEW_IMAGE_BYTES => {
                         match crate::image_cache::write_remote(
@@ -2102,7 +2134,6 @@ impl Render for EditorPane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::FsReply;
     use gpui_kit::{TestAppContext, VisualTestContext};
 
     #[test]
@@ -2253,9 +2284,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("pending.txt"), "first").unwrap();
         let backend = Backend::local(dir.path()).unwrap();
-        let FsReply::Ready(Ok(content)) = backend.read_file("pending.txt") else {
-            panic!("read fixture");
-        };
+        let content = backend.read_file("pending.txt").fixture();
         let (_, cx) = cx.add_window_view(move |window, cx| {
             let pane = cx.new(|cx| EditorPane::new_diff(window, cx, &content, backend));
             pane.update(cx, |pane, cx| {
@@ -2299,9 +2328,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("src.txt"), "text\n").unwrap();
         let backend = Backend::local(dir.path()).unwrap();
-        let FsReply::Ready(Ok(content)) = backend.read_file("src.txt") else {
-            panic!("read fixture");
-        };
+        let content = backend.read_file("src.txt").fixture();
         let slot = Rc::new(RefCell::new(None));
         let slot_for_view = slot.clone();
         let (_, cx) = cx.add_window_view(move |window, cx| {
@@ -2356,11 +2383,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("notes.md"), &markdown).unwrap();
         let backend = Backend::local(dir.path()).unwrap();
-        let content = match backend.read_file("notes.md") {
-            FsReply::Ready(Ok(content)) => content,
-            FsReply::Ready(Err(error)) => panic!("read fixture: {error}"),
-            FsReply::Pending(_) => panic!("local fixture read must be synchronous"),
-        };
+        let content = backend.read_file("notes.md").fixture();
 
         let slot = Rc::new(RefCell::new(None));
         let slot_for_view = slot.clone();

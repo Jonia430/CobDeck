@@ -15,6 +15,37 @@ $CobDeckServerTargets = @(
     'aarch64-apple-darwin'
 )
 
+function Get-CobDeckTargetDirectory([string]$Root) {
+    if (-not $env:CARGO_TARGET_DIR) { return Join-Path $Root 'target' }
+    if ([IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+        return [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+    }
+    return [IO.Path]::GetFullPath((Join-Path $Root $env:CARGO_TARGET_DIR))
+}
+
+# Stage exactly the same signed bytes and ConPTY runtime for both distributions.
+function Install-CobDeckLocalServer([string]$Root, [string]$Binary, [string]$Dist) {
+    $version = Get-CobDeckVersion $Root
+    $reported = & $Binary --version
+    if ($LASTEXITCODE -ne 0 -or $reported -cne "cobdeck-server $version") {
+        throw "local server version mismatch, expected $version, found $reported"
+    }
+    $dir = Join-Path $Dist "server\local\$version"
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $dest = Join-Path $dir 'cobdeck-server.exe'
+    Copy-Item -LiteralPath $Binary -Destination $dest -Force
+    $hash = (Get-FileHash -LiteralPath $Binary -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne $hash) {
+        throw "local server copy failed verification at $dest"
+    }
+    [IO.File]::WriteAllText("$dest.sha256", "$hash" + [Environment]::NewLine, [Text.Encoding]::ASCII)
+    foreach ($name in @('conpty.dll', 'OpenConsole.exe')) {
+        Copy-Item -LiteralPath (Join-Path $Root "vendor\conpty\1.25.261109001\x64\$name") -Destination (Join-Path $dir $name) -Force
+    }
+    Write-Host "local server $version sha256 $hash"
+    return $dir
+}
+
 # Read [workspace.package] version from Cargo.toml. Both the portable package
 # name and the installer version come from this single value.
 function Get-CobDeckVersion([string]$Root) {
@@ -53,6 +84,7 @@ function Resolve-CobDeckServerAssetsDir([string]$Root, [string]$ServerAssetsDir 
 
     $candidates = @(
         (Join-Path $Root 'apps\desktop\resources\server'),
+        (Join-Path (Get-CobDeckTargetDirectory $Root) 'server-assets'),
         (Join-Path $Root 'target\server-assets')
     )
     foreach ($candidate in $candidates) {

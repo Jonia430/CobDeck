@@ -272,7 +272,7 @@ async fn exercise_update(remote: &mut RemoteWindow, temp: &IsolatedHost<'_>) -> 
     let before = host.host_status().await?;
     let service_lock = shell_quote(&format!("{}/.cobdeck/service/state/server.lock",temp.root()));
     let inspect = format!("cat {service_lock}");
-    let pid = || temp.transport().exec(&inspect);
+    let pid = || ServerTransport::exec(temp.transport(), &inspect);
     let first = pid().await?;
     anyhow::ensure!(first.success && first.stdout.contains("pid="));
     anyhow::ensure!(matches!(repair_remote(remote).await?, UpdateResult::SoftUpdated));
@@ -299,7 +299,7 @@ async fn exercise_update(remote: &mut RemoteWindow, temp: &IsolatedHost<'_>) -> 
     let live = remote_binary_path(temp.root(), cob_brand::VERSION)?;
     let binary = shell_quote(&format!("{}/original-server",temp.root()));
     let flag = shell_quote(&format!("{}/healthy",temp.root()));
-    anyhow::ensure!(temp.transport().exec(&format!("ln {} {binary}", shell_quote(&live))).await?.success);
+    anyhow::ensure!(ServerTransport::exec(temp.transport(), &format!("ln {} {binary}", shell_quote(&live))).await?.success);
     let shim = format!("#!/bin/sh\nif [ \"$1\" = --attach-service ] && [ ! -f {flag} ]; then exit 1; fi\nexec {binary} \"$@\"\n");
     let upload = cob_server_bootstrap::reinstall_server(temp.transport(),temp.root(),cob_brand::VERSION,
         |_| Ok::<_,anyhow::Error>(shim.into_bytes()));
@@ -310,7 +310,11 @@ async fn exercise_update(remote: &mut RemoteWindow, temp: &IsolatedHost<'_>) -> 
     anyhow::ensure!(hard_update(remote,plan.clone()).await.is_err());
     anyhow::ensure!(host.host_status().await? == before && host.health().await?.status == "ok");
     eprintln!("Failed startup rolled back and failed hard-update preflight left the shell running");
-    anyhow::ensure!(temp.transport().exec(&format!("touch {flag}")).await?.success);
+    anyhow::ensure!(
+        ServerTransport::exec(temp.transport(), &format!("touch {flag}"))
+            .await?
+            .success
+    );
     let mut stale = plan.clone();
     stale.reviewed.terminals.clear();
     anyhow::ensure!(hard_update(remote,stale).await.is_err());

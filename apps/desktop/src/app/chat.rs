@@ -11,8 +11,8 @@ impl DeckApp {
             window.push_notification(Notification::info(tr("请先连接工作区")),cx);
             return None;
         };
-        if let Backend::Server(fs)=&backend {
-            let client=fs.client();
+        {
+            let client = backend.client();
             if !client.is_closed()
                 && !client.welcome().capabilities.iter().any(|c|c==cob_server_protocol::CAPABILITY_CHAT)
             {

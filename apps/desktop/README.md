@@ -10,9 +10,11 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 .\scripts\dev.ps1                    # 增量编译并启动（状态写到 target\debug\.cobdeck）
 .\scripts\dev.ps1 -Release           # release 编译并启动
 .\scripts\dev.ps1 -NoBuild           # 启动上一次的二进制
-.\scripts\build.ps1 -Release         # 只构建 release EXE
+.\scripts\build.ps1 -Release         # 构建桌面与本地 server
 .\scripts\build.ps1 -Release -Package # 构建便携目录和 ZIP
 ```
+
+直接用 Cargo 时先运行 `cargo build -p cobdeck -p cobdeck-server --bins`。开发版从桌面程序同目录启动 server。便携包与安装版使用 `server/local/<版本>/cobdeck-server.exe` 和对应的 `.sha256`、`conpty.dll`、`OpenConsole.exe`。校验或连接失败时检查版本、包是否完整及状态根下的 `local-server/logs/server.log`。
 
 也可以直接运行 `target\debug\cobdeck.exe`。0.2.0 和 0.1 一样，把状态写到
 EXE 同目录的 `.cobdeck`；仓库构建默认是 `target\debug\.cobdeck`。
@@ -25,22 +27,28 @@ EXE 同目录的 `.cobdeck`；仓库构建默认是 `target\debug\.cobdeck`。
 `.cobdeck\legacy-v0.1-backup\`；导入标记存在后不再重复执行。远程主机的
 `remote/<user>@<host>-<port>/` 也按同一规则导入。
 
+## 本地与 SSH 工作区
+
+桌面在第一次打开本地工作区时启动独立 server，最后随桌面退出。各窗口用独立 IPC 连接共享该进程。文件、搜索、Git、Chat、终端和 Agent 与 SSH 工作区共用同一套 RPC 与事件订阅。连接中断后桌面会尝试重连，脏编辑器保留原文和保存冲突检查。server 进程退出会结束其 shell。
+
+首次启动时，server 读取旧工作区和布局，备份到 `local-server/state/migration-v1/`。工作区和标签树以 `local-server/state/sessions/default.json` 为准。`local-ui/workspaces.json` 保存侧栏排序、分组与选择，`local-ui/layouts.json` 仅保存 Dock，命令历史沿用 `history/local.json`。回退步骤见 [迁移说明](../../docs/LOCAL-SERVER-MIGRATION.md)。
+
 ## 第一版已经实现
 
 | 区域 | 实现 |
 |------|------|
-| 终端/分屏 | 真实本地 PTY（`cob-session`）；`cob-layout` 递归 pane 树支持左/右/上/下分屏、关闭、拖动分隔条、标题区拖动交换和 zoom；不可变 `Frame` 渲染与终端交互（`cob-term-gpui`） |
+| 终端/分屏 | server 持有 PTY 和终端内核；`cob-layout` 递归 pane 树支持左/右/上/下分屏、关闭、拖动分隔条、标题区拖动交换和 zoom；不可变 `Frame` 渲染与终端交互（`cob-term-gpui`） |
 | 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Tab/Shift+Tab 交给 shell 补全、可配置终端控制键（默认 Ctrl+Shift+C 复制、Ctrl+V 粘贴，Ctrl+A/E/U/K/W/R/L/Y 交给 readline/PSReadLine）、命令历史后缀提示（右箭头接受）、滚轮回滚 / alternate-screen 滚轮、FILES 行拖入终端插入绝对路径（本地/SSH 各自引号） |
-| 工作区 / 会话 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json`；新安装默认打开用户主目录（`~`），不跟随启动目录；右键重命名/删除/分组/移动到新窗口，并可勾选“显示终端”（按工作区持久化）；分组行可展开、新建工作区与解散；远程窗口的目录列表与布局存放在 `remote/<user>@<host>-<port>/`。左侧另有 kit `SidebarGroup` 会话区，用 kit `v_resizable` 与工作区区分隔并可上下拖动；工作区可在左侧高度的 10%–90% 之间调整，默认 50%，比例写入 `prefs.json`。会话区默认只显示 Agent session，右键可切换当前工作区/全部会话；标题栏的排序组件在稳定的默认/手动顺序与按状态灯优先级自动排序之间切换，默认顺序下可拖动调整；session 行右键只提供“关闭会话” |
-| SSH / 远程 | “连接 SSH…” 有三处入口：侧栏头部 `+` 下拉、侧栏空白处右键、命令面板；表单支持主机/端口/用户名 + 密码、私钥或 OneKey 认证 + 信任新主机密钥；默认使用多主机窗口，关闭 `multi_host_window` 时恢复为每台主机独立窗口（侧栏主机行、后台状态点、断开/关闭全部/移动到新窗口）；远程窗口可从侧栏空白处、主机行右键或命令面板打开新的本地窗口；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态/暂存/diff、文件名与内容搜索；密码、私钥口令和 OneKey 经 DPAPI 保存，后台主机可自动重连，`last-session.json` 在下次启动恢复上次窗口 |
+| 工作区 / 会话 | 本地目录列表，新建（输入路径）、切换、通过默认 Session 树持久化；新安装默认打开用户主目录（`~`），不跟随启动目录；右键重命名/删除/分组/移动到新窗口，并可勾选“显示终端”（按工作区持久化）；分组行可展开、新建工作区与解散；远程窗口的目录列表与布局由远端 server 管理。左侧另有 kit `SidebarGroup` 会话区，用 kit `v_resizable` 与工作区区分隔并可上下拖动；工作区可在左侧高度的 10%–90% 之间调整，默认 50%，比例写入 `prefs.json`。会话区默认只显示 Agent session，右键可切换当前工作区/全部会话；标题栏的排序组件在稳定的默认/手动顺序与按状态灯优先级自动排序之间切换，默认顺序下可拖动调整；session 行右键只提供“关闭会话” |
+| SSH / 远程 | “连接 SSH…” 有三处入口：侧栏头部 `+` 下拉、侧栏空白处右键、命令面板；表单支持主机/端口/用户名 + 密码、私钥或 OneKey 认证 + 信任新主机密钥；默认使用多主机窗口，关闭 `multi_host_window` 时恢复为每台主机独立窗口（侧栏主机行、后台状态点、断开/关闭全部/移动到新窗口）；远程窗口可从侧栏空白处、主机行右键或命令面板打开新的本地窗口；远程终端（共享 server 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态/暂存/diff、文件名与内容搜索；密码、私钥口令和 OneKey 经 DPAPI 保存，后台主机可自动重连，`last-session.json` 在下次启动恢复上次窗口 |
 | 标签页 | 新建 / 关闭 / 切换 / 重命名；终端标签默认取最低未占用数字（`1`、`2`…，与 0.x 一致），文件标签仍显示文件名；拖动标签换位（复用 KIT `Tab` 的 `on_drag` / `on_drop`，拖到尾部空白移到末尾）；关闭标签会结束对应 shell；本地进程退出后可“重新启动”，SSH 断线时终端显示断线提示，连续按两次 Enter 可用原配置重连 |
 | FILES / 右侧面板 | 顶部在 FILES 和 GIT 之间切换。FILES 标题显示项目名，下面直接列出项目内容。点击放大镜可在原位搜索，拖动面板左边缘可调整宽度。 |
 | FILES 操作 | 右键新建文件/目录、复制/剪切/粘贴、重命名、复制路径、复制相对路径、打开文件位置（本地）、删除；选中文件或目录支持 `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Del`；拖放移动、`Ctrl` 拖放复制；本机优先回收站，远程/不可回收时确认永久删除；最近 20 条操作可撤销；目标下有脏缓冲时拒绝删除/撤销 |
 | 工作区搜索 | `Ctrl+Alt+P` 搜文件名，`Ctrl+Shift+F` 搜内容。输入后自动查找，↑ / ↓ 选择，Enter 打开，Esc 清空，再按 Esc 返回文件树。可在快捷键设置中更改入口。 |
 | GIT | 真实 `cob-git` 状态：分支、ahead/behind、“已暂存 / 更改”两段、“暂存全部”、 “取消暂存全部”、刷新；提交信息框（Enter 提交）、“提交 / 提交并推送”，失败保留消息；提交图行可点击打开只读提交详情（元数据与完整 patch） |
-| 多窗口状态 | `workspaces.json` / `layouts.json` 采用合并写入，两个窗口的条目互不覆盖；“移动到新窗口”交接活的终端与编辑器 |
+| 多窗口状态 | 共享树按 revision 提交，冲突时重新拉取快照；“移动到新窗口”交接活的终端与编辑器 |
 | diff | 直接使用 gpui-kit `diff::{Diff, DiffState}` 只读组件：原生文件头（名称/状态/+/−）、文件折叠、上下文展开、行选区与复制、键盘滚动；点击 GIT 行打开对应侧。1.0 暂不提供 hunk 暂存/取消暂存/丢弃/撤销（2026-12-04 决定先看原生效果），暂存全部与提交仍在 GIT 面板 |
-| Markdown / 图片 | `.md` 标签头部可切换 `TextView` 预览（512 KiB 上限，Markdown 图片仅限工作区内的本地或远程相对路径文件）；本地图片直接读取，远程 Markdown 图片在打开文档时异步 SFTP 预取到内容寻址临时缓存；本地与远程图片文件可直接渲染，临时缓存启动时清理；非图片二进制给出提示 |
+| Markdown / 图片 | `.md` 标签头部可切换 `TextView` 预览（512 KiB 上限，Markdown 图片仅限工作区内的本地或远程相对路径文件）；工作区图片通过 server 读取；本地与远程图片文件可直接渲染，临时缓存启动时清理；非图片二进制给出提示 |
 | 编辑器 | gpui-kit `Editor` / `EditorState` 可编辑：行号、软换行、选区、查找、右键、撤销；`syntect` 语法着色（含 >64 KiB 的后台解析重绘） |
 | 保存 | `Ctrl+S`（仅编辑器焦点内）；临时文件 + rename，保留 UTF-8/BOM/UTF-16 LE/BE 与 LF/CRLF/CR；标签显示 `•` 脏标记 |
 | 编码检测 | 只按 BOM 识别 UTF-8 BOM、UTF-16 LE/BE；无 BOM 文件按 UTF-8 读取，当前不识别 ANSI/GBK/GB18030 |
@@ -50,8 +58,8 @@ EXE 同目录的 `.cobdeck`；仓库构建默认是 `target\debug\.cobdeck`。
 | 设置 | gpui-kit `Settings`：外观页统一管理多主题（石墨 / 晨雾 / 暮色 / 宣纸 / 纯黑 / 纯白，含界面 token 与终端 ANSI 调色板）、界面语言（中文 / English）、界面/终端字体与界面/终端/代码字号；终端页只保留选中、右键与中键行为。另有全局与终端快捷键录制、Agent 状态动效与完成通知、连接（记住 SSH 会话、多主机窗口）；修改立即保存并应用到已打开的终端 |
 | 多语言 | `rust-i18n` + `locales/ui.yml`（构建时嵌入）：应用文案与 gpui-kit 自带对话框/设置搜索/输入框 placeholder 一起切换；中文源文案即键，未翻译时回退为源文案；`locales_cover_every_ui_string` 防止漏翻 |
 | 帧预算 | 根渲染构造耗时按 300 帧统计 P95，超过 8 ms 自动关闭状态点脉动（进程级粘滞）；`COBDECK_FRAME_BUDGET=1` + `RUST_LOG=cobdeck=debug` 输出滚动统计，`COBDECK_FRAME_TRACE=1` 每帧一行 |
-| 布局持久化 | `layouts.json` 按工作区保存 tab、分屏、比例、活动 pane、终端 cwd、编辑器路径和 Dock 宽度/可见性；损坏布局回退为空布局，不影响 `workspaces.json` |
-| Agent 状态 | 复用 0.x 的 `cob-agent`/`cob-session` 进程探测与 `finished_unread`；标签状态点（红阻塞 > 绿完成未读 > 黄工作脉动 > 灰安静）、后台完成通知、访问工作区即已读；隐藏 pane 不再构建帧；远程 pane 通过自身 SSH 控制通道探测远端进程、Agent 版本与 shell cwd |
+| 布局持久化 | server 按工作区保存 tab、分屏、比例、活动 pane、终端 cwd 和编辑器路径，窗口保存 Dock 宽度和可见性 |
+| Agent 状态 | 复用 0.x 的 `cob-agent`/`cob-session` 进程探测与 `finished_unread`；标签状态点（红阻塞 > 绿完成未读 > 黄工作脉动 > 灰安静）、后台完成通知、访问工作区即已读；隐藏 pane 不再构建帧；本地与远程均由 server 探测并推送变化 |
 | 状态动效 | 900 ms/80 ms 脉动；`COBDECK_FORCE_SOFTWARE` 降到 150 ms 采样；设置分跟随系统 / 始终开启 / 关闭：`COBDECK_REDUCE_MOTION` 总是关闭，Windows“显示动画”只约束“跟随系统”，“始终开启”在关闭系统动画的 Windows Server 上仍脉动；状态点是独立实体，脉动只重绘点 |
 | 标题栏 | ELY 风格：左侧品牌与路径；右侧命令面板、左侧栏开关、右侧栏开关、设置，再往右是系统窗口按钮；主题只在设置中切换；标签行的末尾保留新建终端 `+` |
 | 右键菜单 | 侧栏头部 `+` 下拉与侧栏空白处右键：新建工作区、新建分组、打开本地窗口、连接 SSH；主机行右键还提供打开本地窗口、断开、关闭全部与移动到新窗口；标签栏右键：新建终端、重命名、关闭标签、关闭左侧、关闭右侧、全部关闭、关闭所有文件（保留终端） |

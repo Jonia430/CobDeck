@@ -39,9 +39,11 @@ use tokio::task::JoinHandle;
 mod agent;
 mod runtime;
 mod host;
+mod local;
 mod session;
 pub use agent::*;
 pub use host::*;
+pub use local::LocalServer;
 pub use session::*;
 
 /// Default deadline for one RPC request.
@@ -116,7 +118,12 @@ struct Shared {
     writer: Mutex<Box<dyn AsyncWrite + Unpin + Send>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, RequestError>>>>,
     pings: Mutex<HashMap<u64, oneshot::Sender<()>>>,
-    events: Mutex<Vec<mpsc::UnboundedSender<EventView>>>,
+    events: Mutex<Vec<EventListener>>,
+}
+
+struct EventListener {
+    sender: mpsc::UnboundedSender<EventView>,
+    accepts: Box<dyn Fn(&EventView) -> bool + Send + Sync>,
 }
 
 /// One server-pushed event delivered to a subscriber.
@@ -143,7 +150,16 @@ pub struct ResumedDownload {
 impl Shared {
     async fn broadcast_event(&self, event: EventView) {
         let mut senders = self.events.lock().await;
-        senders.retain(|sender| sender.send(event.clone()).is_ok());
+        senders.retain(|listener| !listener.sender.is_closed());
+        // Terminal frames dwarf the other events. Route before cloning so
+        // each unrelated pane, agent and workspace avoids a full JSON copy.
+        let mut targets = senders.iter().filter(|l| (l.accepts)(&event));
+        if let Some(first) = targets.next() {
+            for listener in targets {
+                let _ = listener.sender.send(event.clone());
+            }
+            let _ = first.sender.send(event);
+        }
     }
 
     /// End every event receiver once no more server messages can arrive.
@@ -203,6 +219,9 @@ impl Shared {
 
 /// Connected, handshaken protocol client.
 pub struct Client {
+    // Set by LocalServer only. A capability advertised over SSH is never
+    // proof that this connection is safe for desktop control credentials.
+    local: bool,
     service: tokio::sync::RwLock<Option<Arc<Client>>>,
     shared: Arc<Shared>,
     next_id: AtomicU64,
@@ -297,6 +316,7 @@ impl Client {
         let view = welcome.clone();
         Ok((
             Self {
+                local: false,
                 shared,
                 service: Default::default(),
                 next_id: AtomicU64::new(1),
@@ -310,6 +330,10 @@ impl Client {
 
     pub fn welcome(&self) -> &WelcomeView {
         &self.welcome
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local
     }
 
     pub fn is_closed(&self) -> bool {
@@ -407,8 +431,20 @@ impl Client {
     /// receiver; events start arriving after the next successful
     /// `events.subscribe`.
     pub async fn event_receiver(&self) -> mpsc::UnboundedReceiver<EventView> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.shared.events.lock().await.push(tx);
+        self.events_matching(|_| true).await
+    }
+
+    /// Filter at dispatch, before copying payloads. A receiver registered
+    /// concurrently with EOF is closed immediately, just like existing ones.
+    pub async fn events_matching(
+        &self,
+        accepts: impl Fn(&EventView) -> bool + Send + Sync + 'static,
+    ) -> mpsc::UnboundedReceiver<EventView> {
+        let (sender, rx) = mpsc::unbounded_channel();
+        let mut listeners = self.shared.events.lock().await;
+        if !self.is_closed() {
+            listeners.push(EventListener { sender, accepts: Box::new(accepts) });
+        }
         rx
     }
 

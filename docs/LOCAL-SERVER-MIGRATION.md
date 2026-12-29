@@ -1,6 +1,17 @@
 # 本地工作区迁移到本地 Server 任务书
 
-更新于 2026-12-29。状态：**待评审，未开工**。
+更新于 2026-12-29。状态：**本地默认走独立 server，真机与性能验收待完成**。
+
+## 当前实现与回退
+
+- D1、D2：桌面首次打开本地工作区时启动一个 `cobdeck-server --local`，各窗口共享进程、分别连接。Windows 用命名管道，Unix 用 Unix socket。桌面持有 stdin，退出后 server 收到 EOF 并清理会话。重连恢复布局和编辑缓冲，进程退出后原 shell 的内存状态无法恢复。
+- D3、D5：本地控制凭据由桌面按 pane 授予，只有本地连接能传入受限字段。终端滚动、搜索、范围复制走 `terminal.view`，详见 [协议](SERVER-API.md)。调整窗口不会自动改变共享终端尺寸，可从终端菜单显式调整。
+- D4：多窗口共享默认 Session，按 revision 提交布局，各窗口保留自己的选择、分组与 Dock。重连时先重新绑定脏编辑器，避免树快照覆盖未保存内容。
+- D6：开发构建将两个程序放在一起，发布包随附版本化 server、校验文件及 ConPTY 依赖。路径与故障排查见 [桌面说明](../apps/desktop/README.md)。
+- D7：在桌面状态根下使用独立的 `local-server` 与 `local-ui`。首次导入保留旧文件，备份和完成标记在 `local-server/state/migration-v1/`。已有 server 树优先，重复启动不会用旧布局覆盖它。若旧文件损坏，先备份状态根，修复报错文件后重试。
+- 回退前先正常退出桌面并完整备份状态目录，再运行上一版读取原有的 `workspaces.json` 和 `layouts.json`。新版新增的布局不会反向写入旧格式。命令历史仍使用 `history/local.json`。
+
+下文保留迁移前基线、决策候选与验收标准。
 
 相关文档：
 
@@ -15,7 +26,7 @@
 
 ## 1. 背景
 
-目前 CobDeck 的本地工作区和远程 SSH 工作区是**两套运行形态**：
+迁移前 CobDeck 的本地工作区和远程 SSH 工作区是**两套运行形态**：
 
 | 能力 | 远程工作区（SSH） | 本地工作区（桌面内置） |
 | --- | --- | --- |
@@ -75,7 +86,7 @@ Backend / cob-server-client
 4. 功能对齐清单（第 7 节）逐项通过；远程回归不受影响。
 5. 自动化测试、真实窗口 smoke、性能和打包检查通过（第 9 节）。
 
-## 3. 现状基线（代码定位）
+## 3. 迁移前基线（代码定位）
 
 | 领域 | 当前本地实现 | 当前远端的同类实现（可复用） |
 | --- | --- | --- |
@@ -129,7 +140,7 @@ Backend / cob-server-client
 | 本地控制 CLI 的窗口路由（whoami/list/focus） | 桌面 | 需要与 server 会话的身份/环境对接，见 D3 |
 | `prefs.json`、SSH 配置、known_hosts、更新检查 | 桌面 | 不变 |
 
-## 5. 待决策事项（开工前确认）
+## 5. 原始决策候选（采用方案见文首）
 
 | 编号 | 议题 | 选项 | 建议 |
 | --- | --- | --- | --- |
@@ -255,6 +266,14 @@ Backend / cob-server-client
 3. **server 状态目录**：本地 server 使用 D7 决定的目录，必要时把旧桌面状态作为输入，但不能读取/写入远端 `remote/<user>@<host>-<port>/` 目录。
 
 ## 9. 验证与性能门槛
+
+### 本次验收记录（2026-12-29，Windows x64）
+
+- 使用独立的 Cargo 输出目录与 `COBDECK_STATE_DIR`。`cargo test --workspace --no-fail-fast -- --test-threads=4` 通过 1,697 项，默认跳过 17 项。额外单独运行 `local_pane_creation_stress`，16 个窗格创建成功。该测试不衡量真实渲染或输入延迟。
+- `apps/server/tests/local.rs` 使用真实子进程，覆盖单实例、独立连接、树广播与冲突、重启恢复、终端输入/搜索/复制/显式 resize、临时文件句柄回收。桌面测试 `local_tree_reconnect_keeps_dirty_editor_and_saves_over_new_ipc` 验证 server 退出后可通过新连接保存未提交的编辑。
+- `scripts/check-layers.ps1`、`git diff --check` 通过。全量 rustfmt 检查仍有差异，改动前涉及 47 个文件，本次检查涉及 37 个，均在原有列表中。
+- `scripts/build.ps1 -Release -Package` 与 `scripts/installer.ps1` 通过。检查 ZIP 完整性、包内 server SHA-256 与 ConPTY 文件。使用便携版连续启动两次，均连接本地 server、挂载 PowerShell，确认关闭窗口后子进程退出，再次启动恢复原工作区与 pane ID。
+- 待验收：真实多窗口操作、CJK 输入和粘贴、真实 SSH 部署、真实 Agent、安装升级与回退演练，以及 §9.3 的性能对比。此次包使用已有 Linux x64/ARM64 远端资源，缺少 macOS 远端资源。安装包未签名、未安装。
 
 ### 9.1 自动化
 

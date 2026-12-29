@@ -7,7 +7,7 @@ mod split;
 
 use std::{cell::Cell, ops::Range, rc::Rc};
 
-use cob_fs::{FsError, LocalFs};
+use cob_fs::FsError;
 use cob_git::{CommitDetail, FileDiff};
 use gpui_kit::base::AutoScroll;
 use gpui_kit::component::diff::{
@@ -288,6 +288,13 @@ pub struct DiffPane {
 }
 
 impl DiffPane {
+    pub(crate) fn reconnect_backend(&mut self, backend: Backend) {
+        if self.backend.client().is_closed() {
+            self.load_generation = self.load_generation.wrapping_add(1);
+            self.backend = backend;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn patch_contains(&self, text: &str) -> bool {
         self.patch_text.contains(text)
@@ -661,17 +668,9 @@ impl DiffPane {
                     load_git_commit(&backend, &revision).await
                 }
             } else if let Some(left) = comparison_left {
-                match backend {
-                    Backend::Local(fs) => tokio::task::spawn_blocking(move || {
-                        load_local_comparison(&fs, &left, &path)
-                    })
+                load_server_comparison(&backend, &left, &path)
                     .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-                    .map(diff_document),
-                    Backend::Server(fs) => load_server_comparison(&fs, &left, &path)
-                        .await
-                        .map(diff_document),
-                }
+                    .map(diff_document)
             } else {
                 let document = load_git_diff(&backend, &path, orig_path.as_deref(), staged).await;
                 if let Ok(doc) = &document {
@@ -1198,32 +1197,6 @@ fn comparison_read_error(path: &str, error: impl std::fmt::Display) -> String {
         "无法读取要对比的文件：{path}：{error}",
         &[("path", path.to_string()), ("error", error.to_string())],
     )
-}
-
-fn read_local_comparison_file(fs: &LocalFs, path: &str) -> Result<(Option<Vec<u8>>, bool), String> {
-    match fs.read_bytes(path) {
-        Ok(bytes) => Ok((Some(bytes), false)),
-        Err(FsError::TooLarge(_)) => Ok((None, true)),
-        Err(error) => Err(comparison_read_error(path, error)),
-    }
-}
-
-/// Read both local files as raw bytes so the same FileDiff model and kit Diff
-/// viewer used by Git changes handle encoding, binary detection and layout.
-fn load_local_comparison(
-    fs: &LocalFs,
-    left_path: &str,
-    right_path: &str,
-) -> Result<Option<FileDiff>, String> {
-    let (left, left_truncated) = read_local_comparison_file(fs, left_path)?;
-    let (right, right_truncated) = read_local_comparison_file(fs, right_path)?;
-    Ok(Some(FileDiff::compare(
-        right_path,
-        left_path,
-        left.as_deref(),
-        right.as_deref(),
-        left_truncated || right_truncated,
-    )))
 }
 
 /// Only the file API supplies the original encoding and the version
@@ -1879,14 +1852,15 @@ mod tests {
         assert_eq!(preference_diff_mode(DiffMode::Split), DiffViewMode::Split);
     }
 
-    #[test]
-    fn local_file_comparison_reuses_the_diff_model_in_selection_order() {
+    #[tokio::test]
+    async fn local_file_comparison_reuses_the_diff_model_in_selection_order() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("left.rs"), "left\n").unwrap();
         fs::write(root.path().join("right.rs"), "right\n").unwrap();
-        let fs = LocalFs::new(root.path()).unwrap();
+        let fs = Backend::local(root.path()).unwrap();
 
-        let diff = load_local_comparison(&fs, "left.rs", "right.rs")
+        let diff = load_server_comparison(&fs, "left.rs", "right.rs")
+            .await
             .unwrap()
             .unwrap();
 
@@ -2454,7 +2428,7 @@ mod tests {
         );
         let empty = load_git_commit(&backend, "HEAD").await.unwrap();
         assert!(matches!(empty, DiffDocument::Commit { patch, .. } if patch.is_empty()));
-        // In-process commit details never cross a protocol frame.
+        // Local IPC allows complete patches up to the frame limit.
         fs::write(
             root.path().join("large.txt"),
             "x".repeat(REMOTE_DIFF_LIMIT + 1),
@@ -2516,7 +2490,7 @@ mod tests {
             }
         })
         .await;
-        let fs = Backend::Server(server);
+        let fs = server;
         for path in ["legacy", "changed", "partial", "different", "current"] {
             let document = load_git_diff(&fs, path, None, false).await.unwrap();
             assert!(document.patch_text().unwrap().contains("+new"));
@@ -2600,32 +2574,32 @@ mod tests {
         .await;
 
         assert_eq!(
-            load_git_diff(&Backend::Server(fs.clone()), "empty.txt", None, false)
+            load_git_diff(&fs.clone(), "empty.txt", None, false)
                 .await
                 .unwrap(),
             DiffDocument::Empty
         );
         assert_eq!(
-            load_git_diff(&Backend::Server(fs.clone()), "text.txt", None, true)
+            load_git_diff(&fs.clone(), "text.txt", None, true)
                 .await
                 .unwrap(),
             DiffDocument::Patch(PATCH.to_string())
         );
         assert_eq!(
-            load_git_diff(&Backend::Server(fs.clone()), "binary.bin", None, false)
+            load_git_diff(&fs.clone(), "binary.bin", None, false)
                 .await
                 .unwrap(),
             DiffDocument::Binary
         );
         assert_eq!(
-            load_git_diff(&Backend::Server(fs.clone()), "truncated.txt", None, false)
+            load_git_diff(&fs.clone(), "truncated.txt", None, false)
                 .await
                 .unwrap(),
             DiffDocument::Truncated
         );
         assert_eq!(
             load_git_diff(
-                &Backend::Server(fs.clone()),
+                &fs.clone(),
                 "renamed.txt",
                 Some("old.txt"),
                 false
@@ -2635,7 +2609,7 @@ mod tests {
             DiffDocument::Patch(PATCH.to_string())
         );
         assert_eq!(
-            load_git_diff(&Backend::Server(fs.clone()), "missing.txt", None, false)
+            load_git_diff(&fs.clone(), "missing.txt", None, false)
                 .await
                 .unwrap_err(),
             "not found: missing.txt"
@@ -2693,7 +2667,7 @@ mod tests {
         })
         .await;
 
-        let document = load_git_commit(&Backend::Server(fs.clone()), "HEAD~1")
+        let document = load_git_commit(&fs.clone(), "HEAD~1")
             .await
             .unwrap();
         let DiffDocument::Commit { header, patch } = &document else {
@@ -2705,13 +2679,13 @@ mod tests {
         assert_eq!(header.message, "subject\n\nbody line");
         assert!(patch.contains("@@ -1 +1 @@"), "{patch}");
         assert_eq!(
-            load_git_commit(&Backend::Server(fs.clone()), "big")
+            load_git_commit(&fs.clone(), "big")
                 .await
                 .unwrap(),
             DiffDocument::Truncated
         );
         assert_eq!(
-            load_git_commit(&Backend::Server(fs.clone()), "missing")
+            load_git_commit(&fs.clone(), "missing")
                 .await
                 .unwrap_err(),
             "not found: missing"

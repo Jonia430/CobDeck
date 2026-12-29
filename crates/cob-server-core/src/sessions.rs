@@ -852,29 +852,6 @@ impl SessionHost {
         Ok(handle)
     }
 
-    /// Create an in-process session for a direct terminal view. The view is
-    /// the sole consumer of frames, wakes and events. No protocol snapshot or
-    /// delta stream is built. Keep the session attached until the owner calls
-    /// [`Self::close`] or drops this host.
-    pub fn create_embedded(
-        &self,
-        config: SessionConfig,
-    ) -> Result<Arc<SessionHandle>, SessionHostError> {
-        let hosted = self.spawn_hosted(config)?;
-        hosted.mark_attached();
-        let handle = Arc::clone(&hosted.handle);
-        self.lock_sessions().insert(handle.id(), hosted);
-        Ok(handle)
-    }
-
-    /// Called by the direct view on metadata changes and exit. Late events
-    /// after close are ignored, just like those from server monitors.
-    pub fn sync_embedded(&self, id: SessionId) {
-        if let Ok(hosted) = self.hosted(id) {
-            hosted.sync_agent_snapshot();
-        }
-    }
-
     fn spawn_hosted(&self, config: SessionConfig) -> Result<Arc<HostedSession>, SessionHostError> {
         let cols = config.cols.max(2);
         let rows = config.rows.max(1);
@@ -911,13 +888,45 @@ impl SessionHost {
         &self,
         params: &SessionCreateParams,
     ) -> Result<SessionCreateResult, SessionHostError> {
+        self.create_with_control(params, None)
+    }
+
+    pub fn create_with_control(
+        &self,
+        params: &SessionCreateParams,
+        control: Option<cob_server_protocol::LocalControl>,
+    ) -> Result<SessionCreateResult, SessionHostError> {
         if params.cols == 0 || params.rows == 0 {
             return Err(SessionHostError::InvalidParams(
                 "session cols and rows must be greater than zero".to_string(),
             ));
         }
+        let mut env = Vec::new();
+        if let Some(control) = control {
+            if !control.endpoint.ip().is_loopback()
+                || control.endpoint.port() == 0
+                || !std::path::Path::new(&control.exe).is_absolute()
+                || [&control.token, &control.pane_id, &control.exe]
+                    .into_iter()
+                    .any(|v| v.is_empty() || v.contains('\0') || v.len() > 32767)
+            {
+                return Err(SessionHostError::InvalidParams(
+                    "invalid local control context".into(),
+                ));
+            }
+            env = vec![
+                (
+                    "COBDECK_CONTROL_ENDPOINT".into(),
+                    control.endpoint.to_string(),
+                ),
+                ("COBDECK_CONTROL_TOKEN".into(), control.token),
+                ("COBDECK_PANE_ID".into(), control.pane_id),
+                ("COBDECK_EXE".into(), control.exe),
+            ];
+        }
         let defaults = SessionConfig::default();
         let config = SessionConfig {
+            env,
             cwd: params.cwd.as_ref().map(PathBuf::from),
             label: params.label.clone().unwrap_or_default(),
             cols: params.cols,
@@ -1103,6 +1112,57 @@ impl SessionHost {
         hosted.handle.resize(cols, rows);
         hosted.touch();
         Ok(())
+    }
+
+    pub fn terminal_view(
+        &self,
+        id: SessionId,
+        action: cob_server_protocol::TerminalViewAction,
+    ) -> Result<cob_server_protocol::TerminalViewResult, SessionHostError> {
+        use cob_server_protocol::{
+            TerminalMatch, TerminalViewAction as Action, TerminalViewResult as Reply,
+        };
+        let hosted = self.hosted(id)?;
+        let handle = &hosted.handle;
+        match action {
+            Action::Scroll { delta } => handle.scroll(delta),
+            Action::ScrollTo { offset: 0 } => handle.scroll_to_bottom(),
+            Action::ScrollTo { offset } => handle.scroll_to(offset),
+            Action::Focus { focused } => handle.focus(focused),
+            Action::CellSize { width, height } => handle.set_cell_size(width.max(1), height.max(1)),
+            Action::LineTimestamps { enabled } => handle.set_line_timestamps(enabled),
+            Action::FrameInterval { millis } => {
+                handle.set_frame_interval(Duration::from_millis(millis.clamp(1, 1000)))
+            }
+            Action::HoldPty { held } => handle.hold_pty(held),
+            Action::HoldResize { held } => handle.hold_resize(held),
+            Action::Search { query, limit } => {
+                let snapshot = handle
+                    .query_search(query, limit.min(10_000))
+                    .ok_or(SessionHostError::NoFrame(id))?;
+                return Ok(Reply::Search {
+                    query: snapshot.query,
+                    generation: snapshot.generation,
+                    matches: snapshot
+                        .matches
+                        .into_iter()
+                        .map(|m| TerminalMatch {
+                            line: m.line,
+                            start_col: m.start_col,
+                            end_line: m.end_line,
+                            end_col: m.end_col,
+                        })
+                        .collect(),
+                });
+            }
+            Action::CopyRange { start, end } => {
+                let text = handle
+                    .query_range(cob_term_core::GridRange { start, end })
+                    .ok_or(SessionHostError::NoFrame(id))?;
+                return Ok(Reply::Copy { text });
+            }
+        }
+        Ok(Reply::Applied)
     }
 
     /// Recolour the authoritative terminal with a plain palette.
@@ -1480,38 +1540,24 @@ mod tests {
     }
 
     #[test]
-    fn embedded_view_owns_frames_and_events_and_syncs_agent_exit() {
+    fn monitors_sync_agent_exit_without_an_attached_view() {
         let host = SessionHost::new();
-        let handle = host.create_embedded(short_lived("embedded")).unwrap();
+        let handle = host.create(short_lived("unattached")).unwrap();
         let id = handle.id();
-        assert!(Arc::ptr_eq(&handle, &host.get(id).unwrap()));
-        assert!(host.session_info(id).unwrap().attached);
-        assert!(host.reap_idle_detached(u64::MAX, 1).is_empty());
-        assert!(host.agents().snapshot(id).is_ok());
         assert!(wait_until(Duration::from_secs(15), || {
-            while let Ok(event) = handle.events().try_recv() {
-                if matches!(event, SessionEvent::Exited { .. }) {
-                    return true;
-                }
-            }
-            false
+            host.agents()
+                .snapshot(id)
+                .is_ok_and(|s| s.exit_code == Some(7) && !s.running)
         }));
-        assert!(handle.wake().try_recv().is_ok());
-        assert!(handle.frames().take().is_some());
-        host.sync_embedded(id);
-        let snapshot = host.agents().snapshot(id).unwrap();
-        assert_eq!(snapshot.exit_code, Some(7));
-        assert!(!snapshot.running);
         host.close(id).unwrap();
-        host.sync_embedded(id);
         assert!(host.agents().snapshot(id).is_err());
         assert!(host.is_empty());
     }
 
     #[test]
-    fn dropping_embedded_host_ends_the_actor_with_a_live_view() {
+    fn dropping_host_ends_the_actor_with_a_live_handle() {
         let host = SessionHost::new();
-        let handle = host.create_embedded(long_lived("embedded")).unwrap();
+        let handle = host.create(long_lived("owned")).unwrap();
         drop(host);
         assert!(wait_until(Duration::from_secs(10), || handle
             .meta()

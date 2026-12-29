@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::i18n::tr;
-use cob_search::SearchHit;
 use cob_server_protocol::FileSearchHit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,21 +183,6 @@ fn group_hits(hits: impl Iterator<Item = (String, ContentHitRow)>) -> Vec<Conten
     grouped
 }
 
-pub(crate) fn group_search_hits(hits: Vec<SearchHit>) -> Vec<ContentFileRow> {
-    group_hits(hits.into_iter().map(|hit| {
-        (
-            hit.path,
-            ContentHitRow::new(
-                hit.line,
-                hit.preview,
-                hit.match_start,
-                hit.match_len,
-                hit.start..hit.end,
-            ),
-        )
-    }))
-}
-
 pub(crate) fn group_remote_hits(hits: Vec<FileSearchHit>) -> Vec<ContentFileRow> {
     group_hits(hits.into_iter().map(|hit| {
         (
@@ -223,8 +207,8 @@ pub(crate) fn hit_count(files: &[ContentFileRow]) -> usize {
 mod tests {
     use super::*;
 
-    fn local_hit(path: &str, line: usize) -> SearchHit {
-        SearchHit {
+    fn local_hit(path: &str, line: usize) -> FileSearchHit {
+        FileSearchHit {
             path: path.to_string(),
             line,
             column: 0,
@@ -245,7 +229,7 @@ mod tests {
             local_hit("src/a.rs", 1),
             local_hit("src/b.rs", 9),
         ];
-        let files = group_search_hits(hits.into());
+        let files = group_remote_hits(hits.into());
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].path, "src/b.rs");
         assert_eq!(files[0].hits.len(), 2);

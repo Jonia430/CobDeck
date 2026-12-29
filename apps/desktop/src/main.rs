@@ -25,6 +25,7 @@ mod image_viewer;
 mod last_session;
 mod layout_store;
 mod legacy_migration;
+mod local_server;
 mod markdown;
 mod palette;
 mod pane_dock;

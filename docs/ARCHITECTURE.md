@@ -2,8 +2,8 @@
 
 ## 目标
 
-1. **原生**：一个可执行文件，直接开窗口、直接开 PTY；没有本地 HTTP 服务、没有浏览器、没有 WebView。
-2. **本地与远程同构**：本地 shell 和 SSH shell 都是“一串字节 + 一个 resize 通道”，终端内核不关心来源。
+1. **原生**：桌面进程开窗口，独立 server 进程开 PTY；没有本地 HTTP 服务、没有浏览器、没有 WebView。
+2. **本地与远程同构**：桌面经本地 IPC 或 SSH 桥接同一套 [Server API](SERVER-API.md)。
 3. **拖动窗口不重复/不串行**：终端状态只有一个写者；resize 与输出严格有序；UI 只画快照。
 4. **可演进**：终端、会话、SSH、UI 分开，后续加 Agent 状态、文件树、Git 不碰终端正确性。
 
@@ -14,13 +14,14 @@ GUI 框架使用官方 `gpui` 0.3.0（Zed 的 GPU 加速 UI 框架），经 `gpu
 ##  crate 边界
 
 ```text
-apps/desktop  (GPUI)
-   │  只读 Frame，只发输入/滚动/resize
+apps/desktop (GPUI, Frame 投影、输入与编辑缓冲)
    ▼
-crates/cob-session  (actor, threads)
-   │  唯一持有 Terminal；本地 PTY / stream 桥
-   ├── portable-pty ── 本地 shell
-   └── StreamPeer ◄──── cob-ssh (russh + tokio)
+cob-server-client ── 本地 IPC / SSH --attach
+   ▼
+apps/server + cob-server-core (工作区、文件、Git、Agent、Chat、布局)
+   ▼
+cob-session (每个会话唯一的 Terminal 写者)
+   ├── portable-pty ── server 所在主机的 shell
    ▼
 crates/cob-term-core  (pure)
    libghostty-vt VT + grid + reflow

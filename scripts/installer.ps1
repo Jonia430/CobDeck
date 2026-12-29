@@ -54,17 +54,29 @@ if ($Build) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-$exe = Join-Path $root 'target\release\cobdeck.exe'
+$targetDir = Get-CobDeckTargetDirectory $root
+$releaseDir = Join-Path $targetDir 'release'
+$exe = Join-Path $releaseDir 'cobdeck.exe'
+$localServer = Join-Path $releaseDir 'cobdeck-server.exe'
+$localVersion = Get-CobDeckVersion $root
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw "target\release\cobdeck.exe is missing; run .\scripts\build.ps1 -Release first (or pass -Build)"
 }
 
-if ($Sign) {
-    $signArgs = @{ Path = $exe }
-    if ($SelfSigned) { $signArgs.SelfSigned = $true }
-    & (Join-Path $PSScriptRoot 'sign.ps1') @signArgs
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if (-not (Test-Path -LiteralPath $localServer -PathType Leaf)) {
+    throw "Missing $localServer. Run scripts\build.ps1 -Release first."
 }
+
+if ($Sign) {
+    foreach ($program in @($exe, $localServer)) {
+        $signArgs = @{ Path = $program }
+        if ($SelfSigned) { $signArgs.SelfSigned = $true }
+        & (Join-Path $PSScriptRoot 'sign.ps1') @signArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+}
+
+$localDir = Install-CobDeckLocalServer -Root $root -Binary $localServer -Dist (Join-Path $targetDir 'installer-assets')
 
 function Find-InnoSetupCompiler([string]$Explicit) {
     if ($Explicit) {
@@ -130,14 +142,14 @@ if (-not $Iscc -or -not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
     throw 'ISCC.exe (Inno Setup) was not found; install Inno Setup 6/7 or pass -Iscc <path>'
 }
 
-$outDir = Join-Path $root 'target\dist'
+$outDir = Join-Path $targetDir 'dist'
 New-Item -ItemType Directory -Force $outDir | Out-Null
 
 $bundledServerTargets = $serverAssets.Targets -join ', '
 Write-Host "Inno Setup: $Iscc"
 Write-Host "version: $Version"
 Write-Host "server assets: $bundledServerTargets"
-& $Iscc "/DServerAssetsDir=$($serverAssets.Root)" "/DAppVersion=$Version" "/DAppNumericVersion=$numericVersion" $iss
+& $Iscc "/O$outDir" "/DReleaseDir=$releaseDir" "/DLocalServerDir=$localDir" "/DLocalVersion=$localVersion" "/DServerAssetsDir=$($serverAssets.Root)" "/DAppVersion=$Version" "/DAppNumericVersion=$numericVersion" $iss
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $setup = Join-Path $outDir ("CobDeck-Setup-" + $Version + "-x64.exe")

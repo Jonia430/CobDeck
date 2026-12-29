@@ -18,6 +18,8 @@ struct Service {
     endpoint: String,
     discovery: PathBuf,
     windows: Vec<Route>,
+    // Credentials follow a live local PTY across view rebuilds, never disk.
+    tokens: std::collections::HashMap<(String, String), String>,
 }
 impl Global for Service {}
 impl Drop for Service {
@@ -64,26 +66,62 @@ pub fn register(handle: AnyWindowHandle, cx: &mut Context<DeckApp>) {
     }
 }
 
-pub fn environment(cx: &App, pane: &str, token: &str) -> Vec<(String, String)> {
-    let Some(service) = cx.try_global::<Service>() else {
-        return vec![];
-    };
-    vec![
-        ("COBDECK_CONTROL_ENDPOINT".into(), service.endpoint.clone()),
-        ("COBDECK_CONTROL_TOKEN".into(), token.into()),
-        ("COBDECK_PANE_ID".into(), pane.into()),
-        (
-            "COBDECK_EXE".into(),
-            std::env::current_exe()
-                .unwrap_or_default()
-                .display()
-                .to_string(),
-        ),
-    ]
+pub(crate) fn launch(
+    cx: &App,
+    pane: &str,
+    token: &str,
+) -> Option<cob_server_protocol::LocalControl> {
+    let service = cx.try_global::<Service>()?;
+    Some(cob_server_protocol::LocalControl {
+        endpoint: service.endpoint.parse().ok()?,
+        token: token.into(),
+        pane_id: pane.into(),
+        exe: std::env::current_exe().ok()?.to_str()?.to_owned(),
+    })
+}
+
+pub(crate) fn session_token(cx: &App, pane: &str, session: &str) -> Option<String> {
+    cx.try_global::<Service>()?
+        .tokens
+        .get(&(pane.into(), session.into()))
+        .cloned()
+}
+
+pub(crate) fn set_session_token(cx: &mut App, pane: &str, session: &str, token: Option<String>) {
+    if cx.has_global::<Service>() {
+        let tokens = &mut cx.global_mut::<Service>().tokens;
+        let key = (pane.to_owned(), session.to_owned());
+        if let Some(token) = token {
+            tokens.insert(key, token);
+        } else {
+            tokens.remove(&key);
+        }
+    }
 }
 
 pub fn install(cx: &mut App) {
     install_in(cx, crate::prefs::ensure_state_dir());
+}
+
+// Resolve a unique caller before any host operation, and again before applying
+// the result of an asynchronous directory lookup.
+fn route(
+    cx: &App,
+    query: &Query,
+) -> Result<(gpui_kit::Entity<DeckApp>, AnyWindowHandle, ControlResult), ControlError> {
+    let mut found = None;
+    for route in &cx.global::<Service>().windows {
+        let Some(app) = route.app.upgrade() else {
+            continue;
+        };
+        if let Some(answer) = app.read(cx).control_snapshot(query, cx) {
+            if found.is_some() {
+                return Err(denied());
+            }
+            found = Some((app, route.handle, answer?));
+        }
+    }
+    found.ok_or_else(denied)
 }
 
 pub(crate) fn install_in(cx: &mut App, dir: PathBuf) {
@@ -110,31 +148,64 @@ pub(crate) fn install_in(cx: &mut App, dir: PathBuf) {
             if reply.is_closed() {
                 continue;
             }
-            let result = cx.update(|cx| {
-                // Authenticate across all windows before performing any mutation.
-                let mut found = None;
-                for route in &cx.global::<Service>().windows {
-                    let Some(app) = route.app.upgrade() else {
-                        continue;
+            let mut validated = None;
+            if matches!(
+                query.command,
+                ControlCommand::Split(_) | ControlCommand::NewTab(_)
+            ) {
+                let lookup = cx.update(|cx| {
+                    let (app, _, ControlResult::List(list)) = route(cx, &query)? else {
+                        return Err(denied());
                     };
-                    if let Some(answer) = app.read(cx).control_snapshot(&query, cx) {
-                        if found.is_some() {
-                            return Err(denied());
-                        }
-                        found = Some((app, route.handle, answer));
+                    app.read(cx).control_directory(&query, &list)
+                });
+                let (client, path) = match lookup {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = reply.send((Err(e), wait));
+                        continue;
                     }
+                };
+                let (tx, rx) = async_channel::bounded(1);
+                let host = client.clone();
+                let dir = path.display().to_string();
+                crate::runtime::runtime().spawn(async move {
+                    let _ = tx.send(host.host_canonical_dir(&dir).await).await;
+                });
+                let Ok(Ok(dir)) = rx.recv().await else {
+                    let error = ControlError::new(
+                        ControlErrorCode::InvalidRequest,
+                        "invalid working directory",
+                    );
+                    let _ = reply.send((Err(error), wait));
+                    continue;
+                };
+                if reply.is_closed() {
+                    continue;
                 }
-                let (app, handle, answer) = found.ok_or_else(denied)?;
+                validated = Some((client, path, PathBuf::from(dir.path)));
+            }
+            let result = cx.update(|cx| {
+                let (app, handle, answer) = route(cx, &query)?;
                 if matches!(query.command, ControlCommand::Whoami | ControlCommand::List) {
-                    return answer.map(Some);
+                    return Ok(Some(answer));
                 }
-                let ControlResult::List(list) = answer? else {
+                let ControlResult::List(list) = answer else {
                     return Err(denied());
+                };
+                let directory = if let Some((host, requested, canonical)) = validated {
+                    let (client, path) = app.read(cx).control_directory(&query, &list)?;
+                    if !Arc::ptr_eq(&client, &host) || path != requested {
+                        return Err(denied());
+                    }
+                    Some(canonical)
+                } else {
+                    None
                 };
                 handle
                     .update(cx, |_, window, cx| {
                         app.update(cx, |app, cx| {
-                            app.collaborate(&query, list, &mut wait, elapsed, window, cx)
+                            app.collaborate(&query, list, directory, &mut wait, elapsed, window, cx)
                         })
                     })
                     .map_err(|_| denied())?
@@ -165,6 +236,7 @@ fn bind(dir: PathBuf) -> io::Result<(Service, TcpListener, String)> {
         endpoint,
         discovery,
         windows: vec![],
+        tokens: Default::default(),
         listener: None,
     };
     serde_json::to_writer(

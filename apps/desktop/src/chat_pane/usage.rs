@@ -15,12 +15,7 @@ fn can_read_account(agent: &str, remote_capabilities: Option<&[String]>) -> bool
 impl ChatPane {
     fn supports_account_read(&self) -> bool {
         let agent = &self.record.agent;
-        match &self.backend {
-            Backend::Local(_) => can_read_account(agent, None),
-            Backend::Server(server) => {
-                can_read_account(agent, Some(&server.client().welcome().capabilities))
-            }
-        }
+        can_read_account(agent, Some(&self.backend.client().welcome().capabilities))
     }
 
     pub(super) fn refresh_account(&mut self, cx: &mut Context<Self>) {

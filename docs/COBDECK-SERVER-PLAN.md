@@ -1770,3 +1770,7 @@ cargo test --locked -p cobdeck-server --test session -- --ignored --exact instal
 ```
 
 未验证 Linux aarch64 原生运行、macOS 两个目标、Windows 四目标发布包及原生桌面进程完整重启。OpenCode 未安装。未向真实 Agent 提交任务，完成后由未读转已读仍由状态机和终端测试覆盖。
+
+## 66. 本地 Server 接入（2026-12-29）
+
+桌面本地窗口由 `LocalHost` 管理独立子进程，SSH 窗口仍连接远端 daemon。两者通过 `cob-server-client` 使用相同的文件、搜索、Git、Chat、终端投影、Agent 事件和默认 Session 树。桌面负责窗口投影、输入、编辑缓冲、界面偏好及连接生命周期。工作区运行时位于 server，桌面已移除对 `cob-server-core` 的直接依赖。具体决策、数据回退和验收进度见 [本地迁移记录](LOCAL-SERVER-MIGRATION.md)，协议见 [Server API](SERVER-API.md)。

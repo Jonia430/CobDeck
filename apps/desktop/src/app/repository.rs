@@ -75,17 +75,7 @@ impl DeckApp {
             }
             Intent::StashDiff(commit) => self.open_commit(ws,&format!("stash:{commit}"),window,cx),
             Intent::OpenFile(path) => self.open_file(ws,&path,window,cx),
-            Intent::OpenWorktree(path) => {
-                let workspace = if self.is_remote() {
-                    self.workspaces.add_remote(path)
-                } else {
-                    self.workspaces.add_local(PathBuf::from(path))
-                };
-                match workspace {
-                    Ok(workspace) => self.finish_add_workspace(workspace,window,cx),
-                    Err(error) => self.workspace_add_failed(error.to_string(),window,cx),
-                }
-            }
+            Intent::OpenWorktree(path) => self.open_workspace_path(path, window, cx),
         }
     }
 

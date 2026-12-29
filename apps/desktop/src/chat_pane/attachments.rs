@@ -186,15 +186,12 @@ impl ChatPane {
                                 .map_err(|e| e.to_string())?;
                             bytes
                         } else {
-                            match &source {
-                                Backend::Local(fs) => fs.read_bytes(&path),
-                                Backend::Server(_) => source
-                                    .read_remote_image(&path)
-                                    .resolve()
-                                    .await
-                                    .map(|img| img.bytes),
-                            }
-                            .map_err(|e| e.to_string())?
+                            source
+                                .read_bytes(&path)
+                                .resolve()
+                                .await
+                                .map(|img| img.bytes)
+                                .map_err(|e| e.to_string())?
                         };
                         encode(bytes)
                     })

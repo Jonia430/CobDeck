@@ -1,5 +1,15 @@
 # CobDeck Server API · v1
 
+## 本地接入与通用扩展
+
+桌面启动 `cobdeck-server --local --state-dir <桌面状态根>`。子进程在 stdout 输出一行 JSON，含 `pid` 和 `endpoint`。父进程核对 PID，保留 stdin 直至退出。每个客户端都通过独立 IPC 连接执行握手，校验应用版本、`runtime.local.v1` 和 `tree`，然后检查健康状态。SSH 仍通过 `--attach` 桥接。两种连接使用相同的帧、事件订阅、`tree.*` 修订号与会话投影。
+
+- `session.create` 可选 `control` 仅限本地 IPC，字段为 `endpoint`（回环地址）、`token`、`pane_id`、`exe`。禁止传入任意环境变量。凭据不写入布局。
+- 探测到 `terminal.view.v1` 才调用 `terminal.view`，例如 `{"session_id":"…","action":{"type":"search","query":"cargo","limit":100}}`。动作包括 `scroll`、`scroll_to`、`search`、`copy_range`、`focus`、`cell_size`、`line_timestamps`、`frame_interval`、`hold_pty` 和 `hold_resize`。搜索结果带 generation，范围复制返回可选文本，均只回复请求方。字段见 [session.rs](../crates/cob-server-protocol/src/session.rs)。
+- `files.open_parent` 为工作区外文件打开父目录句柄。`git.worktree.create` 使用 `GitBranchParams.name`。`git.show` 的 `allow_large` 可请求更大的提交详情，仍受协议帧上限约束。
+
+## 方法导航
+
 适用于 M4 的默认 Session。换 UI 时，先按下表选择入口，再按方法索引和字段表编解码。文中“在用”表示有当前调用或测试覆盖，“扩展”表示能力可探测、界面可能没有入口。二者均以握手结果为准。协议版本独立于应用版本。
 
 | 操作 | 客户端与桌面入口 | 服务端实现 |

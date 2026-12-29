@@ -32,7 +32,7 @@ use cob_server_protocol::{
     METHOD_SESSION_CREATE, METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_LIST,
     METHOD_SESSION_RESIZE, METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, OperationResult,
     PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerInfo, ServerMessage, SessionAckParams,
-    SessionAttachParams, SessionCloseParams, SessionCreateParams, SessionDetachParams,
+    SessionAttachParams, SessionCloseParams, SessionLaunch, SessionDetachParams,
     SessionInputParams, SessionResizeParams, SessionSetPaletteParams, SubscribeEventsParams,
     SubscribeEventsResult, TOPIC_AGENT_CHANGED, TOPIC_EVENTS_LAGGED, TOPIC_TERMINAL_SNAPSHOT,
     TerminalSnapshotEnvelope, TerminalSnapshotParams, UnsubscribeEventsParams,
@@ -75,11 +75,13 @@ impl ServerConfig {
                 CAPABILITY_ECHO.to_string(),
                 CAPABILITY_WORKSPACE.to_string(),
                 CAPABILITY_FILES.to_string(),
+                cob_server_protocol::METHOD_FILES_OPEN_PARENT.into(),
                 CAPABILITY_GIT.to_string(),
                 CAPABILITY_EVENTS.to_string(),
                 CAPABILITY_SEARCH.to_string(),
                 CAPABILITY_SESSION.to_string(),
                 CAPABILITY_TERMINAL.to_string(),
+                cob_server_protocol::CAPABILITY_TERMINAL_VIEW.into(),
                 CAPABILITY_AGENT.to_string(),
                 CAPABILITY_CHAT.to_string(),
                 cob_server_protocol::CAPABILITY_CHAT_ACCOUNT_USAGE.to_string(),
@@ -481,6 +483,8 @@ struct AttachedSession {
     session: u64,
     generation: u64,
     last_seq: u64,
+    view_active: bool,
+    activity: Option<(usize, bool)>,
 }
 
 impl Drop for Connection {
@@ -498,6 +502,9 @@ impl Drop for Connection {
         for token in active.into_values() {
             token.cancel();
         }
+        for info in self.file_parents.values() {
+            self.core.release_file_parent(&info.id);
+        }
         self.core.client_disconnected();
         for attached in self.attached_sessions.values() {
             self.core.sessions().mark_detached(attached.session);
@@ -512,6 +519,7 @@ pub struct Connection {
     core: Arc<Core>,
     tree_revision: Option<u64>,
     subscriptions: HashMap<String, TopicFilter>,
+    file_parents: HashMap<String, cob_server_protocol::WorkspaceInfo>,
     events_rx: Option<EventStream>,
     attached_sessions: HashMap<String, AttachedSession>,
     session_stream: Option<SessionStream>,
@@ -549,6 +557,7 @@ impl Connection {
             config,
             core,
             subscriptions: HashMap::new(),
+            file_parents: HashMap::new(),
             events_rx: None,
             attached_sessions: HashMap::new(),
             session_stream: None,
@@ -930,6 +939,22 @@ impl Connection {
                 }
                 Err(error) => ServerMessage::response_err(id, error),
             }),
+            cob_server_protocol::METHOD_FILES_OPEN_PARENT => {
+                let params: cob_server_protocol::OpenWorkspaceParams =
+                    match parse_session_params(id, params) {
+                        Ok(params) => params,
+                        Err(response) => return Some(response),
+                    };
+                let result = match self.file_parents.entry(params.root) {
+                    std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.get().clone()),
+                    std::collections::hash_map::Entry::Vacant(entry) => self
+                        .core
+                        .open_file_parent(entry.key())
+                        .map(|info| entry.insert(info).clone())
+                        .map_err(ProtocolError::from),
+                };
+                Some(session_result(id, result))
+            }
             METHOD_EVENTS_SUBSCRIBE => Some(self.subscribe_events(id, params)),
             METHOD_EVENTS_UNSUBSCRIBE => Some(self.unsubscribe_events(id, params)),
             METHOD_SESSION_CREATE => Some(self.create_session(id, params)),
@@ -942,6 +967,7 @@ impl Connection {
             METHOD_SESSION_ACK => Some(self.session_ack(id, params)),
             METHOD_SESSION_SET_PALETTE => Some(self.session_set_palette(id, params)),
             METHOD_TERMINAL_SNAPSHOT => Some(self.terminal_snapshot(id, params)),
+            cob_server_protocol::METHOD_TERMINAL_VIEW => Some(self.terminal_view(id, params)),
             METHOD_AGENT_LIST => Some(self.agent_list(id)),
             METHOD_AGENT_SNAPSHOT => Some(self.agent_snapshot(id, params)),
             METHOD_AGENT_RESPOND => Some(self.agent_respond(id, params)),
@@ -1148,15 +1174,55 @@ impl Connection {
     }
 
     fn create_session(&self, id: u64, params: &serde_json::Value) -> ServerMessage {
-        let params: SessionCreateParams = match parse_session_params(id, params) {
+        let launch: SessionLaunch = match parse_session_params(id, params) {
             Ok(params) => params,
             Err(response) => return response,
         };
+        if launch.control.is_some()
+            && !self
+                .config
+                .capabilities
+                .iter()
+                .any(|c| c == cob_server_protocol::CAPABILITY_LOCAL)
+        {
+            return ServerMessage::response_err(
+                id,
+                ProtocolError::new(
+                    ErrorCode::InvalidParams,
+                    "local control requires desktop IPC",
+                ),
+            );
+        }
         session_result(
             id,
             self.core
                 .sessions()
-                .create_session(&params)
+                .create_with_control(&launch.params, launch.control)
+                .map_err(ProtocolError::from),
+        )
+    }
+
+    fn terminal_view(&mut self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: cob_server_protocol::TerminalViewParams = match parse_session_params(id, params)
+        {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+        let Some(attached) = self.attached_sessions.get_mut(&params.session_id) else {
+            return ServerMessage::response_err(
+                id,
+                ProtocolError::new(
+                    ErrorCode::NotFound,
+                    "terminal view requires an attached session",
+                ),
+            );
+        };
+        attached.view_active = true;
+        session_result(
+            id,
+            self.core
+                .sessions()
+                .terminal_view(attached.session, params.action)
                 .map_err(ProtocolError::from),
         )
     }
@@ -1185,6 +1251,8 @@ impl Connection {
                         session: session_id,
                         generation: result.generation,
                         last_seq: result.seq,
+                        view_active: false,
+                        activity: None,
                     },
                 );
                 if previous.is_none() {
@@ -1483,6 +1551,34 @@ impl Connection {
             Some(stream) => stream.drain(),
             None => return Ok(()),
         };
+        // Process inspection is done by the actor's existing watcher. Only
+        // publish changed observations, and only to clients using the new API.
+        for (id, attachment) in &mut self.attached_sessions {
+            if !attachment.view_active {
+                continue;
+            }
+            let Some(handle) = self.core.sessions().get(attachment.session) else {
+                continue;
+            };
+            let activity = handle.process_activity();
+            let value = (activity.running_processes, activity.observed);
+            if attachment.activity.replace(value) != Some(value) {
+                write_message(
+                    out,
+                    &ServerMessage::Event {
+                        topic: cob_server_protocol::TOPIC_SESSION_EVENT.into(),
+                        seq: attachment.last_seq,
+                        payload: serde_json::json!(cob_server_protocol::SessionEventEnvelope {
+                            session_id: id.clone(),
+                            event: cob_server_protocol::SessionEventDto::Activity {
+                                running_processes: value.0,
+                                observed: value.1,
+                            },
+                        }),
+                    },
+                )?;
+            }
+        }
         if drain.pushes.is_empty() && drain.lagged.is_empty() {
             return Ok(());
         }
@@ -3254,7 +3350,7 @@ done
         AgentChangedEnvelope, AgentDiscoveryResult, AgentHealthDto, AgentListResult,
         AgentRespondResult, AgentSnapshot, HostDirResult, HostInfoResult, HostListDirsResult,
         METHOD_HOST_CANONICAL_DIR, METHOD_HOST_INFO, METHOD_HOST_LIST_DIRS, SessionAttachMode,
-        SessionAttachResult, SessionCreateResult, SessionEventDto, SessionEventEnvelope,
+        SessionAttachResult, SessionCreateParams, SessionCreateResult, SessionEventDto, SessionEventEnvelope,
         SessionInput, SessionListResult, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA,
         TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta, TerminalSnapshotEnvelope,
         TerminalSnapshotResult,
@@ -3356,6 +3452,23 @@ done
         let capabilities = ServerConfig::new().capabilities;
         assert!(capabilities.contains(&CAPABILITY_SESSION.to_string()));
         assert!(capabilities.contains(&CAPABILITY_TERMINAL.to_string()));
+    }
+
+    #[test]
+    fn ssh_and_stdio_reject_local_control_context_before_spawn() {
+        let mut connection = Connection::new(ServerConfig::new());
+        let error = request_err(
+            &mut connection,
+            1,
+            METHOD_SESSION_CREATE,
+            serde_json::json!({
+                "cols": 80, "rows": 24,
+                "control": {"endpoint":"127.0.0.1:12345","token":"pane-secret","pane_id":"p","exe":std::env::current_exe().unwrap()}
+            }),
+        );
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        assert!(connection.core.sessions().is_empty());
+        assert!(!error.message.contains("pane-secret"));
     }
 
     #[test]

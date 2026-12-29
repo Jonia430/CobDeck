@@ -8,6 +8,12 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'env.ps1')
 Set-Location $root
 
+if (-not $Package -or $Package -eq 'cobdeck') {
+    # Desktop fixtures exercise the real IPC server, also in a desktop-only run.
+    & cargo build -p cobdeck-server --bin cobdeck-server
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
 if ($Package) {
     & cargo test -p $Package
 } else {

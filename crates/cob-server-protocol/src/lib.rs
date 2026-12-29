@@ -120,6 +120,8 @@ pub const METHOD_GIT_COMMIT: &str = "git.commit";
 pub const METHOD_GIT_PUSH: &str = "git.push";
 /// Poll a keyed push across connections to the same daemon.
 pub const METHOD_GIT_PUSH_STATUS: &str = "git.push.status";
+pub const METHOD_GIT_WORKTREE_CREATE: &str = "git.worktree.create";
+pub const METHOD_FILES_OPEN_PARENT: &str = "files.open_parent";
 pub const METHOD_GIT_BRANCH_CREATE: &str = "git.branch.create";
 pub const METHOD_GIT_BRANCH_SWITCH: &str = "git.branch.switch";
 pub const METHOD_GIT_BRANCH_DELETE: &str = "git.branch.delete";

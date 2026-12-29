@@ -151,6 +151,18 @@ fn initial_agent<'a>(
 }
 
 impl ChatPane {
+    pub(crate) fn reconnect_backend(&mut self, backend: Backend, cx: &mut Context<Self>) {
+        if !self.backend.client().is_closed() {
+            return;
+        }
+        self.disconnect();
+        self.backend = backend;
+        if self.running() {
+            self.fail(tr("Agent 连接已中断"), cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn new(
         backend: Backend,
         workspace: String,
@@ -171,10 +183,7 @@ impl ChatPane {
             title: None,
             history_id: uuid::Uuid::new_v4().to_string(),
         });
-        let root = match &backend {
-            Backend::Local(fs) => fs.root().to_string_lossy().into_owned(),
-            Backend::Server(fs) => fs.root().to_owned(),
-        };
+        let root = backend.root().to_owned();
         let history_path = prefs::state_dir()
             .join("chats")
             .join(format!("{}.json", record.history_id));
@@ -296,17 +305,7 @@ impl ChatPane {
         let scan = self.backend.clone();
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
-            let found: HashSet<String> = match scan {
-                Backend::Local(_) => tokio::task::spawn_blocking(|| {
-                    chat::discover_launchers()
-                        .into_iter()
-                        .filter(|view| view.installed && view.enabled())
-                        .map(|view| view.agent.definition.id)
-                        .collect()
-                })
-                .await
-                .unwrap_or_default(),
-                Backend::Server(fs) => fs
+            let found: HashSet<String> = scan
                     .client()
                     .agent_discover_for_chat()
                     .await
@@ -315,8 +314,7 @@ impl ChatPane {
                     .flat_map(|result| result.agents)
                     .filter(remote_agent_available)
                     .map(|a| a.id)
-                    .collect(),
-            };
+                    .collect();
             let _ = tx.send(found).await;
         });
         cx.spawn(async move |this, cx| {

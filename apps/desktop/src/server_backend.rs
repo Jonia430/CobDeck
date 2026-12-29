@@ -1,7 +1,7 @@
 //! Desktop adapter for the workspace file, search, Git, event and chunked
 //! transfer RPCs of `cobdeck-server`.
 //!
-//! The server is the authority for remote workspace files. This module only
+//! The server is the authority for all workspace files. This module only
 //! translates between the desktop `cob-fs`/`cob-search` models and the
 //! protocol DTOs and returns results through [`FsReply`].
 //!
@@ -92,6 +92,28 @@ impl ServerFs {
             )
             .await
             .map_err(|error| map_client_error(error, root))?;
+        Ok(Self { client, workspace })
+    }
+
+    pub(crate) async fn open_parent(client: Arc<Client>, root: &str) -> Result<Self, FsError> {
+        use cob_server_protocol::METHOD_FILES_OPEN_PARENT;
+        if !client
+            .welcome()
+            .capabilities
+            .iter()
+            .any(|c| c == METHOD_FILES_OPEN_PARENT)
+        {
+            return Self::open(client, root).await;
+        }
+        let workspace = client
+            .request_typed(
+                METHOD_FILES_OPEN_PARENT,
+                &OpenWorkspaceParams {
+                    root: root.to_owned(),
+                },
+            )
+            .await
+            .map_err(|e| map_client_error(e, root))?;
         Ok(Self { client, workspace })
     }
 
@@ -534,6 +556,19 @@ impl ServerFs {
         let backend = self.clone();
         let revision = revision.to_string();
         pending(async move {
+            if backend.client.is_local() {
+                return backend
+                    .request(
+                        METHOD_GIT_SHOW,
+                        &serde_json::json!({
+                            "workspace_id": backend.workspace.id,
+                            "revision": revision,
+                            "allow_large": true,
+                        }),
+                        &revision,
+                    )
+                    .await;
+            }
             backend
                 .request(
                     METHOD_GIT_SHOW,
@@ -704,6 +739,14 @@ impl ServerFs {
     ///
     /// Sends no idempotency key (`idempotency_key: None`, omitted on the wire).
     pub(crate) fn git_branch_create(&self, name: &str) -> FsReply<()> {
+        self.git_create(name, METHOD_GIT_BRANCH_CREATE)
+    }
+
+    pub(crate) fn git_worktree_create(&self, name: &str) -> FsReply<()> {
+        self.git_create(name, cob_server_protocol::METHOD_GIT_WORKTREE_CREATE)
+    }
+
+    fn git_create(&self, name: &str, method: &'static str) -> FsReply<()> {
         let backend = self.clone();
         let name = name.to_string();
         pending(async move {
@@ -713,9 +756,9 @@ impl ServerFs {
                 idempotency_key: None,
             };
             let result: OperationResult = backend
-                .request(METHOD_GIT_BRANCH_CREATE, &params, &backend.workspace.root)
+                .request(method, &params, &backend.workspace.root)
                 .await?;
-            ensure_operation(result, "branch create")
+            ensure_operation(result, method)
         })
     }
 
@@ -769,7 +812,10 @@ impl ServerFs {
         pending(async move {
             let client = backend.client.workspace_channel()
                 .ok_or_else(|| map_client_error(ClientError::Closed, &backend.workspace.root))?;
-            let events = client.event_receiver().await;
+            let wanted = topics.clone();
+            let events = client
+                .events_matching(move |event| wanted.is_empty() || wanted.contains(&event.topic))
+                .await;
             let subscribed = client
                 .subscribe_events_topics(&backend.workspace.id, topics.clone())
                 .await

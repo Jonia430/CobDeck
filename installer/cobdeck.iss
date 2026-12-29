@@ -92,6 +92,11 @@ chinesesimplified.DeleteConfig=是否同时删除 CobDeck 的设置、工作区�
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+; The desktop pins this directory to the Cargo version, even for custom installer labels.
+Source: "{#LocalServerDir}\cobdeck-server.exe"; DestDir: "{app}\server\local\{#LocalVersion}"; Flags: ignoreversion
+Source: "{#LocalServerDir}\cobdeck-server.exe.sha256"; DestDir: "{app}\server\local\{#LocalVersion}"; Flags: ignoreversion
+Source: "{#LocalServerDir}\conpty.dll"; DestDir: "{app}\server\local\{#LocalVersion}"; Flags: ignoreversion
+Source: "{#LocalServerDir}\OpenConsole.exe"; DestDir: "{app}\server\local\{#LocalVersion}"; Flags: ignoreversion
 ; Remote server assets live in server\<target>\cobdeck-server beside the exe,
 ; matching apps/desktop/src/remote_server.rs. Each target is included only when
 ; the verified asset bundle contains it (installer.ps1 delivers the verified
@@ -108,7 +113,7 @@ Source: "{#ServerAssetsDir}\x86_64-apple-darwin\cobdeck-server"; DestDir: "{app}
 #if FileExists(AddBackslash(ServerAssetsDir) + "aarch64-apple-darwin\cobdeck-server")
 Source: "{#ServerAssetsDir}\aarch64-apple-darwin\cobdeck-server"; DestDir: "{app}\server\aarch64-apple-darwin"; Flags: ignoreversion
 #endif
-Source: "{#RepoRoot}\target\release\{#AppSourceExeName}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
+Source: "{#ReleaseDir}\{#AppSourceExeName}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
 ; Vendored ConPTY host (Microsoft, MIT): portable-pty prefers it over the
 ; inbox host, which drops cursor moves made while a program hides the cursor.
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\x64\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion

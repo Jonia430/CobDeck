@@ -102,7 +102,16 @@ impl Client {
     /// fresh baseline `agent.snapshot` restores the complete state (including
     /// pending interactions) without replaying intermediate changes.
     pub async fn watch_agent(&self, session_id: &str) -> Result<AgentWatch, ClientError> {
-        let receiver = self.event_receiver().await;
+        let id = session_id.to_owned();
+        let receiver = self
+            .events_matching(move |e| {
+                e.topic == TOPIC_AGENT_CHANGED
+                    && e.payload
+                        .get("session_id")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|s| s == id)
+            })
+            .await;
         let snapshot = self.agent_snapshot(session_id).await?;
         if snapshot.session_id != session_id {
             return Err(protocol_violation(format!(

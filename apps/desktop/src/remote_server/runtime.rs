@@ -79,7 +79,7 @@ async fn remember(control: &SshControl, install: &ServerInstall) {
     let cmd = format!(
         "if [ ! {source} -ef {previous} ] && [ ! -d {previous} ]; then ln {source} {temp} && mv -f {temp} {previous}; fi"
     );
-    match SshServerTransport::new(control).exec(&cmd).await {
+    match ServerTransport::exec(&SshServerTransport::new(control), &cmd).await {
         Ok(result) if result.success => {}
         _ => log::warn!("Unable to retain the previous Server for same-version rollback"),
     }
@@ -304,9 +304,8 @@ pub(crate) async fn hard_update(
     let control = &remote.control;
     let install = &attempt.install;
     let transport = SshServerTransport::new(control);
-    let hash = transport
-        .exec(&remote_hash_command(&install.binary_path))
-        .await?;
+    let hash =
+        ServerTransport::exec(&transport, &remote_hash_command(&install.binary_path)).await?;
     anyhow::ensure!(
         hash.success && parse_hash_output(&hash.stdout).as_ref() == Some(&install.sha256),
         "{}",

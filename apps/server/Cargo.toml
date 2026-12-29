@@ -1,6 +1,6 @@
 [package]
 name = "cobdeck-server"
-description = "Remote workspace server for CobDeck"
+description = "Local and remote workspace server for CobDeck"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,6 +15,9 @@ path = "src/main.rs"
 cob-brand.workspace = true
 cob-server-core.workspace = true
 cob-server-protocol.workspace = true
+cob-persist.workspace = true
+cob-workspace.workspace = true
+uuid.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -37,6 +40,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+cob-layout.workspace = true
 cob-server-bootstrap = { workspace = true, features = ["test-support"] }
 cob-server-client.workspace = true
 cob-ssh = { workspace = true, features = ["test-support"] }

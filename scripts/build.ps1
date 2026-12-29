@@ -6,7 +6,7 @@
 #   .\scripts\build.ps1 -Run              # build and launch
 #   .\scripts\build.ps1 -Release -Sign    # build, then sign the exe
 #
-# This builds apps/desktop (Cargo package cobdeck).
+# Build the desktop and its local cobdeck-server as a matched pair.
 #
 # -Release embeds GPUI's HLSL bytecode at build time. The resulting
 # target\<profile>\cobdeck.exe has no dependency on this machine's Cargo
@@ -54,10 +54,12 @@ if ($Package) {
 }
 
 $profileName = if ($Release) { 'release' } else { 'debug' }
-$exeDir = Join-Path $root "target\$profileName"
+$targetDir = Get-CobDeckTargetDirectory $root
+$exeDir = Join-Path $targetDir $profileName
+$localServer = Join-Path $exeDir 'cobdeck-server.exe'
 $binary = Join-Path $exeDir 'cobdeck.exe'
 
-$cargoArgs = @('build', '-p', 'cobdeck', '--bin', 'cobdeck')
+$cargoArgs = @('build', '-p', 'cobdeck', '-p', 'cobdeck-server', '--bins')
 if ($Release) { $cargoArgs += '--release' }
 
 Write-Host "cargo $($cargoArgs -join ' ')"
@@ -69,14 +71,16 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Install-ConPtyRuntime $exeDir
 
 if ($Sign) {
-    $signArgs = @{ Path = $binary }
-    if ($SelfSigned) { $signArgs.SelfSigned = $true }
-    & (Join-Path $PSScriptRoot 'sign.ps1') @signArgs
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    foreach ($program in @($binary, $localServer)) {
+        $signArgs = @{ Path = $program }
+        if ($SelfSigned) { $signArgs.SelfSigned = $true }
+        & (Join-Path $PSScriptRoot 'sign.ps1') @signArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
 }
 
 if ($Package) {
-    $distRoot = Join-Path $root 'target\dist'
+    $distRoot = Join-Path $targetDir 'dist'
 
     $packageName = "CobDeck-win64-$version"
     $dist = Join-Path $distRoot $packageName
@@ -103,8 +107,10 @@ if ($Package) {
         throw 'cannot verify the package: objdump.exe was not found (install MinGW binutils).'
     }
 
-    & (Join-Path $PSScriptRoot 'verify-portable.ps1') -Exe $binary -Objdump $objdump
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    foreach ($program in @($binary, $localServer)) {
+        & (Join-Path $PSScriptRoot 'verify-portable.ps1') -Exe $program -Objdump $objdump
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
 
     if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
@@ -119,6 +125,8 @@ if ($Package) {
             Join-Path $dist $name
         )
     }
+
+    $null = Install-CobDeckLocalServer -Root $root -Binary $localServer -Dist $dist
 
     # Remote server assets must sit in server\<target>\cobdeck-server under the
     # executable directory, matching the runtime lookup in remote_server.rs.
@@ -152,12 +160,10 @@ CobDeck $version for Windows x64
 
 Requirements: Windows 10/11 x64 with a Direct3D 11 capable GPU.
 
-This package contains the gpui-kit desktop shell. Run CobDeck.exe directly;
-no installer, Visual C++ redistributable, .NET, WebView2 or Rust toolchain is
-required.
-
-conpty.dll and OpenConsole.exe are Microsoft's ConPTY host and must stay next
-to CobDeck.exe. Fonts, icons and shader bytecode are embedded in the exe.
+Run CobDeck.exe in the extracted directory. Keep server/local/$version/
+together with its checksum, conpty.dll and OpenConsole.exe. The desktop starts
+this local server automatically when opening a local window. Keep the rest
+of the directory intact for SSH workspaces.
 
 Settings, workspaces, SSH profiles and logs are stored in `.cobdeck` beside
 CobDeck.exe. Set COBDECK_STATE_DIR to choose another
@@ -195,7 +201,7 @@ if ($Run) {
     $stateLabel = if ($env:COBDECK_STATE_DIR) {
         $env:COBDECK_STATE_DIR
     } else {
-        Join-Path $root "target\$profileName\.cobdeck"
+        Join-Path $exeDir '.cobdeck'
     }
     Write-Host "state: $stateLabel"
     & cargo @runArgs

@@ -2,6 +2,17 @@
 //! the workspace service is replaced. Session ABI changes require negotiation.
 use serde::{Deserialize, Serialize};
 
+/// Advertised only by a child launched on a private, desktop-owned endpoint.
+pub const CAPABILITY_LOCAL: &str = "runtime.local.v1";
+
+/// One line on the launch pipe. Protocol traffic uses a separate IPC stream
+/// per window so subscriptions, attachments and disconnects stay independent.
+#[derive(Serialize, Deserialize)]
+pub struct LocalEndpoint {
+    pub endpoint: String,
+    pub pid: u32,
+}
+
 pub const CAPABILITY_SPLIT_RUNTIME: &str = "runtime.split.v1";
 pub const CAPABILITY_SESSION_HOST: &str = "runtime.sessionHost.v1";
 pub const CAPABILITY_SERVICE: &str = "runtime.service.v1";

@@ -48,6 +48,8 @@ use crate::{ErrorCode, ProtocolError};
 pub const CAPABILITY_SESSION: &str = "session";
 /// Capability advertised by servers that push terminal frames and deltas.
 pub const CAPABILITY_TERMINAL: &str = "terminal";
+pub const CAPABILITY_TERMINAL_VIEW: &str = "terminal.view.v1";
+pub const METHOD_TERMINAL_VIEW: &str = "terminal.view";
 
 pub const METHOD_SESSION_CREATE: &str = "session.create";
 pub const METHOD_SESSION_LIST: &str = "session.list";
@@ -141,6 +143,93 @@ pub struct SessionCreateParams {
     pub rows: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrollback: Option<usize>,
+}
+
+/// Optional local-only extension of session.create. No arbitrary environment
+/// entries, no admin credential, no serialization into session snapshots.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalControl {
+    pub endpoint: std::net::SocketAddr,
+    pub token: String,
+    pub pane_id: String,
+    pub exe: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SessionLaunch {
+    #[serde(flatten)]
+    pub params: SessionCreateParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<LocalControl>,
+}
+
+/// Operations on the single authoritative terminal. Search and copy return
+/// to the requesting connection only, never as a broadcast clipboard push.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalViewParams {
+    pub session_id: String,
+    pub action: TerminalViewAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TerminalViewAction {
+    Scroll {
+        delta: i32,
+    },
+    ScrollTo {
+        offset: usize,
+    },
+    Search {
+        query: String,
+        limit: usize,
+    },
+    CopyRange {
+        start: (isize, usize),
+        end: (isize, usize),
+    },
+    Focus {
+        focused: bool,
+    },
+    CellSize {
+        width: u16,
+        height: u16,
+    },
+    LineTimestamps {
+        enabled: bool,
+    },
+    FrameInterval {
+        millis: u64,
+    },
+    HoldPty {
+        held: bool,
+    },
+    HoldResize {
+        held: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalMatch {
+    pub line: i32,
+    pub start_col: usize,
+    pub end_line: i32,
+    pub end_col: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TerminalViewResult {
+    Applied,
+    Search {
+        query: String,
+        generation: u64,
+        matches: Vec<TerminalMatch>,
+    },
+    Copy {
+        text: Option<String>,
+    },
 }
 
 /// Result of `session.create`.
@@ -432,6 +521,11 @@ pub enum SessionEventDto {
     Clipboard { text: String },
     /// The terminal emitted a bell.
     Bell,
+    /// Only sent after a client opts into terminal.view.
+    Activity {
+        running_processes: usize,
+        observed: bool,
+    },
     /// Session metadata changed (title and/or working directory).
     Meta {
         title: String,
