@@ -420,7 +420,9 @@ impl DiffPane {
     /// The unified viewer reserves just one square beside each line. Put its
     /// hunk operations in that lane instead of inserting rows into the patch.
     pub(super) fn review_diff(&self, state: &Entity<DiffState>, cx: &mut Context<Self>) -> Diff {
-        let diff = Diff::new(state).soft_wrap(self.review.wrap);
+        let diff = Diff::new(state)
+            .soft_wrap(self.review.wrap)
+            .render_header(diff_file_header);
         let Some(revision) = self.review.revision.clone() else {
             return diff;
         };

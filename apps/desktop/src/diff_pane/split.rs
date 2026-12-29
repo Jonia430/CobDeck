@@ -692,7 +692,7 @@ impl SplitView {
         }
     }
 
-    fn column(&self, i: usize, label: String, cx: &App) -> AnyElement {
+    fn column(&self, i: usize, label: String, path: String, cx: &App) -> AnyElement {
         let side = &self.sides[i];
         let count = self.source.counts[i];
         let title = if i == 0 {
@@ -700,6 +700,20 @@ impl SplitView {
         } else {
             format!("+{count}")
         };
+        let label = crate::ui::copy_path::copy_path_control(
+            ("diff-split-path", i),
+            path,
+            Label::new(label)
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis(),
+            cx,
+        )
+        .flex_1()
+        .min_w_0();
         let content = if i == 1
             && let Some(editor) = &self.editor
         {
@@ -729,7 +743,7 @@ impl SplitView {
                     .bg(cx.theme().sidebar)
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(div().flex_1().truncate().child(label))
+                    .child(label)
                     .child(div().text_color(tint(i, cx)).child(title)),
             )
             .child(div().flex_1().min_h_0().w_full().child(content))
@@ -878,6 +892,7 @@ impl DiffPane {
             split.column(
                 i,
                 format!("{}  ·  {}{suffix}", titles[i], file_display_name(names[i])),
+                names[i].to_string(),
                 cx,
             )
         });

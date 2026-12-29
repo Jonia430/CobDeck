@@ -11,7 +11,8 @@ use cob_fs::{FsError, LocalFs};
 use cob_git::{CommitDetail, FileDiff};
 use gpui_kit::base::AutoScroll;
 use gpui_kit::component::diff::{
-    Diff, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
+    Diff, DiffFile, DiffFileStatus, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight,
+    DiffState,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
@@ -24,10 +25,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, Bounds, Context, Entity, EventEmitter, Focusable as _,
-    InputEvent as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Subscription, Window, canvas,
-    div, px,
+    AnyElement, AnyWindowHandle, App, Bounds, Context, ElementId, Entity, EventEmitter,
+    Focusable as _, InputEvent as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Subscription,
+    Window, canvas, div, px,
 };
 
 use crate::backend::Backend;
@@ -64,6 +65,57 @@ fn file_display_name(path: &str) -> &str {
 
 fn comparison_title(left: &str, right: &str) -> SharedString {
     format!("{} ↔ {}", file_display_name(left), file_display_name(right)).into()
+}
+
+/// Element id of the clickable file path in a unified diff header.
+fn diff_file_path_id(path: &str) -> ElementId {
+    (ElementId::from("diff-file-path"), path.to_string()).into()
+}
+
+fn diff_status_label(status: DiffFileStatus) -> Option<String> {
+    match status {
+        DiffFileStatus::Added => Some(tr("新增文件")),
+        DiffFileStatus::Deleted => Some(tr("已删除文件")),
+        DiffFileStatus::Renamed => Some(tr("已重命名")),
+        DiffFileStatus::Copied => Some(tr("已复制")),
+        DiffFileStatus::Conflicted => Some(tr("有冲突")),
+        _ => None,
+    }
+}
+
+/// The kit diff file header keeps its layout and information, with the path
+/// as a click target that copies it and confirms with a toast.
+fn diff_file_header(document: &DiffFile, _window: &mut Window, cx: &mut App) -> AnyElement {
+    let name: SharedString = match (document.original_path(), document.modified_path()) {
+        (Some(old), Some(new)) if old != new => format!("{old} → {new}").into(),
+        _ => document.path().clone(),
+    };
+    let muted = cx.theme().muted_foreground;
+    let path = crate::ui::copy_path::copy_path_control(
+        diff_file_path_id(document.path()),
+        document.path().clone(),
+        Label::new(name)
+            .font_medium()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis(),
+        cx,
+    );
+    let statistics = (!matches!(
+        document.status(),
+        DiffFileStatus::Unchanged | DiffFileStatus::Conflicted
+    ) && document.source_lines().next().is_some())
+    .then(|| format!("+{} −{}", document.additions(), document.deletions()));
+    let status = diff_status_label(document.status());
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .child(h_flex().min_w_0().flex_1().gap_2().child(path))
+        .children(statistics.map(|text| div().text_xs().text_color(muted).child(text)))
+        .children(status.map(|text| div().text_xs().text_color(muted).child(text)))
+        .into_any_element()
 }
 
 fn preference_diff_mode(mode: DiffMode) -> DiffViewMode {
@@ -2097,6 +2149,17 @@ mod tests {
         cx.simulate_keystrokes("escape");
         paint(cx);
         cx.update(|_, cx| assert!(!pane.read(cx).find_open));
+        for side in [0usize, 1] {
+            click(cx, ("diff-split-path", side));
+            cx.update(|_, cx| {
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("lib.rs")
+                );
+            });
+        }
         for expected in [DiffViewMode::Unified, DiffViewMode::Split] {
             click(cx, "v1-diff-mode");
             cx.update(|_, cx| {
@@ -2104,6 +2167,65 @@ mod tests {
                 assert_eq!(cx.global::<Prefs>().diff_mode, expected);
             });
         }
+    }
+
+    #[gpui_kit::test]
+    fn clicking_the_diff_header_path_copies_it_and_confirms(cx: &mut TestAppContext) {
+        use gpui_kit::base::test_support::find_all;
+        use gpui_kit::component::WindowExt as _;
+        use std::time::{Duration, Instant};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            prefs::install(cx);
+            cx.global_mut::<Prefs>().diff_mode = DiffViewMode::Unified;
+        });
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "--quiet"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        fs::write(root.join("lib.rs"), "fn old() {}\n").unwrap();
+        git(root, &["add", "lib.rs"]);
+        fs::write(root.join("lib.rs"), "fn new() {}\n").unwrap();
+        let backend = Backend::local(root).unwrap();
+        let slot = Rc::new(std::cell::RefCell::new(None));
+        let view = slot.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let pane =
+                cx.new(|cx| DiffPane::new(backend, "lib.rs".into(), None, false, window, cx));
+            *view.borrow_mut() = Some(pane.clone());
+            let harness = cx.new(|_| DiffPaneHarness { pane });
+            gpui_kit::base::Root::new(harness, window, cx)
+        });
+        cx.simulate_resize(gpui_kit::size(px(1000.), px(700.)));
+        let pane = slot.borrow_mut().take().unwrap();
+        let id = diff_file_path_id("lib.rs");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let center = loop {
+            draw(cx);
+            if let Some(center) = cx.update(|window, _| {
+                find_all(window, &[], &id)
+                    .first()
+                    .map(|element| element.bounds().center())
+            }) {
+                break center;
+            }
+            assert!(Instant::now() < deadline, "diff header has not appeared");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        cx.simulate_click(center, Modifiers::default());
+        draw(cx);
+        cx.update(|window, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("lib.rs")
+            );
+            assert_eq!(window.notifications(cx).len(), 1);
+            assert!(pane.read(cx).state.is_some());
+        });
     }
 
     #[gpui_kit::test]

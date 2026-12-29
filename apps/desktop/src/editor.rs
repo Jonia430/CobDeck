@@ -1866,15 +1866,22 @@ impl Render for EditorPane {
         } else {
             "EditorPane"
         };
+        let entity_id = cx.entity().entity_id();
+        let path_control = crate::ui::copy_path::copy_path_control(
+            ("editor-path", entity_id),
+            self.path.clone(),
+            Label::new(self.path.clone()).text_xs(),
+            cx,
+        );
         let title_area = crate::pane_dock::attach_pane_drag(
             h_flex()
-                .id(("v1-editor-title-drag", cx.entity().entity_id()))
+                .id(("v1-editor-title-drag", entity_id))
                 .flex_1()
                 .min_w_8()
                 .h_full()
                 .gap_2()
                 .items_center()
-                .child(Label::new(self.path.clone()).text_xs())
+                .child(path_control)
                 .child(div().flex_1())
                 .child(Label::new(self.detail.clone()).text_xs().text_color(muted)),
             self.pane_drag.clone(),
@@ -2277,6 +2284,54 @@ mod tests {
             gpui_kit::base::Root::new(harness, window, cx)
         });
         draw(cx);
+    }
+
+    #[gpui_kit::test]
+    fn clicking_the_header_path_copies_it_and_confirms(cx: &mut TestAppContext) {
+        use gpui_kit::base::test_support::find_all;
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{ElementId, Modifiers};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            prefs::install(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("src.txt"), "text\n").unwrap();
+        let backend = Backend::local(dir.path()).unwrap();
+        let FsReply::Ready(Ok(content)) = backend.read_file("src.txt") else {
+            panic!("read fixture");
+        };
+        let slot = Rc::new(RefCell::new(None));
+        let slot_for_view = slot.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
+            *slot_for_view.borrow_mut() = Some(pane.clone());
+            let harness = cx.new(|_| EditorPaneHarness { pane });
+            gpui_kit::base::Root::new(harness, window, cx)
+        });
+        cx.simulate_resize(gpui_kit::size(px(900.), px(600.)));
+        let pane = slot.borrow_mut().take().unwrap();
+        draw(cx);
+        let id = ElementId::from(("editor-path", pane.entity_id()));
+        let center = cx.update(|window, _| {
+            find_all(window, &[], &id)
+                .first()
+                .unwrap_or_else(|| panic!("missing editor path"))
+                .bounds()
+                .center()
+        });
+        cx.simulate_click(center, Modifiers::default());
+        draw(cx);
+        cx.update(|window, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("src.txt")
+            );
+            assert_eq!(window.notifications(cx).len(), 1);
+        });
     }
 
     #[gpui_kit::test]

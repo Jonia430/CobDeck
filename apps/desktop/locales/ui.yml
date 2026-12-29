@@ -2704,3 +2704,22 @@ _version: 2
 "当前文件已隐藏或不在文件树中":
   en: "The current file is hidden or missing from the file tree"
   zh-CN: "当前文件已隐藏或不在文件树中"
+
+"已复制路径":
+  en: "Path copied"
+  zh-CN: "已复制路径"
+"新增文件":
+  en: "Added file"
+  zh-CN: "新增文件"
+"已删除文件":
+  en: "Deleted file"
+  zh-CN: "已删除文件"
+"已重命名":
+  en: "Renamed"
+  zh-CN: "已重命名"
+"已复制":
+  en: "Copied"
+  zh-CN: "已复制"
+"有冲突":
+  en: "Conflicts"
+  zh-CN: "有冲突"

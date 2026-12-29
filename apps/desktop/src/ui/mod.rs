@@ -5,6 +5,7 @@
 //! domain crates; these modules know nothing about workspaces or Git.
 
 pub mod agent_icon;
+pub mod copy_path;
 pub mod drop_highlight;
 pub mod motion;
 pub mod password_toggle;
