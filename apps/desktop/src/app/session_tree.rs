@@ -218,6 +218,11 @@ async fn drive(
     Ok(())
 }
 
+// A host can be parked between requesting A and receiving its failure.
+// A newer choice B must still activate when the next snapshot arrives.
+fn clear_failed_open(pending: &mut Option<String>, ui_id: &str) {
+    pending.take_if(|current| current == ui_id);
+}
 /// Resolve a server snapshot within one host without projecting detached
 /// rows that have never been opened in this UI.
 fn project_workspace_id(
@@ -453,7 +458,11 @@ impl DeckApp {
                                     slot.state.tree = None;
                                     return false;
                                 }
-                                TreeEvent::Failed(error) | TreeEvent::OpenFailed { error, .. } => {
+                                TreeEvent::OpenFailed { ui_id, error } => {
+                                    clear_failed_open(&mut tree.pending, &ui_id);
+                                    log::warn!("background workspace: {error}");
+                                }
+                                TreeEvent::Failed(error) => {
                                     tree.pending = None;
                                     log::warn!("background workspace: {error}");
                                     if initial {
@@ -486,10 +495,8 @@ impl DeckApp {
                                 initial = false;
                             }
                             TreeEvent::OpenFailed { ui_id: id, error } => {
-                                if let Some(tree) = app.host.tree.as_mut()
-                                    && tree.pending.as_deref() == Some(&id)
-                                {
-                                    tree.pending = None;
+                                if let Some(tree) = app.host.tree.as_mut() {
+                                    clear_failed_open(&mut tree.pending, &id);
                                 }
                                 app.remote_backend_failed(
                                     &id,
@@ -722,7 +729,20 @@ impl DeckApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{SaveChain, WorkspaceSet, WorkspaceSnapshot, project_workspace_id};
+    use super::{
+        SaveChain, WorkspaceSet, WorkspaceSnapshot, clear_failed_open, project_workspace_id,
+    };
+
+    #[test]
+    fn late_open_failure_preserves_a_newer_pending_workspace() {
+        let mut pending = Some("second".to_string());
+        clear_failed_open(&mut pending, "first");
+        assert_eq!(pending.as_deref(), Some("second"));
+        clear_failed_open(&mut pending, "second");
+        assert_eq!(pending, None);
+        clear_failed_open(&mut pending, "first");
+        assert_eq!(pending, None);
+    }
 
     #[test]
     fn equal_paths_on_distinct_hosts_resolve_within_each_ui_workspace_set() {
