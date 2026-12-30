@@ -615,9 +615,7 @@ fn response_index(replies: &[ServerMessage], id: u64) -> Option<usize> {
 }
 
 fn assert_registry_empty(registry: &CancelRegistry) {
-    let state = registry.inner.lock().unwrap();
-    assert!(state.active.is_empty(), "active cancels remain");
-    assert!(state.early.is_empty(), "early cancels remain");
+    registry.assert_empty();
 }
 
 #[test]
@@ -1482,7 +1480,7 @@ fn cancel_registry_flips_an_active_token_once() {
     // A second cancel for the same id is a no-op while it stays active.
     registry.cancel(5);
     registry.finish(5);
-    assert!(registry.inner.lock().unwrap().active.is_empty());
+    registry.assert_empty();
 }
 
 #[test]

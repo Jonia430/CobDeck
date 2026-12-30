@@ -1,6 +1,7 @@
 //! Connection-owned background work. Core owns the cross-connection Git FIFO.
 
-use super::{CancelRegistry, Cancellation, Connection};
+use super::cancel::Cancellation;
+use super::{CancelRegistry, Connection};
 use cob_server_core::Core;
 use cob_server_protocol::{self as rpc, ErrorCode, ProtocolError, ServerMessage, write_message};
 use std::io::Write;
@@ -210,13 +211,15 @@ impl Connection {
                 let token = self.cancel_registry.register(id);
                 let registry = self.cancel_registry.clone();
                 let (tx, receiver) = mpsc::channel();
-                if let Err(error) =
-                    self.core
-                        .enqueue_git_write(method, params, token.0, move |result| {
-                            registry.finish(id);
-                            let _ = tx.send(result);
-                        })
-                {
+                if let Err(error) = self.core.enqueue_git_write(
+                    method,
+                    params,
+                    token.into_signal(),
+                    move |result| {
+                        registry.finish(id);
+                        let _ = tx.send(result);
+                    },
+                ) {
                     return Some(ServerMessage::response_err(id, error));
                 }
                 self.pending.push(PendingJob { id, kind, receiver });
