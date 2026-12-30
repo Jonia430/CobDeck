@@ -4,7 +4,7 @@
 //! All chrome is gpui-kit (`Sidebar`, `TabBar`, `Tree`, `Input`, `Settings`,
 //! `Button`); all data is real and comes from the `cob-*` crates.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -24,15 +24,12 @@ use cob_server_protocol::{GitLogResult, GitStatusResult};
 use cob_ssh::{ConnectionState, SshAuth, SshConfig, SshControl};
 use cob_workspace::{Workspace, WorkspaceSet};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::motion::{Presence, PresencePhase, Transition};
-use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IndexPath, Selectable as _,
     Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
-    animation::{EffectTransition, cubic_bezier, ease_in_out_cubic},
+    animation::{EffectTransition, ease_in_out_cubic},
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    command::{Command, CommandGroup, CommandItem, CommandState},
     dialog::DialogFooter,
     empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle},
     h_flex,
@@ -44,7 +41,6 @@ use gpui_kit::component::{
     label::Label,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
-    radio::{Radio, RadioGroup},
     resizable::{HandleEdge, resize_handle},
     scroll::ScrollableElement as _,
     searchable_list::SearchableVec,
@@ -61,12 +57,13 @@ pub(crate) use self::commands::{
     CopySelectedFile, CutSelectedFile, DeleteSelectedFile, PasteSelectedFile, RefreshGit,
 };
 use self::commands::{
-    COMMANDS, Cmd, PALETTE_GROUPS, command_icon, command_text, command_tooltip,
-    palette_command_item, palette_shortcut_keystroke,
+    Cmd, command_icon, command_text, command_tooltip, palette_shortcut_keystroke,
 };
 use self::sidebar::{SessionKey, SessionSortMode, SidebarDrag, SidebarDropTarget};
 #[cfg(test)]
 use self::tabs::{TabDrag, TabLayoutDropPreview, relative_tab_index, tab_drop_after_target};
+use self::overlays::Overlay;
+use self::prompt::{NewTabKind, PromptKind, PromptState};
 pub use self::shortcuts::bind_keys;
 use crate::backend::{Backend, FsReply};
 use crate::chat_pane::{ChatPane, ChatPaneEvent};
@@ -75,8 +72,7 @@ use crate::diff_pane::{DiffPane, DiffPaneEvent};
 use crate::editor::{EditorEvent, EditorPane, SaveOutcome};
 use crate::file_ops::{
     FileClipboard, FileDrag, FileUndo, FileUndoKind, base_name, clipboard_path, copy_name,
-    dropped_path_line, is_within, join_rel, parent_of, shell_kind_for, validate_component,
-    validate_rel_path,
+    dropped_path_line, is_within, join_rel, parent_of, shell_kind_for,
 };
 use crate::frame_budget::{FrameBudget, collects_stats, should_degrade, traces_frames};
 use crate::i18n::{tr, tr_args};
@@ -85,7 +81,6 @@ use crate::layout_store::{
     LayoutStore, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PaneKind as PersistedPaneKind, PaneRecord,
     WorkspaceLayout,
 };
-use self::palette_path::{PalettePath, palette_local_path, palette_remote_path};
 use crate::palette::terminal_palette;
 use crate::pane_dock::{PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnapshot};
 use crate::prefs::{self, Prefs};
@@ -164,52 +159,6 @@ impl ToolKind {
             Self::Git => 2,
         }
     }
-}
-
-impl PalettePath {
-    fn into_target(self, ws_id: String) -> PaletteFileTarget {
-        match self {
-            Self::Workspace { relative, absolute } => PaletteFileTarget::Workspace {
-                ws_id,
-                relative,
-                absolute,
-            },
-            Self::External { absolute } => PaletteFileTarget::External { ws_id, absolute },
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PaletteFileTarget {
-    Workspace {
-        ws_id: String,
-        relative: String,
-        absolute: String,
-    },
-    External {
-        ws_id: String,
-        absolute: String,
-    },
-}
-
-impl PaletteFileTarget {
-    fn label_path(&self) -> String {
-        match self {
-            Self::Workspace { absolute, .. } | Self::External { absolute, .. } => {
-                absolute.clone()
-            }
-        }
-    }
-}
-
-/// The asynchronous server path probe behind the command palette.
-#[derive(Default)]
-struct PaletteLookup {
-    /// The query whose probe is stored in `resolved`.
-    query: String,
-    /// Bumped per query/close; a late Server probe for an older query is dropped.
-    generation: u64,
-    resolved: Option<PalettePath>,
 }
 
 enum PaneKind {
@@ -596,25 +545,6 @@ impl Render for ResizeDragGhost {
 
 const MIN_TOOL_WIDTH: f32 = 220.0;
 const TOOL_DOCK_TRANSITION_DURATION: Duration = Duration::from_millis(200);
-/// Matches gpui-kit's default dialog entrance (`SlideDown`), so the command
-/// palette and the settings dialog move on the same clock and curve.
-const PALETTE_TRANSITION_DURATION: Duration = Duration::from_millis(250);
-
-/// Height of the palette card from the last prepaint. The entrance uses it to
-/// start the card at the same top margin the dialog's `SlideDown` clamps to,
-/// rather than guessing the distance from the viewport alone.
-struct PaletteCardMetrics {
-    height: Rc<Cell<f32>>,
-}
-
-impl Default for PaletteCardMetrics {
-    fn default() -> Self {
-        Self {
-            height: Rc::new(Cell::new(0.0)),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ToolDockAnimationState {
     from_width: f32,
@@ -2993,37 +2923,6 @@ enum HostAction {
     PopOut,
 }
 
-/// What a new-tab prompt creates.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum NewTabKind {
-    #[default]
-    Terminal,
-    Chat,
-}
-
-/// What a text prompt will do with the typed value.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PromptKind {
-    NewTab { kind: NewTabKind },
-    NewFile { ws: String, dir: String },
-    NewDir { ws: String, dir: String },
-    RenameFile { ws: String, from: String },
-    RenameTab { tab_id: String },
-    RenamePane { pane_id: String },
-    RenameWorkspace { id: String },
-    NewGroup { member: Option<String> },
-    RenameGroup { id: String },
-}
-
-/// One open text prompt (new name, destination, group name, …). The input is
-/// a gpui-kit `InputState`; the shell validates and runs the action.
-struct PromptState {
-    title: SharedString,
-    kind: PromptKind,
-    input: Entity<InputState>,
-    error: Option<SharedString>,
-}
-
 /// One SSH form. The fields are gpui-kit inputs; the window owns them while
 /// the overlay is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3770,6 +3669,9 @@ mod shortcuts;
 mod commands;
 mod sidebar;
 mod tabs;
+mod command_palette;
+mod overlays;
+mod prompt;
 mod palette_path;
 mod session_tree;
 mod server_actions;
@@ -3879,18 +3781,7 @@ pub struct DeckApp {
     /// Workspace ids whose saved layout this window deleted. Applied on the
     /// next layout write and then cleared.
     removed_layouts: Vec<String>,
-    /// The gpui-kit command palette. `Some` while the overlay is mounted,
-    /// including the exit transition after it closes; the entity owns the
-    /// query, filtering and keyboard navigation.
-    palette: Option<Entity<CommandState>>,
-    /// Whether the mounted palette is open for input. Closing turns this
-    /// false immediately so shortcuts and focus move on while the card fades
-    /// out; `palette` stays mounted until the motion finishes.
-    palette_open: bool,
-    /// Remote command-palette path probing. Remote I/O cannot run
-    /// synchronously from `render`, so the query callback resolves the
-    /// candidate asynchronously and stores it here.
-    palette_lookup: PaletteLookup,
+    palette: command_palette::State,
     settings: settings::State,
     _shortcut_interceptor: Subscription,
     /// The shell overlay currently shown. Dialogs use gpui-kit's dialog layer;
@@ -5184,9 +5075,7 @@ impl DeckApp {
             workspaces_baseline,
             hidden_workspaces: HashSet::new(),
             removed_layouts: Vec::new(),
-            palette: None,
-            palette_open: false,
-            palette_lookup: PaletteLookup::default(),
+            palette: command_palette::State::default(),
             settings,
             _shortcut_interceptor: shortcuts::subscribe(window, cx),
             shell_overlay: None,
@@ -8849,28 +8738,6 @@ impl DeckApp {
         .detach();
     }
 
-    /// Open a path entered in the command palette. Files inside the active
-    /// workspace keep the normal workspace backend; any other file gets a
-    /// backend rooted at its parent so reload and save still work.
-    fn open_palette_file(
-        &mut self,
-        target: PaletteFileTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_overlays(window, cx);
-        match target {
-            PaletteFileTarget::Workspace {
-                ws_id, relative, ..
-            } => {
-                self.open_file_at(&ws_id, &relative, None, window, cx);
-            }
-            PaletteFileTarget::External { ws_id, absolute } => {
-                self.open_external_server_file(&ws_id, &absolute, window, cx);
-            }
-        }
-    }
-
     /// Open an absolute file that is outside the active workspace by
     /// rooting a standalone Server backend at its parent directory.
     fn open_external_server_file(
@@ -10578,330 +10445,6 @@ impl DeckApp {
 
     // -- prompts ---------------------------------------------------------
 
-    fn open_prompt(
-        &mut self,
-        kind: PromptKind,
-        title: impl Into<SharedString>,
-        hint: impl Into<SharedString>,
-        value: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let title: SharedString = title.into();
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
-        input.update(cx, |state, cx| {
-            state.set_value(value, window, cx);
-            state.focus(window, cx);
-        });
-        let sub = cx.subscribe_in(
-            &input,
-            window,
-            |this, _input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.confirm_prompt(window, cx);
-                }
-            },
-        );
-        self.prompt = Some(PromptState {
-            title,
-            kind,
-            input,
-            error: None,
-        });
-        self._prompt_sub = Some(sub);
-        self.drop_palette();
-        self.settings.open = false;
-        self.workspace_picker = None;
-        self.dismiss_ssh(cx);
-        self.show_overlay(Overlay::Prompt, window, cx);
-        let input = self.prompt.as_ref().map(|prompt| prompt.input.clone());
-        window.defer(cx, move |window, cx| {
-            if let Some(input) = input.clone() {
-                input.update(cx, |state, cx| state.focus(window, cx));
-            }
-        });
-        cx.notify();
-    }
-
-    fn prompt_error(&mut self, error: impl Into<SharedString>) {
-        if let Some(prompt) = &mut self.prompt {
-            prompt.error = Some(error.into());
-        }
-    }
-
-    fn close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prompt = None;
-        self._prompt_sub = None;
-        if self.shell_overlay == Some(Overlay::Prompt) {
-            self.shell_overlay = None;
-            window.close_dialog(cx);
-        }
-        self.focus_active_tab(window, cx);
-        cx.notify();
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn create_path_prompt(
-        &mut self,
-        ws: String,
-        dir: String,
-        raw: &str,
-        is_dir: bool,
-        remote: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rel = match validate_rel_path(raw, remote) {
-            Ok(rel) => rel,
-            Err(error) => {
-                self.prompt_error(error);
-                return;
-            }
-        };
-        let Some(backend) = self.workspace_backend(&ws) else {
-            self.prompt_error(tr("工作区还没有文件后端"));
-            return;
-        };
-        let path = join_rel(&dir, &rel);
-        let reload = dir;
-        self.close_prompt(window, cx);
-        let host_generation = self.host_generation;
-        cx.spawn_in(window, async move |this, cx| {
-            let result = if is_dir {
-                backend.create_dir(&path).resolve().await
-            } else {
-                backend.create_file(&path).resolve().await
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.host_generation != host_generation {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        this.push_undo(
-                            &ws,
-                            FileUndo {
-                                kind: FileUndoKind::Created { path: path.clone() },
-                                label: tr_args(
-                                    "新建 {name}",
-                                    &[("name", base_name(&path).to_string())],
-                                ),
-                            },
-                        );
-                        if is_dir {
-                            this.reload_dir(&ws, &reload, window, cx);
-                        } else {
-                            this.reload_dir_and_reveal_file(&ws, &reload, &path, window, cx);
-                        }
-                        this.refresh_git(cx);
-                        cx.notify();
-                    }
-                    Err(error) => window.push_notification(
-                        Notification::error(tr_args(
-                            "新建失败：{error}",
-                            &[("error", error.to_string())],
-                        )),
-                        cx,
-                    ),
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn confirm_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = &self.prompt else {
-            return;
-        };
-        let raw = prompt.input.read(cx).value().trim().to_string();
-        let kind = prompt.kind.clone();
-        let remote = match &kind {
-            PromptKind::NewFile { ws, .. }
-            | PromptKind::NewDir { ws, .. }
-            | PromptKind::RenameFile { ws, .. } => self.workspace_is_remote(ws),
-            _ => false,
-        };
-        match kind {
-            PromptKind::NewTab { kind } => {
-                let title = if raw.is_empty() {
-                    self.current_space()
-                        .map(|space| {
-                            next_numbered_title(
-                                space.layout.tabs.iter().map(|tab| tab.title.as_str()),
-                            )
-                        })
-                        .unwrap_or_else(|| "1".to_string())
-                } else {
-                    raw
-                };
-                self.close_prompt(window, cx);
-                match kind {
-                    NewTabKind::Terminal => self.create_terminal_tab(Some(title), window, cx),
-                    NewTabKind::Chat => {
-                        self.new_chat(None, Some(title), window, cx);
-                    }
-                }
-            }
-            PromptKind::RenameTab { tab_id } => {
-                if raw.is_empty() {
-                    self.prompt_error(tr("名称不能为空"));
-                    return;
-                }
-                let Some(space) = self.current_space_mut() else {
-                    self.prompt_error(tr("重命名失败"));
-                    return;
-                };
-                if !space.layout.rename_tab(&tab_id, raw) {
-                    self.prompt_error(tr("重命名失败"));
-                    return;
-                }
-                self.persist_layouts(cx);
-                self.close_prompt(window, cx);
-            }
-            PromptKind::RenamePane { pane_id } => {
-                if raw.is_empty() {
-                    self.prompt_error(tr("名称不能为空"));
-                    return;
-                }
-                let deferred_renamed = self
-                    .current_space_mut()
-                    .and_then(|space| space.deferred_remote_terminals.get_mut(&pane_id))
-                    .is_some_and(|record| {
-                        record.title = raw.to_string();
-                        true
-                    });
-                if deferred_renamed {
-                    self.persist_layouts(cx);
-                    self.close_prompt(window, cx);
-                    cx.notify();
-                    return;
-                }
-                let terminal = self
-                    .current_space()
-                    .and_then(|space| space.panes.get(&pane_id))
-                    .and_then(PaneItem::terminal)
-                    .cloned();
-                let Some(terminal) = terminal else {
-                    self.prompt_error(tr("重命名失败"));
-                    return;
-                };
-                terminal.update(cx, |terminal, cx| terminal.rename(raw, cx));
-                self.persist_layouts(cx);
-                self.close_prompt(window, cx);
-            }
-            PromptKind::RenameWorkspace { id } => {
-                if raw.is_empty() {
-                    self.prompt_error(tr("名称不能为空"));
-                    return;
-                }
-                if !self.workspaces.rename(&id, raw.clone()) {
-                    self.prompt_error(tr("重命名失败"));
-                    return;
-                }
-                if let Some(tree) = self.tree.as_mut() {
-                    tree.rename(&id, raw);
-                }
-                self.save_workspaces();
-                self.close_prompt(window, cx);
-                self.refresh_tool_panels(cx);
-            }
-            PromptKind::NewGroup { member } => {
-                let name = if raw.is_empty() {
-                    tr("新分组").to_string()
-                } else {
-                    raw.clone()
-                };
-                let group = self.workspaces.create_group(name);
-                if let Some(member) = member {
-                    self.workspaces
-                        .move_workspace_into_group(&member, &group.id);
-                }
-                self.save_workspaces();
-                self.close_prompt(window, cx);
-                self.refresh_tool_panels(cx);
-            }
-            PromptKind::RenameGroup { id } => {
-                if raw.is_empty() {
-                    self.prompt_error(tr("名称不能为空"));
-                    return;
-                }
-                if !self.workspaces.rename_group(&id, raw) {
-                    self.prompt_error(tr("重命名失败"));
-                    return;
-                }
-                self.save_workspaces();
-                self.close_prompt(window, cx);
-                self.refresh_tool_panels(cx);
-            }
-            PromptKind::NewFile { ws, dir } => {
-                self.create_path_prompt(ws, dir, raw.as_str(), false, remote, window, cx);
-            }
-            PromptKind::NewDir { ws, dir } => {
-                self.create_path_prompt(ws, dir, raw.as_str(), true, remote, window, cx);
-            }
-            PromptKind::RenameFile { ws, from } => {
-                let parent = parent_of(&from).to_string();
-                if let Err(error) = validate_component(&raw, remote) {
-                    self.prompt_error(error);
-                    return;
-                }
-                let to = join_rel(&parent, &raw);
-                if to == from {
-                    self.close_prompt(window, cx);
-                    return;
-                }
-                let Some(backend) = self.workspace_backend(&ws) else {
-                    self.prompt_error(tr("工作区还没有文件后端"));
-                    return;
-                };
-                self.close_prompt(window, cx);
-                let host_generation = self.host_generation;
-                cx.spawn_in(window, async move |this, cx| {
-                    let result = backend.rename(&from, &to).resolve().await;
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        if this.host_generation != host_generation {
-                            return;
-                        }
-                        match result {
-                            Ok(()) => {
-                                if let Some(space) = this.spaces.get_mut(&ws) {
-                                    space.files.rename_prefix(&from, &to);
-                                }
-                                this.retarget_editors(&ws, &from, &to, cx);
-                                this.push_undo(
-                                    &ws,
-                                    FileUndo {
-                                        kind: FileUndoKind::Rename {
-                                            from: from.clone(),
-                                            to: to.clone(),
-                                        },
-                                        label: tr_args(
-                                            "重命名 {name}",
-                                            &[("name", base_name(&to).to_string())],
-                                        ),
-                                    },
-                                );
-                                this.reload_dir(&ws, &parent, window, cx);
-                                if parent_of(&to) != parent.as_str() {
-                                    this.reload_dir(&ws, parent_of(&to), window, cx);
-                                }
-                                this.refresh_git(cx);
-                                cx.notify();
-                            }
-                            Err(error) => window.push_notification(
-                                Notification::error(tr_args(
-                                    "重命名失败：{error}",
-                                    &[("error", error.to_string())],
-                                )),
-                                cx,
-                            ),
-                        }
-                    });
-                })
-                .detach();
-            }
-        }
-    }
 
     // -- GIT -------------------------------------------------------------
 
@@ -11406,130 +10949,6 @@ impl DeckApp {
     }
 
     // -- overlays --------------------------------------------------------
-
-    /// Whether the command palette is open for input. `palette` stays mounted
-    /// through its exit transition after this turns false.
-    fn palette_active(&self) -> bool {
-        self.palette_open && self.palette.is_some()
-    }
-
-    /// Release the command palette immediately, without an exit transition.
-    fn drop_palette(&mut self) {
-        self.palette = None;
-        self.palette_open = false;
-        self.reset_palette_path();
-    }
-
-    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let state = cx.new(|cx| CommandState::new(window, cx));
-        self.palette = Some(state.clone());
-        self.palette_open = true;
-        self.reset_palette_path();
-        self.settings.open = false;
-        self.workspace_picker = None;
-        self.show_overlay(Overlay::Palette, window, cx);
-        window.defer(cx, move |window, cx| {
-            state.update(cx, |state, cx| state.focus(window, cx));
-        });
-        cx.notify();
-    }
-
-    fn reset_palette_path(&mut self) {
-        let generation = self.palette_lookup.generation.wrapping_add(1);
-        self.palette_lookup = PaletteLookup {
-            generation,
-            ..PaletteLookup::default()
-        };
-    }
-
-    fn palette_query_changed(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.palette_active() {
-            return;
-        }
-        self.resolve_palette_path(query, window, cx);
-        cx.notify();
-    }
-
-    fn resolve_palette_path(
-        &mut self,
-        query: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let generation = self.palette_lookup.generation.wrapping_add(1);
-        self.palette_lookup = PaletteLookup {
-            query: query.to_string(),
-            generation,
-            resolved: None,
-        };
-        let Some(space) = self.current_space() else {
-            return;
-        };
-        let ws_id = self.active_ws.clone();
-        let Some(backend) = space.backend().cloned() else {
-            return;
-        };
-        let target = if let Some(remote) = self.remote.as_ref() {
-            palette_remote_path(query, backend.root(), &remote.home)
-        } else {
-            palette_local_path(query, &space.root)
-        };
-        let Some(target) = target else { return };
-        let host_generation = self.host_generation;
-        cx.spawn_in(window, async move |this, cx| {
-            // Typing a path must not cost one RPC round trip per keystroke.
-            cx.background_executor()
-                .timer(Duration::from_millis(120))
-                .await;
-            let Ok(still_current) = this.update(cx, |this, _| {
-                this.palette_active()
-                    && this.host_generation == host_generation
-                    && this.active_ws == ws_id
-                    && this.palette_lookup.generation == generation
-            }) else {
-                return;
-            };
-            if !still_current {
-                return;
-            }
-            let exists = match &target {
-                PalettePath::Workspace { relative, .. } => {
-                    matches!(
-                        backend.stat(relative).resolve().await,
-                        Ok(entry) if entry.kind == EntryKind::File
-                    )
-                }
-                PalettePath::External { absolute } => {
-                    let control = backend.client();
-                    let absolute = absolute.clone();
-                    let (tx, rx) = async_channel::bounded(1);
-                    crate::runtime::runtime().spawn(async move {
-                        let exists = crate::backend::Backend::absolute_file_exists(
-                            control, &absolute,
-                        )
-                        .await;
-                        let _ = tx.send(exists).await;
-                    });
-                    rx.recv().await.unwrap_or(false)
-                }
-            };
-            if !exists {
-                return;
-            }
-            let _ = this.update_in(cx, |this, _window, cx| {
-                if !this.palette_active()
-                    || this.host_generation != host_generation
-                    || this.active_ws != ws_id
-                    || this.palette_lookup.generation != generation
-                {
-                    return;
-                }
-                this.palette_lookup.resolved = Some(target);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
 
     fn recent_workspaces_path(&self) -> PathBuf {
         if self.local_host.is_some() && !self.is_remote() {
@@ -12249,30 +11668,6 @@ impl DeckApp {
         cx.notify();
     }
 
-    fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.open = false;
-        self.reset_settings_keyboard_state();
-        self.settings.recording_shortcut = None;
-        if self.palette_open {
-            // The entity stays mounted only to paint its exit transition;
-            // input stops here and `focus_active_tab` below moves focus away.
-            self.palette_open = false;
-        }
-        self.reset_palette_path();
-        self.workspace_picker = None;
-        self.prompt = None;
-        self._prompt_sub = None;
-        self.dismiss_ssh(cx);
-        // Only close a dialog when one of ours was open: `close_overlays` also
-        // runs before every command, and must not dismiss a confirmation
-        // dialog that has nothing to do with the shell's overlays.
-        if self.shell_overlay.take().is_some_and(Overlay::uses_dialog) {
-            window.close_dialog(cx);
-        }
-        self.focus_active_tab(window, cx);
-        cx.notify();
-    }
-
     fn finish_add_workspace(
         &mut self,
         workspace: cob_workspace::Workspace,
@@ -12369,14 +11764,6 @@ impl DeckApp {
                 self.open_workspace_path(cwd.display().to_string(), window, cx);
             }
         }
-    }
-
-    fn any_overlay_open(&self) -> bool {
-        self.settings.open
-            || self.palette_active()
-            || self.workspace_picker.is_some()
-            || self.ssh_form.is_some()
-            || self.prompt.is_some()
     }
 
     /// Create or drop the status-dot entities for the current workspace and
@@ -13924,7 +13311,7 @@ impl Render for DeckApp {
         let sidebar_entity = cx.entity();
         let dock_entity = cx.entity();
         let palette_overlay = self
-            .palette
+            .palette.command
             .as_ref()
             .map(|_| self.palette_inline_overlay(window, cx));
 
@@ -14002,21 +13389,6 @@ impl Render for DeckApp {
 // ---------------------------------------------------------------------------
 // Chrome
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Overlay {
-    Settings,
-    Palette,
-    AddWorkspace,
-    SshForm,
-    Prompt,
-}
-
-impl Overlay {
-    fn uses_dialog(self) -> bool {
-        !matches!(self, Self::Palette)
-    }
-}
 
 #[cfg(test)]
 mod session_pane_zoom_tests {
@@ -16083,7 +15455,7 @@ mod session_pane_zoom_tests {
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
             assert!(!app.palette_active());
-            assert!(app.palette.is_some());
+            assert!(app.palette.command.is_some());
         });
 
         // Halfway through, the card is still mounted and sliding back toward
@@ -16094,7 +15466,7 @@ mod session_pane_zoom_tests {
             .advance_clock(std::time::Duration::from_millis(125));
         draw_command_palette_frame(&mut shell);
         shell.cx.update(|_, cx| {
-            assert!(shell.app.read(cx).palette.is_some());
+            assert!(shell.app.read(cx).palette.command.is_some());
         });
         let halfway_top = shell
             .cx
@@ -16113,7 +15485,7 @@ mod session_pane_zoom_tests {
             .advance_clock(std::time::Duration::from_millis(140));
         draw_command_palette_frame(&mut shell);
         shell.cx.update(|_, cx| {
-            assert!(shell.app.read(cx).palette.is_none());
+            assert!(shell.app.read(cx).palette.command.is_none());
         });
     }
 
@@ -17239,101 +16611,6 @@ mod session_pane_zoom_tests {
     }
 }
 
-#[cfg(test)]
-mod overlay_tests {
-    use super::Overlay;
-    use super::settings::{SETTINGS_PAGE_COUNT, settings_page_shortcut};
-
-    #[test]
-    fn the_command_palette_is_inline_while_dialogs_keep_the_dialog_layer() {
-        assert!(!Overlay::Palette.uses_dialog());
-        assert!(Overlay::Settings.uses_dialog());
-        assert!(Overlay::AddWorkspace.uses_dialog());
-        assert!(Overlay::SshForm.uses_dialog());
-        assert!(Overlay::Prompt.uses_dialog());
-    }
-
-    #[test]
-    fn settings_page_shortcuts_use_ctrl_digits() {
-        let stroke = |key: &str, control: bool, shift: bool| gpui_kit::Keystroke {
-            modifiers: gpui_kit::Modifiers {
-                control,
-                shift,
-                ..Default::default()
-            },
-            key: key.to_string(),
-            key_char: None,
-        };
-        for index in 0..SETTINGS_PAGE_COUNT {
-            assert_eq!(
-                settings_page_shortcut(&stroke(&(index + 1).to_string(), true, false)),
-                Some(index)
-            );
-        }
-        assert_eq!(settings_page_shortcut(&stroke("9", true, false)), None);
-        assert_eq!(settings_page_shortcut(&stroke("0", true, false)), None);
-        assert_eq!(settings_page_shortcut(&stroke("1", false, false)), None);
-        assert_eq!(settings_page_shortcut(&stroke("1", true, true)), None);
-    }
-}
-
-fn overlay_title(overlay: Overlay) -> SharedString {
-    match overlay {
-        Overlay::Settings => tr("设置").into(),
-        Overlay::Palette => SharedString::default(),
-        Overlay::AddWorkspace => tr("新建工作区").into(),
-        Overlay::SshForm => tr("连接 SSH").into(),
-        Overlay::Prompt => SharedString::default(),
-    }
-}
-
-fn overlay_width(overlay: Overlay) -> f32 {
-    match overlay {
-        Overlay::Settings => 900.0,
-        Overlay::Palette => 560.0,
-        Overlay::AddWorkspace => 560.0,
-        Overlay::SshForm => 520.0,
-        Overlay::Prompt => 520.0,
-    }
-}
-
-/// The body of a shell overlay's dialog.
-///
-/// The dialog layer paints the scrim and the surface; this entity renders the
-/// card itself. It observes the app, so a change to the overlay's state
-/// (picker results, connection errors, a validation message) repaints the
-/// card without rebuilding the whole window. Rendering goes back through
-/// [`DeckApp::overlay_card`], which keeps every card's `cx.listener` wiring
-/// and its state in one place.
-struct OverlayContent {
-    app: WeakEntity<DeckApp>,
-    overlay: Overlay,
-    /// Dropped with the card; the dialog layer owns one card per overlay.
-    _observed: Option<Subscription>,
-}
-
-impl OverlayContent {
-    fn new(app: WeakEntity<DeckApp>, overlay: Overlay, cx: &mut Context<Self>) -> Self {
-        let observed = app
-            .upgrade()
-            .map(|app| cx.observe(&app, |_, _, cx| cx.notify()));
-        Self {
-            app,
-            overlay,
-            _observed: observed,
-        }
-    }
-}
-
-impl Render for OverlayContent {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let overlay = self.overlay;
-        self.app
-            .update(cx, |this, cx| this.overlay_card(overlay, window, cx))
-            .unwrap_or_else(|_| div().into_any_element())
-    }
-}
-
 impl DeckApp {
     fn title_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -18163,427 +17440,6 @@ impl DeckApp {
             let panel = cx.new(|cx| ToolPanel::new(owner.clone(), kind, window, cx));
             self.tool_panels.push(panel);
         }
-    }
-
-    /// Show a shell overlay in gpui-kit's `Dialog`. The dialog layer owns the
-    /// scrim, the surface and the keyboard, so the shell only supplies the
-    /// card through [`OverlayContent`].
-    fn show_overlay(&mut self, overlay: Overlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .shell_overlay
-            .replace(overlay)
-            .is_some_and(Overlay::uses_dialog)
-        {
-            window.close_dialog(cx);
-        }
-        if !overlay.uses_dialog() {
-            cx.notify();
-            return;
-        }
-        let weak = cx.entity().downgrade();
-        let content = cx.new(|cx| OverlayContent::new(weak.clone(), overlay, cx));
-        let close = weak;
-        let width = overlay_width(overlay);
-        let title = match overlay {
-            Overlay::Prompt => self
-                .prompt
-                .as_ref()
-                .map(|prompt| prompt.title.clone())
-                .unwrap_or_default(),
-            _ => overlay_title(overlay),
-        };
-        window.open_dialog(cx, move |dialog, _window, _cx| {
-            let weak = close.clone();
-            let dialog = match overlay {
-                Overlay::Palette => dialog.close_button(false),
-                _ => dialog.title(title.clone()),
-            };
-            dialog
-                .w(px(width))
-                .centered()
-                // Enter belongs to the field that has focus (the add-workspace
-                // path, a prompt's name, the palette's command). A dialog-level
-                // confirm would close the dialog before that field sees it.
-                .on_ok(|_, _, _| false)
-                .on_close(move |_, window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.overlay_dismissed(overlay, window, cx);
-                    });
-                })
-                .child(content.clone())
-        });
-    }
-
-    /// The dialog closed itself (Esc, backdrop or its close button). Drop the
-    /// state that kept it open; the dialog layer already removed the surface.
-    fn overlay_dismissed(&mut self, overlay: Overlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shell_overlay == Some(overlay) {
-            self.shell_overlay = None;
-        }
-        match overlay {
-            Overlay::Settings => {
-                self.settings.open = false;
-                self.reset_settings_keyboard_state();
-                self.settings.recording_shortcut = None;
-            }
-            Overlay::Palette => {
-                self.drop_palette();
-            }
-            Overlay::AddWorkspace => {
-                self.workspace_picker = None;
-            }
-            Overlay::SshForm => {
-                self.dismiss_ssh(cx);
-                if self.workspace_picker.is_some() {
-                    cx.defer_in(window, |this, window, cx| this.return_to_picker(window, cx));
-                    return;
-                }
-            }
-            Overlay::Prompt => {
-                self.prompt = None;
-                self._prompt_sub = None;
-            }
-        }
-        self.focus_active_tab(window, cx);
-        cx.notify();
-    }
-
-    /// The card for `overlay`, built in this app's own update context so the
-    /// card's `cx.listener` handlers and its state stay where they were.
-    fn overlay_card(
-        &self,
-        overlay: Overlay,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        match overlay {
-            Overlay::Settings => self.settings_card(cx).into_any_element(),
-            Overlay::Palette => self.palette_card(window, cx),
-            Overlay::AddWorkspace => self.add_workspace_card(cx),
-            Overlay::SshForm => self.ssh_form_card(window, cx),
-            Overlay::Prompt => self.prompt_card(cx),
-        }
-    }
-
-    /// The gpui-kit command palette: `CommandState` owns the query field,
-    /// filtering, selection and Enter/Esc/arrow keys; this only supplies the
-    /// command list and runs the confirmed row.
-    ///
-    /// The palette stays inline rather than in the dialog layer so `Command`
-    /// keeps its own key context. It shares the dialog's default `SlideDown`
-    /// entrance: the scrim and card fade in while the card settles from the
-    /// window top, and closing plays the same motion back out before the
-    /// palette entity is released.
-    fn palette_inline_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let sample = Presence::new("v1-palette-motion", self.palette_open)
-            .transition(
-                Transition::new(PALETTE_TRANSITION_DURATION).ease(cubic_bezier(
-                    1.0 / 3.0,
-                    0.72,
-                    2.0 / 3.0,
-                    1.0,
-                )),
-            )
-            .sample(window, cx);
-        if !sample.should_render() {
-            let weak = cx.entity().downgrade();
-            window.defer(cx, move |_window, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    if !this.palette_open && this.palette.is_some() {
-                        this.drop_palette();
-                        cx.notify();
-                    }
-                });
-            });
-            return div().into_any_element();
-        }
-        let progress = sample.progress.clamp(0.0, 1.0);
-        let closing = sample.phase == PresencePhase::Exiting;
-        let card = self.palette_card(window, cx);
-        let metrics = window.use_keyed_state("v1-palette-card-metrics", cx, |_, _| {
-            PaletteCardMetrics::default()
-        });
-        let measured = metrics.read(cx).height.clone();
-        let viewport = window.viewport_size();
-        let resting_top = ((viewport.height - px(measured.get())) / 2.0).max(px(0.0));
-        let travel = (resting_top - px(16.0)).max(px(0.0));
-        let offset_y = -travel * (1.0 - progress);
-        let measure_height = measured.clone();
-        div()
-            .id("v1-palette-inline")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .py_4()
-            .px_4()
-            .when(!closing, |this| {
-                this.occlude().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, window, cx| {
-                        cx.stop_propagation();
-                        this.close_overlays(window, cx);
-                    }),
-                )
-            })
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .bg(cx.theme().overlay)
-                    .opacity(progress),
-            )
-            .child(
-                div()
-                    .id("v1-palette-inline-card")
-                    .debug_selector(|| "v1-palette-inline-card".into())
-                    .relative()
-                    .top(offset_y)
-                    .occlude()
-                    .opacity(progress)
-                    .w_full()
-                    .max_w(px(680.0))
-                    .shadow_lg()
-                    .when(!closing, |this| {
-                        this.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_this, _event, _window, cx| {
-                                cx.stop_propagation();
-                            }),
-                        )
-                    })
-                    .child(card)
-                    .on_prepaint(move |bounds, _, _| {
-                        measure_height.set(bounds.size.height.as_f32());
-                    })
-                    .when(closing, |this| {
-                        // Let input reach the shell beneath while the card
-                        // leaves, except on the card itself.
-                        this.capture_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                            .capture_any_mouse_up(|_, _, cx| cx.stop_propagation())
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .occlude()
-                                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation()),
-                            )
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn palette_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(state) = self.palette.as_ref() else {
-            return div().into_any_element();
-        };
-        let weak = cx.entity().downgrade();
-        let cancel = weak.clone();
-        let query_app = weak.clone();
-        let prefs = cx.global::<Prefs>().clone();
-        let query = state.read(cx).query(cx);
-        let lookup = &self.palette_lookup;
-        let query_text: &str = query.as_ref();
-        let path_candidate = (lookup.query.as_str() == query_text)
-            .then(|| lookup.resolved.clone())
-            .flatten()
-            .map(|path| path.into_target(self.active_ws.clone()));
-        let mut items = Vec::with_capacity(COMMANDS.len() + usize::from(path_candidate.is_some()));
-        let mut command = Command::new(state);
-        let mut has_previous_group = false;
-        if let Some(path) = path_candidate.as_ref() {
-            let path_text = path.label_path();
-            items.push(
-                CommandItem::new()
-                    .label(tr_args("打开文件：{path}", &[("path", path_text.clone())]))
-                    .keywords([query.to_string(), path_text])
-                    .icon(Icon::new(IconName::FileText)),
-            );
-        }
-        if let Some(path_item) = items.into_iter().next() {
-            command = command.group(CommandGroup::new().label(tr("建议")).item(path_item));
-            has_previous_group = true;
-        }
-        for group in PALETTE_GROUPS {
-            if has_previous_group {
-                command = command.separator();
-            }
-            command = command.group(
-                CommandGroup::new().label(group.label()).items(
-                    group
-                        .commands()
-                        .iter()
-                        .map(|cmd| palette_command_item(*cmd, &prefs)),
-                ),
-            );
-            has_previous_group = true;
-        }
-        let path_offset = usize::from(path_candidate.is_some());
-        let palette_path = path_candidate;
-
-        v_flex()
-            .id("v1-palette-card")
-            .occlude()
-            .w_full()
-            .overflow_hidden()
-            .child(
-                command
-                    .bordered(true)
-                    .max_h(px(420.0))
-                    .placeholder(tr("搜索命令，或输入文件路径…"))
-                    .on_query(move |query, window, cx| {
-                        let _ = query_app.update(cx, |this, cx| {
-                            this.palette_query_changed(query, window, cx);
-                        });
-                    })
-                    .on_confirm(move |path, window, cx| {
-                        if path_offset == 1 && path.section == 0 && path.row == 0 {
-                            if let Some(path) = palette_path.clone() {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.open_palette_file(path, window, cx);
-                                });
-                            }
-                        } else if let Some(cmd) = PALETTE_GROUPS
-                            .get(path.section.saturating_sub(path_offset))
-                            .and_then(|group| group.commands().get(path.row))
-                            .copied()
-                        {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.run_command(cmd, window, cx);
-                            });
-                        }
-                    })
-                    .on_cancel(move |window, cx| {
-                        // Cancel runs inside the palette's own action
-                        // dispatch; close from the next effect cycle so the
-                        // entity is not dropped mid-update.
-                        window.defer(cx, {
-                            let weak = cancel.clone();
-                            move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    if this.palette_active() {
-                                        this.close_overlays(window, cx);
-                                    }
-                                });
-                            }
-                        });
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn prompt_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let danger = cx.theme().danger;
-        let Some(prompt) = &self.prompt else {
-            return div().into_any_element();
-        };
-        let input = prompt.input.clone();
-        let error = prompt.error.clone();
-        let new_tab_kind = match &prompt.kind {
-            PromptKind::NewTab { kind } => Some(*kind),
-            _ => None,
-        };
-        v_flex()
-            .id("v1-prompt-card")
-            .occlude()
-            .w_full()
-            .gap_3()
-            .pt_4()
-            .children(new_tab_kind.map(|kind| {
-                let theme = cx.theme();
-                let choice = |id: &'static str, value, icon: IconName, label: String| {
-                    let active = kind == value;
-                    Radio::new(id)
-                        .accessibility_label(label.clone())
-                        .flex_1()
-                        .min_w_0()
-                        .px_3()
-                        .py_3()
-                        .rounded(theme.radius)
-                        .border_1()
-                        .border_color(if active { theme.primary } else { theme.border })
-                        .bg(if active {
-                            theme.primary.opacity(0.09)
-                        } else {
-                            theme.background
-                        })
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(Icon::new(icon).small().text_color(if active {
-                                    theme.primary
-                                } else {
-                                    theme.muted_foreground
-                                }))
-                                .child(Label::new(label).text_sm().font_medium()),
-                        )
-                };
-                RadioGroup::horizontal("v1-new-tab-kind")
-                    .selected_index(Some(if kind == NewTabKind::Chat { 1 } else { 0 }))
-                    .w_full()
-                    .gap_2()
-                    .child(choice(
-                        "v1-new-tab-kind-terminal",
-                        NewTabKind::Terminal,
-                        IconName::SquareTerminal,
-                        tr("终端"),
-                    ))
-                    .child(choice(
-                        "v1-new-tab-kind-chat",
-                        NewTabKind::Chat,
-                        IconName::Bot,
-                        tr("Agent 对话"),
-                    ))
-                    .on_click(cx.listener(|this, index: &usize, _window, cx| {
-                        if let Some(prompt) = &mut this.prompt
-                            && let PromptKind::NewTab { kind } = &mut prompt.kind
-                        {
-                            *kind = if *index == 1 {
-                                NewTabKind::Chat
-                            } else {
-                                NewTabKind::Terminal
-                            };
-                            cx.notify();
-                        }
-                    }))
-            }))
-            .when(new_tab_kind.is_some(), |card| {
-                card.child(
-                    Label::new(tr("标签名称"))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-            })
-            .child(Input::new(&input))
-            .children(error.map(|error| Label::new(error).text_xs().text_color(danger)))
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("v1-prompt-cancel").label(tr("取消")).on_click(
-                            cx.listener(|this, _, window, cx| this.close_prompt(window, cx)),
-                        ),
-                    )
-                    .child(
-                        Button::new("v1-prompt-confirm")
-                            .primary()
-                            .label(match new_tab_kind {
-                                Some(NewTabKind::Terminal) => tr("新建终端"),
-                                Some(NewTabKind::Chat) => tr("新建 Agent 对话"),
-                                None => tr("确定"),
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_prompt(window, cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
     }
 
     fn ssh_history_menu(
