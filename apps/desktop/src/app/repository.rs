@@ -1,8 +1,15 @@
 //! Git actions shared by the tool panel, commit viewer and repository dialog.
-use super::*;
+use super::DeckApp;
+use crate::i18n::tr;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 mod manager;
 use crate::backend::RepoCommand;
-use cob_server_protocol::{ConflictResolution, GitAction, GitIntegrationAction, GitRepository};
+use cob_server_protocol::{ConflictResolution, GitAction, GitIntegrationAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section { Branches, Remotes, Stashes, Worktrees }

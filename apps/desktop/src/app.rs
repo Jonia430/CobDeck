@@ -5,71 +5,70 @@
 //! `Button`); all data is real and comes from the `cob-*` crates.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use cob_connections::RecentEntry;
-use cob_layout::TabLayout;
 use cob_fs::Cancellation;
+use cob_layout::TabLayout;
 use cob_server_client::Client;
-use cob_workspace::Workspace;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _, animation::EffectTransition, animation::ease_in_out_cubic, button::Button,
-    button::ButtonVariants as _, dialog::DialogFooter, empty::Empty, empty::EmptyContent,
-    empty::EmptyHeader, empty::EmptyTitle, h_flex, input::Input, input::InputEvent,
-    input::InputState, kbd::Kbd, label::Label, menu::DropdownMenu as _, menu::PopupMenuItem,
-    notification::Notification, resizable::HandleEdge, resizable::resize_handle,
-    scroll::ScrollableElement as _, tab::Tab, tab::TabBar, tooltip::Tooltip, v_flex,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, animation::EffectTransition,
+    animation::ease_in_out_cubic, button::Button, button::ButtonVariants as _, empty::Empty,
+    empty::EmptyContent, empty::EmptyHeader, empty::EmptyTitle, h_flex, input::InputEvent,
+    input::InputState, kbd::Kbd, label::Label, menu::PopupMenuItem, resizable::HandleEdge,
+    resizable::resize_handle, tab::Tab, tab::TabBar, tooltip::Tooltip, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-pub(crate) use self::commands::{
-    CopySelectedFile, CutSelectedFile, DeleteSelectedFile, PasteSelectedFile, RefreshGit,
-};
 use self::commands::{
     Cmd, command_icon, command_text, command_tooltip, palette_shortcut_keystroke,
 };
-use self::sidebar::{SessionSortMode, SidebarDrag, SidebarDropTarget};
+pub(crate) use self::commands::{
+    CopySelectedFile, CutSelectedFile, DeleteSelectedFile, PasteSelectedFile, RefreshGit,
+};
+use self::files::FileTree;
+pub(crate) use self::files::FileTreeRow;
+use self::git::GitInfo;
+use self::host::{
+    HostAction, HostConnection, HostSlot, HostState, PendingDeferredActivation, StartupRemote,
+};
 #[cfg(test)]
-use self::tabs::{TabDrag, TabLayoutDropPreview, relative_tab_index, tab_drop_after_target};
+use self::layouts::persisted_layout_without_preview_tabs;
 use self::overlays::Overlay;
+use self::panes::pane_dock_key;
+use self::panes::{PaneItem, PaneKind, PaneKindTag, PreviewKind};
+use self::previews::cache_remote_image;
 use self::prompt::{NewTabKind, PromptKind, PromptState};
-use self::host::{HostState, HostSlot, PendingDeferredActivation, StartupRemote, HostAction, HostConnection};
-use self::ssh_form::{SshForm};
 #[cfg(test)]
-use self::ssh_form::{SshAuthChoice};
-use self::workspace::{Space};
-#[cfg(test)]
-use self::workspace::{WorkspaceAction, workspace_action, reusable_preview_tab_id, insertion_after_last};
+use self::search::SearchOutcome;
+pub(crate) use self::search::name_search_options;
+use self::search::{SearchState, SearchTrigger, new_search_input, subscribe_search_input};
 use self::session::{
     PendingRemotePane, RemoteBackendError, deferred_remote_title, pending_remote_terminals,
     remote_pane_context_from,
 };
-use self::search::{SearchState, SearchTrigger, subscribe_search_input, new_search_input};
-#[cfg(test)]
-use self::search::{SearchOutcome};
-pub(crate) use self::search::name_search_options;
-use self::git::{GitInfo};
-use self::files::FileTree;
-pub(crate) use self::files::FileTreeRow;
-use self::previews::{cache_remote_image};
-use self::panes::{PaneItem, PaneKind, PaneKindTag, PreviewKind};
-use self::panes::pane_dock_key;
-#[cfg(test)]
-use self::layouts::{persisted_layout_without_preview_tabs};
 pub use self::shortcuts::bind_keys;
+use self::sidebar::{SessionSortMode, SidebarDrag, SidebarDropTarget};
+#[cfg(test)]
+use self::ssh_form::SshAuthChoice;
+use self::ssh_form::SshForm;
+#[cfg(test)]
+use self::tabs::{TabDrag, TabLayoutDropPreview, relative_tab_index, tab_drop_after_target};
+use self::workspace::Space;
+#[cfg(test)]
+use self::workspace::{
+    WorkspaceAction, insertion_after_last, reusable_preview_tab_id, workspace_action,
+};
 use crate::frame_budget::{FrameBudget, collects_stats, should_degrade, traces_frames};
 use crate::i18n::{tr, tr_args};
-use crate::last_session::{HostIdentity, HostRef, LastSession};
+use crate::last_session::{HostIdentity, LastSession};
 use crate::layout_store::{MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH};
 use crate::palette::terminal_palette;
 use crate::pane_dock::PaneDockLab;
 use crate::prefs::{self, Prefs};
-use crate::remote::{RemoteWindow, expand_remote_tilde};
 #[cfg(test)]
 use crate::search_model::SearchMode;
 use crate::server_backend::ServerFs;
@@ -248,13 +247,12 @@ impl ToolDockAnimationState {
 
 #[cfg(test)]
 mod tool_dock_animation_tests {
-    use cob_layout::{Layout, SplitDirection, TabLayout};
     use super::{
-        PaneKindTag, PreviewKind, ToolDockAnimationState,
-        WorkspaceAction, insertion_after_last, next_numbered_title,
-        persisted_layout_without_preview_tabs, reusable_preview_tab_id, tab_drop_after_target,
-        workspace_action,
+        PaneKindTag, PreviewKind, ToolDockAnimationState, WorkspaceAction, insertion_after_last,
+        next_numbered_title, persisted_layout_without_preview_tabs, reusable_preview_tab_id,
+        tab_drop_after_target, workspace_action,
     };
+    use cob_layout::{Layout, SplitDirection, TabLayout};
 
     #[test]
     fn closing_keeps_the_dock_mounted_until_the_transition_finishes() {
@@ -468,40 +466,40 @@ where
         .on_click(move |_, window, cx| action(window, cx))
 }
 
-pub(crate) mod collaboration;
 mod chat;
-mod review;
-pub(crate) mod repository;
+mod close_guard;
+pub(crate) mod collaboration;
+mod command_palette;
+mod commands;
 mod control;
+mod file_actions;
+mod files;
+mod git;
+mod host;
+mod layouts;
+mod overlays;
+mod palette_path;
+mod panes;
+mod previews;
+mod prompt;
+mod recent;
+pub(crate) mod repository;
+mod review;
+mod search;
+mod server_actions;
+mod session;
+mod session_tree;
 mod settings;
 mod shortcuts;
-mod commands;
 mod sidebar;
-mod tabs;
-mod command_palette;
-mod overlays;
-mod prompt;
-mod close_guard;
-mod host;
-mod ssh_form;
-mod recent;
-mod workspace;
-mod session;
-mod workspace_events;
-mod search;
-mod git;
-mod files;
-mod file_actions;
-mod previews;
-mod panes;
-mod layouts;
-mod palette_path;
-mod session_tree;
-mod server_actions;
-mod theme_picker;
-mod workspace_picker;
 #[cfg(test)]
 mod ssh_acceptance;
+mod ssh_form;
+mod tabs;
+mod theme_picker;
+mod workspace;
+mod workspace_events;
+mod workspace_picker;
 
 pub struct DeckApp {
     collaboration: collaboration::Collaboration,
@@ -531,10 +529,10 @@ pub struct DeckApp {
     collapsed_hosts: HashSet<String>,
     /// Last connection failure of the active host, for the host row's tooltip.
     active_host_error: Option<String>,
-    /// Bumped on every host switch. An async result that would mutate the
-    /// flat per-host state compares it and drops itself.
     #[cfg(test)]
     transport_fixture_home: Option<String>,
+    /// Invalidates asynchronous work on each host switch, even when two
+    /// hosts have the same workspace path.
     host_generation: u64,
     root_focus: FocusHandle,
     tool_panels: Vec<Entity<ToolPanel>>,
@@ -786,9 +784,7 @@ impl DeckApp {
     }
 
     fn current_server_backend(&self) -> Option<ServerFs> {
-        self.current_space()
-            .and_then(Space::backend)
-            .cloned()
+        self.current_space().and_then(Space::backend).cloned()
     }
 
     // -- preferences -----------------------------------------------------
@@ -860,7 +856,8 @@ impl DeckApp {
             motion: StatusMotion::Steady,
             diameter: STATUS_MARK_DIAMETER,
         };
-        let workspace_ids: HashSet<String> = self.host
+        let workspace_ids: HashSet<String> = self
+            .host
             .workspaces
             .workspaces()
             .iter()
@@ -874,7 +871,8 @@ impl DeckApp {
                 .or_insert_with(|| cx.new(|cx| StatusMarkView::new(spec, false, cx)));
         }
 
-        let tab_ids: HashSet<String> = self.host
+        let tab_ids: HashSet<String> = self
+            .host
             .spaces
             .values()
             .flat_map(|space| {
@@ -884,10 +882,7 @@ impl DeckApp {
                     .iter()
                     .filter(|tab| {
                         tab.leaves().into_iter().any(|pane_id| {
-                            space
-                                .panes
-                                .get(pane_id)
-                                .is_some_and(PaneItem::is_session)
+                            space.panes.get(pane_id).is_some_and(PaneItem::is_session)
                         })
                     })
                     .map(|tab| tab.id.clone())
@@ -900,7 +895,8 @@ impl DeckApp {
                 .or_insert_with(|| cx.new(|cx| StatusMarkView::new(spec, false, cx)));
         }
 
-        let session_ids: HashSet<String> = self.host
+        let session_ids: HashSet<String> = self
+            .host
             .spaces
             .values()
             .flat_map(|space| {
@@ -1212,7 +1208,8 @@ impl Render for DeckApp {
         let sidebar_entity = cx.entity();
         let dock_entity = cx.entity();
         let palette_overlay = self
-            .palette.command
+            .palette
+            .command
             .as_ref()
             .map(|_| self.palette_inline_overlay(window, cx));
 
@@ -1301,7 +1298,8 @@ impl DeckApp {
         let prefs = cx.global::<Prefs>();
         let width = window.viewport_size().width.as_f32();
         let compact = width < 1120.0 || prefs.ui_font_size > 17.0;
-        let current = self.host
+        let current = self
+            .host
             .workspaces
             .get(&self.host.active_ws)
             .map(|workspace| workspace.root_display())
@@ -1688,7 +1686,14 @@ impl DeckApp {
                             .w_full()
                             .selected_index(usize::from(self.tool_tab == ToolKind::Git))
                             .on_click(cx.listener(|this, index: &usize, _window, cx| {
-                                this.set_tool_tab(if *index == 0 { ToolKind::Files } else { ToolKind::Git }, cx);
+                                this.set_tool_tab(
+                                    if *index == 0 {
+                                        ToolKind::Files
+                                    } else {
+                                        ToolKind::Git
+                                    },
+                                    cx,
+                                );
                             }))
                             .children(tool_tabs),
                     ),
@@ -1813,7 +1818,6 @@ impl DeckApp {
             self.tool_panels.push(panel);
         }
     }
-
 }
 
 /// The workspace opened when no saved state exists: the user's home directory

@@ -1,4 +1,15 @@
-use super::*;
+use super::{DeckApp, Intent, Section};
+use crate::backend::RepoCommand;
+use crate::i18n::tr;
+use cob_server_protocol::{GitAction, GitIntegrationAction, GitRepository};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _, h_flex,
+    v_flex,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 
 struct Manager {
     owner: WeakEntity<DeckApp>,

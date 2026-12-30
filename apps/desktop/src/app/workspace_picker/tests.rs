@@ -1,11 +1,13 @@
 use super::{
-    DeckApp, HashMap, HostConnection, HostIdentity, HostSlot, HostState, Space,
+    DeckApp, HostConnection, HostIdentity, HostSlot, HostState,
     collect_recent, recent_entry_input,
 };
 use crate::layout_store::LayoutStore;
 use crate::last_session;
 use cob_connections::RecentStore;
 use cob_workspace::WorkspaceSet;
+use std::collections::HashMap;
+use super::super::Space;
 use gpui_kit::TestAppContext;
 
 #[test]

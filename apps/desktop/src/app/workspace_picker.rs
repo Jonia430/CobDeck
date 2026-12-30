@@ -1,6 +1,32 @@
 //! A host selection is provisional. Only a validated workspace (or a
 //! workspace already open on that host) changes the window's active host.
-use super::*;
+use super::host::{HostConnection, HostSlot, HostState};
+use super::overlays::Overlay;
+use super::{DeckApp, menu_action};
+use crate::i18n::{tr, tr_args};
+use crate::last_session::{HostIdentity, HostRef};
+use crate::prefs;
+use crate::prefs::Prefs;
+use crate::remote::{RemoteWindow, expand_remote_tilde};
+use cob_connections::RecentEntry;
+use cob_server_client::Client;
+use cob_workspace::Workspace;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+    h_flex, v_flex,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 use super::recent::{
     load_recent_store, load_recent_workspaces_for_scope, recent_entry_input,
     recent_entry_matches_scope, recent_workspaces_path,

@@ -1,6 +1,14 @@
 //! One upload action. Try a service-only update first. Confirm only if the
 //! fallback would interrupt live tasks on this specific Session Host.
-use super::*;
+use super::{DeckApp, SearchTrigger};
+use crate::i18n::{tr, tr_args};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 use crate::remote_server::{HardUpdate, UpdateResult};
 
 impl DeckApp {
