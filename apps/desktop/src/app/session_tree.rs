@@ -1,8 +1,21 @@
 //! One ordered command stream per active host. A workspace layout is never
 //! restored from the desktop cache before the server snapshot arrives.
-use super::*;
+use super::{DeckApp, PaneItem, RemoteBackendError, Space, pending_remote_terminals};
+use crate::i18n::tr_args;
+use crate::layout_store::WorkspaceLayout;
+use crate::prefs::{self, Prefs};
+use crate::server_backend::ServerFs;
+use cob_server_client::Client;
 use cob_server_protocol::{SessionSnapshot, TOPIC_TREE_CHANGED, TreeUpdate, WorkspaceSnapshot};
+use cob_workspace::{Workspace, WorkspaceSet};
+use gpui_kit::component::{WindowExt as _, notification::Notification};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 // Optimistically queued saves depend on the previous save succeeding.
 // Otherwise the next expected revision could match another client's edit.
@@ -21,10 +34,11 @@ impl SaveChain {
 enum Command {
     Save(TreeUpdate, SaveChain),
     Refresh,
-    Open { id: String, root: String },
-    Detach(String),
-    Delete(String),
-    Rename(String, String),
+    // An open resolves a root. Its UI ID only correlates the failure reply.
+    Open { ui_id: String, root: String },
+    Detach { server_id: String },
+    Delete { server_id: String },
+    Rename { server_id: String, name: String },
     Retention(u32),
     Finish(async_channel::Sender<()>),
 }
@@ -33,7 +47,7 @@ enum TreeEvent {
     Snapshot(SessionSnapshot, bool),
     Failed(String),
     Disconnected,
-    OpenFailed { id: String, error: String },
+    OpenFailed { ui_id: String, error: String },
 }
 
 pub(super) struct Tree {
@@ -46,7 +60,9 @@ pub(super) struct Tree {
     explicit: bool,
     /// Snapshots are complete. While hidden, retain just the newest one.
     background: Option<(SessionSnapshot, bool)>,
-    rows: HashMap<String, WorkspaceSnapshot>,
+    /// UI workspace IDs are local to this host. Only the snapshot's own
+    /// workspace ID can be sent back to Server for a mutation.
+    rows_by_ui_id: HashMap<String, WorkspaceSnapshot>,
     days: u32,
     chains: HashMap<String, SaveChain>,
     deferred: HashSet<String>,
@@ -65,12 +81,12 @@ impl Tree {
         Some(rx)
     }
 
-    pub(super) fn deferred(&self, id: &str) -> bool {
-        self.deferred.contains(id)
+    pub(super) fn deferred(&self, ui_id: &str) -> bool {
+        self.deferred.contains(ui_id)
     }
 
-    pub(super) fn awaiting(&self, id: &str) -> bool {
-        self.initializing || self.pending.as_deref() == Some(id)
+    pub(super) fn awaiting(&self, ui_id: &str) -> bool {
+        self.initializing || self.pending.as_deref() == Some(ui_id)
     }
 
     pub(super) fn retention(&mut self, days: u32) {
@@ -79,11 +95,11 @@ impl Tree {
             let _ = self.tx.try_send(Command::Retention(days));
         }
     }
-    pub(super) fn save(&mut self, id: &str, layout: &WorkspaceLayout) {
-        let Some(row) = self.rows.get_mut(id) else {
+    pub(super) fn save(&mut self, ui_id: &str, layout: &WorkspaceLayout) {
+        let Some(row) = self.rows_by_ui_id.get_mut(ui_id) else {
             return;
         };
-        if self.deferred.contains(id) || !row.attached || row.layout.as_ref() == Some(layout) {
+        if self.deferred.contains(ui_id) || !row.attached || row.layout.as_ref() == Some(layout) {
             return;
         }
         let update = TreeUpdate {
@@ -91,7 +107,7 @@ impl Tree {
             expected_revision: row.revision,
             layout: layout.clone(),
         };
-        let chain = self.chains.entry(id.to_owned()).or_default();
+        let chain = self.chains.entry(ui_id.to_owned()).or_default();
         if !chain.is_invalid()
             && self
                 .tx
@@ -102,24 +118,29 @@ impl Tree {
             row.revision += 1;
         }
     }
-    pub(super) fn rename(&mut self, id: &str, name: String) {
-        if let Some(row) = self.rows.get(id) {
-            let _ = self.tx.try_send(Command::Rename(row.id.clone(), name));
+    pub(super) fn rename(&mut self, ui_id: &str, name: String) {
+        if let Some(row) = self.rows_by_ui_id.get(ui_id) {
+            let _ = self.tx.try_send(Command::Rename {
+                server_id: row.id.clone(),
+                name,
+            });
         }
     }
-    pub(super) fn delete(&mut self, id: &str) {
-        if let Some(row) = self.rows.remove(id) {
-            self.deferred.remove(id);
-            self.chains.remove(id);
-            let _ = self.tx.try_send(Command::Delete(row.id));
+    pub(super) fn delete(&mut self, ui_id: &str) {
+        if let Some(row) = self.rows_by_ui_id.remove(ui_id) {
+            self.deferred.remove(ui_id);
+            self.chains.remove(ui_id);
+            let _ = self.tx.try_send(Command::Delete { server_id: row.id });
         }
     }
 
-    pub(super) fn detach(&mut self, id: &str) {
-        if let Some(row) = self.rows.get_mut(id) {
+    pub(super) fn detach(&mut self, ui_id: &str) {
+        if let Some(row) = self.rows_by_ui_id.get_mut(ui_id) {
             row.attached = false;
             row.layout = None;
-            let _ = self.tx.try_send(Command::Detach(row.id.clone()));
+            let _ = self.tx.try_send(Command::Detach {
+                server_id: row.id.clone(),
+            });
         }
     }
 }
@@ -159,11 +180,11 @@ async fn drive(
                             e.to_string()
                         })
                     }
-                    Command::Rename(id,name)=>client.rename_tree_workspace(id,name).await.map(|_|()).map_err(|e|e.to_string()),
-                    Command::Delete(id)=>client.delete_workspace(id).await.map(|_|()).map_err(|e|e.to_string()),
-                    Command::Detach(id)=>client.detach_workspace(id).await.map(|_|()).map_err(|e|e.to_string()),
+                    Command::Rename { server_id, name } => client.rename_tree_workspace(server_id, name).await.map(|_|()).map_err(|e|e.to_string()),
+                    Command::Delete { server_id } => client.delete_workspace(server_id).await.map(|_|()).map_err(|e|e.to_string()),
+                    Command::Detach { server_id } => client.detach_workspace(server_id).await.map(|_|()).map_err(|e|e.to_string()),
                     Command::Retention(days)=>client.set_tree_retention(days).await.map(|_|()).map_err(|e|e.to_string()),
-                    Command::Open { id, root } => {
+                    Command::Open { ui_id, root } => {
                         match ServerFs::open(client.clone(), &root).await {
                             Ok(_) => {
                                 // Idempotent open need not generate a change event.
@@ -172,7 +193,7 @@ async fn drive(
                                 if out.send(TreeEvent::Snapshot(fresh, false)).await.is_err() {break}
                             }
                             Err(error) => {
-                                let _ = out.send(TreeEvent::OpenFailed { id, error: error.to_string() }).await;
+                                let _ = out.send(TreeEvent::OpenFailed { ui_id, error: error.to_string() }).await;
                             }
                         }
                         continue;
@@ -197,6 +218,28 @@ async fn drive(
     Ok(())
 }
 
+/// Resolve a server snapshot within one host without projecting detached
+/// rows that have never been opened in this UI.
+fn project_workspace_id(
+    workspaces: &mut WorkspaceSet,
+    row: &WorkspaceSnapshot,
+    local: bool,
+) -> Option<String> {
+    let existing = if local {
+        workspaces.find_projected_local(Path::new(&row.root))
+    } else {
+        workspaces.find_remote(&row.root)
+    };
+    match existing {
+        Some(workspace) => Some(workspace.id.clone()),
+        None if !row.attached => None,
+        None if local => Some(workspaces.project_local(row.root.clone().into()).id),
+        None => workspaces
+            .add_remote(row.root.clone())
+            .ok()
+            .map(|workspace| workspace.id),
+    }
+}
 fn has_unrestorable_panes(space: &Space, cx: &App) -> bool {
     space
         .panes
@@ -293,7 +336,9 @@ impl DeckApp {
     }
 
     pub(super) fn resume_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tree) = &mut self.host.tree else { return };
+        let Some(tree) = &mut self.host.tree else {
+            return;
+        };
         if let Some((snapshot, force)) = tree.background.take() {
             let initial = tree.initializing;
             self.project_tree(snapshot, initial, force, window, cx);
@@ -309,7 +354,8 @@ impl DeckApp {
         // A Server becoming available must not replay its layout over shells
         // the user opened after a deployment failure. Adopt its tree once the
         // temporary SSH panes have been closed.
-        if self.host
+        if self
+            .host
             .tree
             .as_ref()
             .is_none_or(|tree| tree.client.is_closed())
@@ -330,12 +376,14 @@ impl DeckApp {
             }
             return false;
         };
-        if let Some(tree) = self.host
+        if let Some(tree) = self
+            .host
             .tree
             .as_mut()
             .filter(|t| Arc::ptr_eq(&client, &t.client))
         {
-            if tree.rows.get(id).is_some_and(|w| w.attached) || tree.deferred.contains(id) {
+            if tree.rows_by_ui_id.get(id).is_some_and(|w| w.attached) || tree.deferred.contains(id)
+            {
                 return false;
             }
             if tree.awaiting(id) {
@@ -345,7 +393,7 @@ impl DeckApp {
             if let Some(root) = self.host.workspaces.get(id).map(Workspace::root_display) {
                 tree.pending = Some(id.to_owned());
                 let _ = tree.tx.try_send(Command::Open {
-                    id: id.to_owned(),
+                    ui_id: id.to_owned(),
                     root: root.to_owned(),
                 });
             }
@@ -361,7 +409,7 @@ impl DeckApp {
             pending: Some(id.to_owned()),
             explicit: false,
             background: None,
-            rows: HashMap::new(),
+            rows_by_ui_id: HashMap::new(),
             days: 0,
             chains: HashMap::new(),
             deferred: HashSet::new(),
@@ -416,7 +464,8 @@ impl DeckApp {
                             }
                             return true;
                         }
-                        if !app.host
+                        if !app
+                            .host
                             .tree
                             .as_ref()
                             .is_some_and(|t| Arc::ptr_eq(&t.client, &client))
@@ -436,7 +485,7 @@ impl DeckApp {
                                 app.project_tree(snapshot, initial, force, window, cx);
                                 initial = false;
                             }
-                            TreeEvent::OpenFailed { id, error } => {
+                            TreeEvent::OpenFailed { ui_id: id, error } => {
                                 if let Some(tree) = app.host.tree.as_mut()
                                     && tree.pending.as_deref() == Some(&id)
                                 {
@@ -505,21 +554,10 @@ impl DeckApp {
             tree.days = local;
         }
         for row in snapshot.workspaces {
-            let existing = if tree.client.is_local() {
-                self.host.workspaces.find_projected_local(Path::new(&row.root))
-            } else {
-                self.host.workspaces.find_remote(&row.root)
-            };
-            let id = match existing {
-                Some(ws) => ws.id.clone(),
-                None if !row.attached => continue,
-                None if tree.client.is_local() => {
-                    self.host.workspaces.project_local(row.root.clone().into()).id
-                }
-                None => match self.host.workspaces.add_remote(row.root.clone()) {
-                    Ok(ws) => ws.id,
-                    Err(_) => continue,
-                },
+            let Some(id) =
+                project_workspace_id(&mut self.host.workspaces, &row, tree.client.is_local())
+            else {
+                continue;
             };
             self.host.workspaces.rename(&id, row.name.clone());
             if row.attached && first.is_none() && !self.host.hidden_workspaces.contains(&id) {
@@ -531,7 +569,7 @@ impl DeckApp {
             if rejected {
                 tree.chains.remove(&id);
             }
-            if let Some(old) = tree.rows.get(&id) {
+            if let Some(old) = tree.rows_by_ui_id.get(&id) {
                 if !rejected && !tree.deferred.contains(&id) && old.revision > row.revision {
                     continue;
                 }
@@ -540,7 +578,7 @@ impl DeckApp {
                     && old.layout == row.layout
                 {
                     tree.deferred.remove(&id);
-                    tree.rows.insert(id, row);
+                    tree.rows_by_ui_id.insert(id, row);
                     continue;
                 }
             }
@@ -555,10 +593,11 @@ impl DeckApp {
                     })
                 })
             {
-                tree.rows.insert(id, row);
+                tree.rows_by_ui_id.insert(id, row);
                 continue;
             }
-            if self.host
+            if self
+                .host
                 .spaces
                 .get(&id)
                 .is_some_and(|s| has_unrestorable_panes(s, cx))
@@ -587,7 +626,8 @@ impl DeckApp {
                                 }) else {
                                     return false;
                                 };
-                                if app.host
+                                if app
+                                    .host
                                     .spaces
                                     .get(&id)
                                     .is_some_and(|s| has_unrestorable_panes(s, cx))
@@ -616,7 +656,7 @@ impl DeckApp {
                             }
                         }
                     }
-                    tree.rows.insert(workspace_key, row);
+                    tree.rows_by_ui_id.insert(workspace_key, row);
                 }
                 continue;
             }
@@ -627,16 +667,19 @@ impl DeckApp {
             self.host.server_sessions.remove_workspace(&id);
             self.host.layouts.workspaces.remove(&id);
             if let Some(layout) = &row.layout {
-                self.host.layouts.workspaces.insert(id.clone(), layout.clone());
+                self.host
+                    .layouts
+                    .workspaces
+                    .insert(id.clone(), layout.clone());
             }
             refresh |= previous == id;
-            tree.rows.insert(id, row);
+            tree.rows_by_ui_id.insert(id, row);
         }
         let mut target = tree.pending.take();
         if !initial
             && target
                 .as_ref()
-                .is_some_and(|id| !tree.rows.get(id).is_some_and(|row| row.attached))
+                .is_some_and(|id| !tree.rows_by_ui_id.get(id).is_some_and(|row| row.attached))
         {
             tree.pending = target.take();
         }
@@ -645,12 +688,16 @@ impl DeckApp {
             && !empty
             && !target
                 .as_ref()
-                .is_some_and(|id| tree.rows.get(id).is_some_and(|w| w.attached))
+                .is_some_and(|id| tree.rows_by_ui_id.get(id).is_some_and(|w| w.attached))
         {
             target = first.clone();
         }
         if target.is_none() && refresh {
-            target = if tree.rows.get(&previous).is_some_and(|w| w.attached) {
+            target = if tree
+                .rows_by_ui_id
+                .get(&previous)
+                .is_some_and(|w| w.attached)
+            {
                 Some(previous.clone())
             } else {
                 first
@@ -675,7 +722,38 @@ impl DeckApp {
 
 #[cfg(test)]
 mod tests {
-    use super::SaveChain;
+    use super::{SaveChain, WorkspaceSet, WorkspaceSnapshot, project_workspace_id};
+
+    #[test]
+    fn equal_paths_on_distinct_hosts_resolve_within_each_ui_workspace_set() {
+        let mut first = WorkspaceSet::default();
+        let mut second = WorkspaceSet::default();
+        let mut row = WorkspaceSnapshot {
+            id: "server-a".into(),
+            root: "/srv/project".into(),
+            name: "project".into(),
+            attached: true,
+            last_active_at: 0,
+            revision: 1,
+            layout: None,
+        };
+        let id = project_workspace_id(&mut first, &row, false).unwrap();
+        assert_eq!(first.find_remote(&row.root).unwrap().id, id);
+        row.id = "server-b".into();
+        row.attached = false;
+        assert!(project_workspace_id(&mut second, &row, false).is_none());
+        assert!(second.is_empty());
+        row.attached = true;
+        let other = project_workspace_id(&mut second, &row, false).unwrap();
+        second.rename(&other, "other host");
+        assert_ne!(
+            first.get(&id).unwrap().name,
+            second.get(&other).unwrap().name
+        );
+        // A new server snapshot can have a different ID for the same UI root.
+        row.id = "server-a-after-restart".into();
+        assert_eq!(project_workspace_id(&mut first, &row, false), Some(id));
+    }
 
     #[test]
     fn failed_save_invalidates_only_its_queued_successors() {
