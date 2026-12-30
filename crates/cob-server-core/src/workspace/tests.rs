@@ -1,15 +1,25 @@
-use cob_server_protocol::{
-    DownloadEventState, DownloadProgressEvent, OperationResult, TOPIC_FILES_DOWNLOAD_PROGRESS,
-    TOPIC_FILES_UPLOAD_PROGRESS, UploadEventState, UploadProgressEvent,
-};
 use super::*;
+use crate::search::CancelSignal;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use cob_server_protocol::{FilesChangedPayload, GitChangedPayload, TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED};
 use cob_agent::resolve_registry;
 use cob_server_protocol::{
-    AgentDiscoveryResult, AgentHealthDto, HostInfoResult, HostListDirsResult,
+    AgentDiscoveryResult, AgentHealthDto, DownloadEventState, DownloadProgressEvent,
+    FilesChangedPayload, GitChangedPayload, HostDirResult, HostInfoResult, HostListDirsResult,
+    METHOD_AGENT_DISCOVER, METHOD_FILES_DELETE, METHOD_FILES_DOWNLOAD_BEGIN,
+    METHOD_FILES_DOWNLOAD_CANCEL, METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH,
+    METHOD_FILES_DOWNLOAD_STATUS, METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_RENAME,
+    METHOD_FILES_RESTORE_TRASH, METHOD_FILES_SEARCH, METHOD_FILES_UPLOAD_BEGIN,
+    METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK, METHOD_FILES_UPLOAD_FINISH,
+    METHOD_FILES_UPLOAD_STATUS, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE,
+    METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES,
+    METHOD_GIT_CHERRY_PICK, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_MERGE,
+    METHOD_GIT_PUSH, METHOD_GIT_REBASE, METHOD_GIT_SHOW, METHOD_GIT_STAGE, METHOD_GIT_STATUS,
+    METHOD_HOST_CANONICAL_DIR, METHOD_HOST_INFO, METHOD_HOST_LIST_DIRS, METHOD_TREE_DETACH,
+    METHOD_TREE_UPDATE, METHOD_WORKSPACE_LIST, OperationResult, TOPIC_FILES_CHANGED,
+    TOPIC_FILES_DOWNLOAD_PROGRESS, TOPIC_FILES_UPLOAD_PROGRESS, TOPIC_GIT_CHANGED,
+    UploadEventState, UploadProgressEvent,
 };
 
 fn wait_for_events(stream: &EventStream, timeout: Duration) -> Vec<CoreEvent> {
