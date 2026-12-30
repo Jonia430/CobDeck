@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use cob_agent::{AgentDefinition, normalize_list};
 use serde::{Deserialize, Serialize};
@@ -963,18 +962,23 @@ impl AppSettings {
     }
 
     pub fn load_or_default(path: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(path) else {
+        let Ok(bytes) = fs::read(path) else {
             return Self::default();
         };
-        match serde_json::from_str::<Self>(&text) {
+        match serde_json::from_slice::<Self>(&bytes) {
             Ok(settings) => settings,
             Err(error) => {
-                let backup = path.with_file_name(format!("settings.json.broken-{}", now_secs()));
-                let _ = fs::rename(path, &backup);
-                log::warn!(
-                    "settings were invalid ({error}); moved to {}",
-                    backup.display()
-                );
+                let (line, column) = (error.line(), error.column());
+                match cob_persist::move_aside(path) {
+                    Ok(backup) => log::warn!(
+                        "invalid settings at {line}:{column}, moved to {}",
+                        backup.display()
+                    ),
+                    Err(error) => log::warn!(
+                        "invalid settings at {line}:{column}, cannot back up {}: {error}",
+                        path.display()
+                    ),
+                }
                 Self::default()
             }
         }
@@ -993,8 +997,8 @@ impl AppSettings {
     /// `None` means the file is missing or invalid; saving then must not treat
     /// the defaults as another window's settings.
     pub fn load_for_merge(path: &Path) -> Option<Self> {
-        let text = fs::read_to_string(path).ok()?;
-        serde_json::from_str::<Self>(&text).ok()
+        let bytes = fs::read(path).ok()?;
+        serde_json::from_slice::<Self>(&bytes).ok()
     }
 
     /// Keep fields another window changed while this window was open.
@@ -1090,13 +1094,6 @@ pub fn shortcut_is_default(action: &str, chord: &str) -> bool {
     DEFAULT_SHORTCUTS
         .get(action)
         .is_some_and(|default| default.eq_ignore_ascii_case(chord))
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1866,14 +1863,24 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         fs::write(&path, "{oops").unwrap();
+        assert!(AppSettings::load_for_merge(&path).is_none());
+        assert_eq!(fs::read(&path).unwrap(), b"{oops");
         let loaded = AppSettings::load_or_default(&path);
         assert_eq!(loaded.font_size, 14.0);
-        assert!(
-            dir.read_dir()
-                .unwrap()
-                .flatten()
-                .any(|entry| entry.file_name().to_string_lossy().contains("broken"))
-        );
+        fs::write(&path, [0xff, 0x00]).unwrap();
+        AppSettings::load_or_default(&path);
+        assert!(!path.exists());
+        let backups = dir
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry.file_name().to_string_lossy().starts_with("settings.json.broken-")
+            })
+            .map(|entry| fs::read(entry.path()).unwrap())
+            .collect::<Vec<_>>();
+        assert!(backups.iter().any(|bytes| bytes == b"{oops"));
+        assert!(backups.iter().any(|bytes| bytes == &[0xff, 0x00]));
         let _ = fs::remove_dir_all(dir);
     }
 }
