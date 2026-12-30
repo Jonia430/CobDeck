@@ -823,13 +823,13 @@ fn side_by_side_diff_shows_two_aligned_hunks() {
     assert_eq!(modified[0].new_line, Some(2));
 
     let first = &diff.hunks[0];
-    assert_eq!(first.old_start, 0);
-    assert_eq!(first.new_start, 0);
-    assert_eq!(first.old_len, 5);
-    assert_eq!(first.new_len, 5);
+    assert_eq!(first.old_start(), 0);
+    assert_eq!(first.new_start(), 0);
+    assert_eq!(first.old_len(), 5);
+    assert_eq!(first.new_len(), 5);
     let second = &diff.hunks[1];
-    assert_eq!(second.old_start, 14);
-    assert_eq!(second.new_start, 14);
+    assert_eq!(second.old_start(), 14);
+    assert_eq!(second.new_start(), 14);
     let _ = std::fs::remove_dir_all(dir);
 }
 

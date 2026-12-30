@@ -1,11 +1,12 @@
 //! Read repository status, file sides, branch information, stashes and history.
 
+use super::diff::normalized_text;
 use super::{
     COMMAND_TIMEOUT, CommitDetail, FileDiff, GitBranch, GitCommit, GitDiff, GitError, GitErrorKind,
     GitHunk, GitOperation, GitRepo, GitStash, GitStatus, check_rel_bytes, decode_status_path,
-    decode_text, git_failure, os_path, parse_branches, parse_branches_detailed,
-    parse_commit_detail, parse_hunks, parse_log, parse_stash_list, parse_status_bytes_with_prefix,
-    pinned_command, wait_with_output_limit,
+    git_failure, os_path, parse_branches, parse_branches_detailed, parse_commit_detail,
+    parse_hunks, parse_log, parse_stash_list, parse_status_bytes_with_prefix, pinned_command,
+    wait_with_output_limit,
 };
 use cob_gitcmd::PathPlatform;
 use std::fs;
@@ -337,13 +338,7 @@ impl GitRepo {
     pub fn index_text(&self, path: &str) -> Result<Option<String>, GitError> {
         let raw_path = decode_status_path(path);
         match self.read_blob(None, &raw_path)? {
-            RawSide::Data(bytes) => Ok(decode_text(&bytes).map(|decoded| {
-                let mut text = decoded.lines.join("\n");
-                if decoded.ends_with_newline {
-                    text.push('\n');
-                }
-                text
-            })),
+            RawSide::Data(bytes) => Ok(normalized_text(&bytes)),
             RawSide::Missing => Ok(None),
         }
     }
