@@ -4,14 +4,15 @@
 //! [`Connection`] is transport-agnostic so the same state machine can later
 //! back a Unix-socket listener without changing message handling.
 
+mod jobs;
 mod runtime;
 pub mod state;
 pub mod transport;
 
+use jobs::{JobKind, PendingJobs};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,16 +25,14 @@ use cob_server_protocol::{
     AgentSnapshotParams, CAPABILITY_AGENT, CAPABILITY_CHAT, CAPABILITY_ECHO, CAPABILITY_EVENTS,
     CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH, CAPABILITY_HOST, CAPABILITY_SEARCH,
     CAPABILITY_SESSION, CAPABILITY_TERMINAL, CAPABILITY_WORKSPACE, ClientMessage,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, EventsLaggedPayload, HealthResult,
-    METHOD_AGENT_DISCOVER, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN,
-    METHOD_AGENT_SNAPSHOT, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_FIND,
-    METHOD_FILES_SEARCH, METHOD_GIT_BRANCHES, METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_SHOW,
-    METHOD_GIT_STATUS, METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, EventsLaggedPayload, HealthResult, METHOD_AGENT_LIST,
+    METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN, METHOD_AGENT_SNAPSHOT, METHOD_EVENTS_SUBSCRIBE,
+    METHOD_EVENTS_UNSUBSCRIBE, METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
     METHOD_SESSION_CREATE, METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_LIST,
     METHOD_SESSION_RESIZE, METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, OperationResult,
     PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerInfo, ServerMessage, SessionAckParams,
-    SessionAttachParams, SessionCloseParams, SessionLaunch, SessionDetachParams,
-    SessionInputParams, SessionResizeParams, SessionSetPaletteParams, SubscribeEventsParams,
+    SessionAttachParams, SessionCloseParams, SessionDetachParams, SessionInputParams,
+    SessionLaunch, SessionResizeParams, SessionSetPaletteParams, SubscribeEventsParams,
     SubscribeEventsResult, TOPIC_AGENT_CHANGED, TOPIC_EVENTS_LAGGED, TOPIC_TERMINAL_SNAPSHOT,
     TerminalSnapshotEnvelope, TerminalSnapshotParams, UnsubscribeEventsParams,
     UnsubscribeEventsResult, decode, echo_payload, write_message,
@@ -340,147 +339,6 @@ impl CancelRegistry {
     }
 }
 
-/// Kind of background work tracked by [`PendingJobs`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum JobKind {
-    GitWrite,
-    /// `files.search` or `files.find`: the worker cooperates through the
-    /// cancellation token and reports `ErrorCode::Cancelled` when stopped.
-    Search,
-    /// Read-only Git query: Core cooperates with cancellation. The connection
-    /// loop answers `Cancel` itself and discards the worker's late result.
-    GitQuery,
-    /// `agent.discover`: local agent probing runs off the connection loop, so
-    /// `Cancel` is answered like a read-only query and a late result is
-    /// discarded.
-    AgentDiscovery,
-}
-
-impl JobKind {
-    /// Whether a `Cancel` is answered immediately by the connection loop and
-    /// the worker's late result is discarded.
-    fn cancels_immediately(self) -> bool {
-        matches!(self, Self::GitQuery | Self::AgentDiscovery)
-    }
-}
-
-/// One request running on a worker thread. The response is written only by
-/// the connection loop, in the order tasks are observed as finished. Dropping
-/// the receiver lets the worker finish its current step and exit without
-/// panicking when the connection closes.
-struct PendingJob {
-    id: u64,
-    kind: JobKind,
-    receiver: Receiver<Result<serde_json::Value, ProtocolError>>,
-}
-
-/// Table of background jobs owned by one connection.
-#[derive(Default)]
-struct PendingJobs {
-    jobs: Vec<PendingJob>,
-}
-
-impl PendingJobs {
-    fn push(&mut self, job: PendingJob) {
-        self.jobs.push(job);
-    }
-
-    fn is_empty(&self) -> bool {
-        self.jobs.is_empty()
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.jobs.len()
-    }
-
-    /// Write responses for finished workers and keep still-running jobs.
-    fn drain_ready<W: Write>(
-        &mut self,
-        out: &mut W,
-    ) -> Result<(), cob_server_protocol::FrameError> {
-        let jobs = std::mem::take(&mut self.jobs);
-        for job in jobs {
-            match job.receiver.try_recv() {
-                Ok(Ok(value)) if job.kind == JobKind::GitQuery => {
-                    cob_server_protocol::write_git_result(out, job.id, value)?;
-                }
-                Ok(Ok(value)) => {
-                    write_message(out, &ServerMessage::response_ok(job.id, value))?;
-                }
-                Ok(Err(error)) => {
-                    write_message(out, &ServerMessage::response_err(job.id, error))?;
-                }
-                Err(TryRecvError::Empty) => {
-                    self.jobs.push(job);
-                }
-                Err(TryRecvError::Disconnected) => {
-                    write_message(
-                        out,
-                        &ServerMessage::response_err(
-                            job.id,
-                            ProtocolError::new(
-                                ErrorCode::Internal,
-                                "background worker terminated without a response",
-                            ),
-                        ),
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Cancel one pending job. A pending read-only query (Git query or agent
-    /// discovery) is answered immediately with `cancelled` even during a blocking call.
-    /// the job and its cancellation entry are removed so
-    /// the worker's late result is dropped and never produces a second
-    /// response. Pending searches stay with their cooperatively cancelled
-    /// worker, and unknown or finished ids are a no-op returning `false`.
-    fn cancel<W: Write>(
-        &mut self,
-        id: u64,
-        cancel_registry: &CancelRegistry,
-        out: &mut W,
-    ) -> Result<bool, cob_server_protocol::FrameError> {
-        let Some(position) = self
-            .jobs
-            .iter()
-            .position(|job| job.id == id && job.kind.cancels_immediately())
-        else {
-            return Ok(false);
-        };
-        let job = self.jobs.remove(position);
-        cancel_registry.cancel(id);
-        cancel_registry.finish(id);
-        // Drop the receiver explicitly so a late worker send fails rather
-        // than queueing a result nobody will write.
-        drop(job.receiver);
-        write_message(
-            out,
-            &ServerMessage::response_err(
-                id,
-                ProtocolError::new(ErrorCode::Cancelled, "request cancelled"),
-            ),
-        )?;
-        Ok(true)
-    }
-}
-
-/// Whether `method` is a read-only Git query that runs on a worker thread.
-fn is_git_query(method: &str) -> bool {
-    matches!(
-        method,
-        METHOD_GIT_STATUS
-            | METHOD_GIT_DIFF
-            | METHOD_GIT_LOG
-            | METHOD_GIT_SHOW
-            | METHOD_GIT_BRANCHES
-            | cob_server_protocol::METHOD_GIT_REPOSITORY
-            | cob_server_protocol::METHOD_GIT_STASH_SHOW
-    )
-}
-
 /// How far one connection has consumed the pushes of one attached session.
 struct AttachedSession {
     session: u64,
@@ -734,7 +592,7 @@ impl Connection {
                 if method == cob_server_protocol::METHOD_UPGRADE_WHEN_IDLE
                     && self.config.capabilities.contains(&method)
                 {
-                    let ready = self.core.request_idle_upgrade() && self.pending.jobs.is_empty();
+                    let ready = self.core.request_idle_upgrade() && self.pending.is_empty();
                     self.cancel_registry.finish(id);
                     write_message(out, &ServerMessage::response_ok(id, ready.into()))?;
                     return Ok(if ready {
@@ -767,14 +625,6 @@ impl Connection {
                 // still be in a blocking call, so the loop writes `cancelled`
                 // now and drops the job; its late worker result is discarded.
                 // A queued write completes via its cancellation callback.
-                if self
-                    .pending
-                    .jobs
-                    .iter()
-                    .any(|job| job.id == id && job.kind == JobKind::GitWrite)
-                {
-                    self.cancel_registry.cancel(id);
-                }
                 self.pending.cancel(id, &self.cancel_registry, out)?;
                 // The request frame for this id (if any) preceded this message
                 // in stream order, so an entry with no active job belongs to
@@ -975,38 +825,6 @@ impl Connection {
             METHOD_AGENT_SNAPSHOT => Some(self.agent_snapshot(id, params)),
             METHOD_AGENT_RESPOND => Some(self.agent_respond(id, params)),
             METHOD_AGENT_SEEN => Some(self.agent_seen(id, params)),
-            other if other == METHOD_FILES_SEARCH || other == METHOD_FILES_FIND => {
-                self.spawn_search(id, other, params);
-                None
-            }
-            other if other == METHOD_AGENT_DISCOVER => {
-                self.spawn_agent_discovery(id, params);
-                None
-            }
-            other if is_git_query(other) => {
-                self.spawn_git_query(id, other, params);
-                None
-            }
-            other if Core::is_git_write(other) => {
-                let token = self.cancel_registry.register(id);
-                let registry = self.cancel_registry.clone();
-                let (tx, receiver) = mpsc::channel();
-                if let Err(error) =
-                    self.core
-                        .enqueue_git_write(other, params, token.0, move |result| {
-                            registry.finish(id);
-                            let _ = tx.send(result);
-                        })
-                {
-                    return Some(ServerMessage::response_err(id, error));
-                }
-                self.pending.push(PendingJob {
-                    id,
-                    kind: JobKind::GitWrite,
-                    receiver,
-                });
-                None
-            }
             cob_server_protocol::METHOD_TREE_ATTACH => Some(match self.core.call(method, params) {
                 Ok(value) => {
                     self.tree_revision = value["revision"].as_u64();
@@ -1014,77 +832,14 @@ impl Connection {
                 }
                 Err(error) => ServerMessage::response_err(id, error),
             }),
-            other => Some(match self.core.call(other, params) {
-                Ok(value) => ServerMessage::response_ok(id, value),
-                Err(error) => ServerMessage::response_err(id, error),
-            }),
+            other => match JobKind::for_method(other) {
+                Some(kind) => self.start_job(id, kind, other, params),
+                None => Some(match self.core.call(other, params) {
+                    Ok(value) => ServerMessage::response_ok(id, value),
+                    Err(error) => ServerMessage::response_err(id, error),
+                }),
+            },
         }
-    }
-
-    /// Run a cancellable search on its own worker thread. The connection
-    /// thread stays free to serve other requests, pings, and heartbeats.
-    fn spawn_search(&mut self, id: u64, method: &str, params: &serde_json::Value) {
-        let core = Arc::clone(&self.core);
-        let method = method.to_string();
-        let params = params.clone();
-        self.spawn_job(id, JobKind::Search, move |token| {
-            core.call_cancellable(&method, &params, Some(token.signal()))
-        });
-    }
-
-    /// Run `agent.discover` on its own worker thread so version probing never
-    /// blocks the connection loop or heartbeats. Like a read-only Git query, a
-    /// cancel that arrived before the worker started skips discovery; a cancel
-    /// while it runs is answered by the connection loop and the late result is
-    /// dropped.
-    fn spawn_agent_discovery(&mut self, id: u64, params: &serde_json::Value) {
-        let core = Arc::clone(&self.core);
-        let params = params.clone();
-        self.spawn_job(id, JobKind::AgentDiscovery, move |token| {
-            if token.is_cancelled() {
-                return Err(ProtocolError::new(
-                    ErrorCode::Cancelled,
-                    "request cancelled",
-                ));
-            }
-            core.call(METHOD_AGENT_DISCOVER, &params)
-        });
-    }
-
-    fn spawn_git_query(&mut self, id: u64, method: &str, params: &serde_json::Value) {
-        let core = Arc::clone(&self.core);
-        let method = method.to_string();
-        let params = params.clone();
-        self.spawn_job(id, JobKind::GitQuery, move |token| {
-            core.call_cancellable(&method, &params, Some(token.signal()))
-        });
-    }
-
-    /// Spawn one background worker. Registration happens before spawning so a
-    /// cancel already seen by the reader thread is observed as pre-cancelled.
-    /// The worker clears its registry entry when done; only the connection
-    /// loop writes responses. There is deliberately no cap on concurrent
-    /// workers; each is a plain OS thread that exits once its work completes.
-    fn spawn_job<F>(&mut self, id: u64, kind: JobKind, run: F)
-    where
-        F: FnOnce(Cancellation) -> Result<serde_json::Value, ProtocolError> + Send + 'static,
-    {
-        let token = self.cancel_registry.register(id);
-        let registry = self.cancel_registry.clone();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result = run(token.clone());
-            registry.finish_worker(id, &token);
-            // The connection may already be gone or have answered Cancelled
-            // itself; dropping the receiver is the normal way a job is
-            // abandoned on close or cancel.
-            let _ = tx.send(result);
-        });
-        self.pending.push(PendingJob {
-            id,
-            kind,
-            receiver: rx,
-        });
     }
 
     fn subscribe_events(&mut self, id: u64, params: &serde_json::Value) -> ServerMessage {

@@ -38,7 +38,7 @@ impl Connection {
                 }
             }
             (RuntimeRole::Service, METHOD_SERVICE_STOP) => {
-                let ready = self.pending.jobs.is_empty() && self.core.stop_service();
+                let ready = self.pending.is_empty() && self.core.stop_service();
                 if ready {
                     progress = Progress::Close;
                 }
