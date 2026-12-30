@@ -7,6 +7,7 @@
 //! `COBDECK_V1_STATE_DIR` remains a compatibility alias.
 
 mod change;
+mod storage;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -631,38 +632,7 @@ impl Global for Prefs {}
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self {
-            theme: crate::theme::DEFAULT_THEME_ID.into(),
-            corner_radius: default_corner_radius(),
-            terminal_font_size: default_terminal_font_size(),
-            terminal_font_family: String::new(),
-            ui_font_family: String::new(),
-            ui_font_size: default_ui_font_size(),
-            code_font_size: default_code_font_size(),
-            diff_mode: DiffViewMode::Split,
-            auto_save: AutoSaveMode::AfterDelay,
-            preview_tabs: true,
-            cursor_navigation: true,
-            terminal_selection: TerminalSelectionAction::CopyAndKeep,
-            terminal_right_click: TerminalRightClickAction::CopyOrPaste,
-            terminal_middle_click: TerminalMiddleClickAction::None,
-            default_terminal_line_timestamps: false,
-            terminal_title_buttons: default_terminal_title_buttons(),
-            shortcuts: default_shortcuts(),
-            status_motion: StatusMotionMode::System,
-            agent_notifications: true,
-            default_chat_agent: String::new(),
-            remember_ssh_sessions: true,
-            recent_current_host_only: false,
-            show_hidden_files: true,
-            language: default_language(),
-            sidebar_workspaces_ratio: default_sidebar_workspaces_ratio(),
-            update_source: UpdateSource::default(),
-            auto_check_updates: true,
-            window_width: None,
-            window_height: None,
-            workspace_session_idle_days: default_workspace_session_idle_days(),
-        }
+        PersistedPrefs::default().into()
     }
 }
 
@@ -962,59 +932,6 @@ fn migrate_persisted_defaults(persisted: &mut PersistedPrefs) {
     persisted.defaults_version = PREFERENCES_DEFAULTS_VERSION;
 }
 
-fn load() -> Prefs {
-    let path = prefs_path();
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Prefs::default();
-    };
-    let Ok(mut persisted) = serde_json::from_slice::<PersistedPrefs>(&bytes) else {
-        log::warn!("1.0 prefs: ignoring unreadable {}", path.display());
-        return Prefs::default();
-    };
-    migrate_persisted_defaults(&mut persisted);
-    let terminal_selection =
-        migrate_terminal_selection(persisted.terminal_selection, persisted.copy_on_select);
-    let mut prefs = Prefs {
-        theme: crate::theme::normalize_id(&persisted.theme).into(),
-        corner_radius: persisted.corner_radius,
-        terminal_font_size: persisted.terminal_font_size,
-        terminal_font_family: persisted.terminal_font_family,
-        ui_font_family: persisted.ui_font_family,
-        ui_font_size: persisted.ui_font_size,
-        code_font_size: persisted.code_font_size,
-        diff_mode: persisted.diff_mode,
-        auto_save: persisted.auto_save,
-        preview_tabs: persisted.preview_tabs,
-        cursor_navigation: persisted.cursor_navigation,
-        terminal_selection,
-        terminal_right_click: persisted.terminal_right_click,
-        terminal_middle_click: persisted.terminal_middle_click,
-        default_terminal_line_timestamps: persisted.default_terminal_line_timestamps,
-        terminal_title_buttons: normalize_terminal_title_buttons(persisted.terminal_title_buttons),
-        shortcuts: persisted.shortcuts,
-        status_motion: persisted.status_motion,
-        agent_notifications: persisted.agent_notifications,
-        default_chat_agent: persisted.default_chat_agent,
-        remember_ssh_sessions: persisted.remember_ssh_sessions,
-        recent_current_host_only: persisted.recent_current_host_only,
-        show_hidden_files: persisted.show_hidden_files,
-        language: persisted.language,
-        sidebar_workspaces_ratio: persisted.sidebar_workspaces_ratio,
-        update_source: persisted.update_source,
-        auto_check_updates: persisted.auto_check_updates,
-        window_width: persisted
-            .window_width
-            .filter(|size| size.is_finite() && *size > 0.0),
-        window_height: persisted
-            .window_height
-            .filter(|size| size.is_finite() && *size > 0.0),
-        workspace_session_idle_days: persisted.workspace_session_idle_days,
-    };
-    prefs.normalize_values();
-    normalize_shortcuts(&mut prefs.shortcuts);
-    prefs
-}
-
 fn migrate_terminal_selection(
     current: Option<TerminalSelectionAction>,
     legacy_copy_on_select: Option<bool>,
@@ -1026,52 +943,9 @@ fn migrate_terminal_selection(
     })
 }
 
-fn save(prefs: &Prefs) {
-    let persisted = PersistedPrefs {
-        defaults_version: PREFERENCES_DEFAULTS_VERSION,
-        theme: prefs.theme.to_string(),
-        corner_radius: prefs.corner_radius,
-        terminal_font_size: prefs.terminal_font_size,
-        terminal_font_family: prefs.terminal_font_family.clone(),
-        ui_font_family: prefs.ui_font_family.clone(),
-        ui_font_size: prefs.ui_font_size,
-        code_font_size: prefs.code_font_size,
-        diff_mode: prefs.diff_mode,
-        auto_save: prefs.auto_save,
-        preview_tabs: prefs.preview_tabs,
-        cursor_navigation: prefs.cursor_navigation,
-        copy_on_select: None,
-        terminal_selection: Some(prefs.terminal_selection),
-        terminal_right_click: prefs.terminal_right_click,
-        terminal_middle_click: prefs.terminal_middle_click,
-        default_terminal_line_timestamps: prefs.default_terminal_line_timestamps,
-        terminal_title_buttons: prefs.terminal_title_buttons.clone(),
-        shortcuts: prefs.shortcuts.clone(),
-        status_motion: prefs.status_motion,
-        agent_notifications: prefs.agent_notifications,
-        default_chat_agent: prefs.default_chat_agent.clone(),
-        remember_ssh_sessions: prefs.remember_ssh_sessions,
-        recent_current_host_only: prefs.recent_current_host_only,
-        show_hidden_files: prefs.show_hidden_files,
-        language: prefs.language.clone(),
-        sidebar_workspaces_ratio: prefs.sidebar_workspaces_ratio,
-        update_source: prefs.update_source,
-        auto_check_updates: prefs.auto_check_updates,
-        window_width: prefs.window_width,
-        window_height: prefs.window_height,
-        workspace_session_idle_days: prefs.workspace_session_idle_days,
-    };
-    let Ok(bytes) = serde_json::to_vec_pretty(&persisted) else {
-        return;
-    };
-    if let Err(error) = cob_persist::write_atomic(&prefs_path(), &bytes) {
-        log::warn!("1.0 prefs: write failed: {error}");
-    }
-}
-
 /// Load the prefs, install them as the global and apply the gpui-kit theme.
 pub fn install(cx: &mut App) {
-    let prefs = load();
+    let prefs = storage::load(&prefs_path());
     crate::i18n::set_language(&prefs.language);
     apply_theme(&prefs, cx);
     cx.set_global(prefs);
@@ -1084,7 +958,9 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Prefs)) {
     let Some(update) = change::Update::prepare(cx.global::<Prefs>(), change) else {
         return;
     };
-    save(&update.next);
+    if let Err(error) = storage::save(&prefs_path(), &update.next) {
+        log::warn!("1.0 prefs: write failed: {error}");
+    }
     if update.language_changed {
         crate::i18n::set_language(&update.next.language);
     }
