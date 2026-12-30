@@ -6,6 +6,7 @@
 //! one fresh terminal tab.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -105,21 +106,31 @@ impl Default for LayoutStore {
 }
 
 impl LayoutStore {
+    /// Reads may target a legacy fallback shared with another build. Only
+    /// recover an invalid file when this process actually needs to replace it.
     pub fn load(path: &Path) -> Self {
-        let Ok(bytes) = std::fs::read(path) else {
-            return Self::default();
+        Self::read(path).unwrap_or_else(|error| {
+            log::warn!("1.0 layouts: cannot load {}: {error}", path.display());
+            Self::default()
+        })
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error),
         };
-        let Ok(mut store) = serde_json::from_slice::<Self>(&bytes) else {
-            log::warn!("1.0 layouts: ignoring unreadable {}", path.display());
-            return Self::default();
-        };
+        let mut store: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "malformed layout data"))?;
         if store.version != LAYOUT_SCHEMA_VERSION {
-            log::warn!(
-                "1.0 layouts: ignoring schema {}, expected {}",
-                store.version,
-                LAYOUT_SCHEMA_VERSION
-            );
-            return Self::default();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "layout schema {}, expected {LAYOUT_SCHEMA_VERSION}",
+                    store.version
+                ),
+            ));
         }
         store.sidebar = store.sidebar.clamped();
         store.tool = store.tool.clamped();
@@ -128,10 +139,28 @@ impl LayoutStore {
         store
             .workspaces
             .retain(|_, workspace| !workspace.layout.tabs.is_empty());
-        store
+        Ok(store)
+    }
+
+    fn read_for_write(path: &Path) -> Result<Self, String> {
+        match Self::read(path) {
+            Ok(store) => Ok(store),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                let backup = cob_persist::move_aside(path)
+                    .map_err(|error| format!("cannot preserve {}: {error}", path.display()))?;
+                log::warn!("1.0 layouts: {error}, moved to {}", backup.display());
+                Ok(Self::default())
+            }
+            Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        Self::read_for_write(path)?;
+        self.write(path)
+    }
+
+    fn write(&self, path: &Path) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
         cob_persist::write_atomic(path, &bytes).map_err(|error| error.to_string())
     }
@@ -160,7 +189,7 @@ impl LayoutStore {
         live: &BTreeMap<String, WorkspaceLayout>,
         removed: &[String],
     ) -> Result<(), String> {
-        let mut disk = Self::load(path);
+        let mut disk = Self::read_for_write(path)?;
         for id in removed {
             disk.workspaces.remove(id);
         }
@@ -169,7 +198,7 @@ impl LayoutStore {
         }
         disk.sidebar = self.sidebar;
         disk.tool = self.tool;
-        disk.save(path)?;
+        disk.write(path)?;
         self.workspaces = disk.workspaces;
         self.sidebar = disk.sidebar;
         self.tool = disk.tool;
@@ -420,6 +449,80 @@ mod tests {
             layout,
             panes: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn malformed_and_unsupported_layouts_survive_direct_and_merged_saves() {
+        for bytes in [b"{bad".as_slice(), br#"{"version":99,"future":true}"#] {
+            for merge in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("layouts.json");
+                std::fs::write(&path, bytes).unwrap();
+                let mut store = LayoutStore::load(&path);
+                assert_eq!(store, LayoutStore::default());
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                store.sidebar.width = 330.0;
+                if merge {
+                    store.save_merged(&path, &BTreeMap::new(), &[]).unwrap();
+                } else {
+                    store.save(&path).unwrap();
+                }
+                assert_eq!(LayoutStore::load(&path), store);
+                let backup = dir
+                    .path()
+                    .read_dir()
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|candidate| *candidate != path)
+                    .unwrap();
+                assert_eq!(std::fs::read(backup).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_merge_read_keeps_pending_layouts_and_the_original_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.json");
+        std::fs::create_dir(&path).unwrap();
+        let mut store = LayoutStore::default();
+        store.workspaces.insert("open".into(), shell_layout("open"));
+        let before = store.clone();
+        assert!(
+            store
+                .save_merged(&path, &BTreeMap::new(), &["open".into()])
+                .is_err()
+        );
+        assert_eq!(store, before);
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn a_stale_window_does_not_restore_a_removed_layout_or_drop_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.json");
+        let mut first = LayoutStore::default();
+        first.workspaces.insert("gone".into(), shell_layout("gone"));
+        first.save(&path).unwrap();
+        let mut second = LayoutStore::load(&path);
+        first
+            .save_merged(
+                &path,
+                &BTreeMap::from([("fresh".into(), shell_layout("fresh"))]),
+                &["gone".into()],
+            )
+            .unwrap();
+        second
+            .save_merged(
+                &path,
+                &BTreeMap::from([("local".into(), shell_layout("local"))]),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(LayoutStore::load(&path), second);
+        assert!(second.workspaces.contains_key("fresh"));
+        assert!(second.workspaces.contains_key("local"));
+        assert!(!second.workspaces.contains_key("gone"));
     }
 
     #[test]
