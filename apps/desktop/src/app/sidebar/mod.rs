@@ -1,4 +1,5 @@
 //! Host and workspace tree, session list and resize handle.
+mod menu;
 mod order;
 
 use std::collections::HashSet;
@@ -10,7 +11,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     label::Label,
-    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu},
     resizable::{HandleEdge, resizable_panel, resize_handle, v_resizable},
     sidebar::{
         Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenuItem,
@@ -22,7 +23,7 @@ use gpui_kit::*;
 
 use self::order::{session_workspace_ids, sort_session_rows};
 use super::{
-    DeckApp, HostAction, HostConnection, ResizeDragGhost, STATUS_MARK_DIAMETER, TAB_HOVER_HEIGHT,
+    DeckApp, HostConnection, ResizeDragGhost, STATUS_MARK_DIAMETER, TAB_HOVER_HEIGHT,
     TAB_STRIP_INSET, TITLEBAR_HEIGHT, indicator_color, menu_action, tab_strip_height,
 };
 use crate::i18n::{tr, tr_args};
@@ -370,9 +371,8 @@ fn host_children_visible(
     host_sidebar_collapsible(connection, ever_connected) && !collapsed
 }
 
-/// The workspace-area actions shared by the sidebar header `+` dropdown and
-/// the blank-area right-click menu.
-fn workspace_area_menu(menu: PopupMenu, weak: WeakEntity<DeckApp>) -> PopupMenu {
+/// Creation shortcuts for the header + button.
+fn add_dropdown(menu: PopupMenu, weak: WeakEntity<DeckApp>) -> PopupMenu {
     let new_workspace = weak.clone();
     let new_group = weak;
     menu.item(menu_action(
@@ -404,8 +404,6 @@ struct SidebarSections {
     width: f32,
     workspace_ratio: f32,
     collapsed: bool,
-    sessions_show_all: bool,
-    show_terminals: bool,
     session_sort_mode: SessionSortMode,
     app: WeakEntity<DeckApp>,
 }
@@ -600,8 +598,6 @@ impl SidebarItem for SidebarSections {
         cx: &mut App,
     ) -> impl IntoElement {
         let collapsed = self.collapsed;
-        let show_all = self.sessions_show_all;
-        let show_terminals = self.show_terminals;
         let session_sort_mode = self.session_sort_mode;
         let split_app = self.app.clone();
         let session_weak = self.app.clone();
@@ -741,36 +737,8 @@ impl SidebarItem for SidebarSections {
                                 .size_full()
                                 .min_h_0()
                                 .overflow_y_scroll()
-                                .context_menu(move |menu, _window, _cx| {
-                                    let terminal_weak = session_weak.clone();
-                                    let scope_weak = session_weak.clone();
-                                    menu.item(
-                                        menu_action(
-                                            tr("显示终端"),
-                                            true,
-                                            move |_window, cx| {
-                                                let _ = terminal_weak.update(cx, |this, cx| {
-                                                    let active = this.active_ws.clone();
-                                                    this.toggle_workspace_terminals(&active, cx);
-                                                });
-                                            },
-                                        )
-                                        .checked(show_terminals),
-                                    )
-                                    .item(PopupMenuItem::separator())
-                                    .item(
-                                        menu_action(
-                                            tr("显示主机全部会话"),
-                                            true,
-                                            move |_window, cx| {
-                                                let _ = scope_weak.update(cx, |this, cx| {
-                                                    this.sessions_show_all = !show_all;
-                                                    cx.notify();
-                                                });
-                                            },
-                                        )
-                                        .checked(show_all),
-                                    )
+                                .context_menu(move |menu, _, cx| {
+                                    menu::session(menu, &session_weak, None, cx)
                                 })
                                 .child(
                                     v_flex()
@@ -947,7 +915,7 @@ fn workspace_sidebar_header(
                                 .icon(IconName::Plus)
                                 .tooltip(tr("新建工作区 / 分组"))
                                 .dropdown_menu(move |menu, _window, _cx| {
-                                    workspace_area_menu(menu, app.clone())
+                                    add_dropdown(menu, app.clone())
                                 }),
                         ),
                 ),
@@ -1171,8 +1139,12 @@ fn render_sidebar_row(
 ) -> AnyElement {
     let preview = row.preview;
     let row_target = row.target.clone();
+    let menu_app = app.clone();
+    let menu_target = row_target.clone();
     let item = render_sidebar_item(
-        row.item,
+        row.item.context_menu(move |menu, _, cx| {
+            menu::workspace(menu, &menu_app, menu_target.as_ref(), cx)
+        }),
         id.clone().into(),
         collapsed,
         row.status_lamp,
@@ -1364,7 +1336,7 @@ impl DeckApp {
             let collapse_host = host_id.clone();
             let host_for_click = host_id.clone();
             let is_local = identity == HostIdentity::Local;
-            let mut item = SidebarMenuItem::new(identity.label())
+            let item = SidebarMenuItem::new(identity.label())
                 .icon(if is_local {
                     IconName::SquareTerminal
                 } else {
@@ -1433,119 +1405,6 @@ impl DeckApp {
                         this.open_host(&host_for_click, window, cx);
                     }
                 }));
-            let weak = cx.entity().downgrade();
-            let menu_host = host_id.clone();
-            let menu_name = identity.label();
-            item = item.context_menu(move |menu, _window, _cx| {
-                let mut menu = menu;
-                {
-                    let weak = weak.clone();
-                    let host = menu_host.clone();
-                    menu = menu.item(menu_action(
-                        tr("新建工作区…"),
-                        true,
-                        move |window, cx| {
-                            let weak = weak.clone();
-                            let host = host.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    if let Some(identity) = this.host_identity(&host) {
-                                        this.open_add_workspace_on(identity, window, cx);
-                                    }
-                                });
-                            });
-                        },
-                    ));
-                }
-                {
-                    let weak = weak.clone();
-                    let host = menu_host.clone();
-                    menu = menu.item(menu_action(
-                        tr("新建分组…"),
-                        true,
-                        move |window, cx| {
-                            let weak = weak.clone();
-                            let host = host.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    if this.active_host_id().as_deref() != Some(host.as_str()) {
-                                        this.switch_host(&host, window, cx);
-                                    }
-                                    this.begin_new_group(None, window, cx);
-                                });
-                            });
-                        },
-                    ));
-                }
-                {
-                    let weak = weak.clone();
-                    let host = menu_host.clone();
-                    menu = menu.item(menu_action(
-                        tr("重新连接"),
-                        connection == HostConnection::Disconnected,
-                        move |window, cx| {
-                            let weak = weak.clone();
-                            let host = host.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ =
-                                    weak.update(cx, |this, cx| this.open_host(&host, window, cx));
-                            });
-                        },
-                    ));
-                }
-                menu = menu.item(PopupMenuItem::separator());
-                {
-                    let weak = weak.clone();
-                    let host = menu_host.clone();
-                    let name = menu_name.clone();
-                    menu = menu.item(menu_action(
-                        tr("断开连接"),
-                        !is_local && connection != HostConnection::Connecting,
-                        move |window, cx| {
-                            let weak = weak.clone();
-                            let host = host.clone();
-                            let name = name.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.confirm_host_action(
-                                        HostAction::Detach,
-                                        host,
-                                        name,
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            });
-                        },
-                    ));
-                }
-                {
-                    let weak = weak.clone();
-                    let host = menu_host.clone();
-                    let name = menu_name.clone();
-                    menu = menu.item(menu_action(
-                        tr("移动到新窗口"),
-                        true,
-                        move |window, cx| {
-                            let weak = weak.clone();
-                            let host = host.clone();
-                            let name = name.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.confirm_host_action(
-                                        HostAction::PopOut,
-                                        host.clone(),
-                                        name.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            });
-                        },
-                    ));
-                }
-                menu
-            });
             let target = SidebarRowTarget::Host {
                 id: host_id.clone(),
             };
@@ -1627,9 +1486,7 @@ impl DeckApp {
                     if !members.is_empty() && children.is_empty() {
                         continue;
                     }
-                    let weak = cx.entity().downgrade();
-                    let group_id = id.clone();
-                    let toggle_weak = weak.clone();
+                    let toggle_weak = cx.entity().downgrade();
                     let toggle_id = id.clone();
                     let toggle_host = host.clone();
                     let group_indent =
@@ -1656,62 +1513,6 @@ impl DeckApp {
                                     cx,
                                 );
                             });
-                        })
-                        .context_menu(move |menu, _window, _cx| {
-                            let mut menu = menu;
-                            {
-                                let weak = weak.clone();
-                                let id = group_id.clone();
-                                menu = menu.item(menu_action(
-                                    tr("重命名分组…"),
-                                    true,
-                                    move |window, cx| {
-                                        let weak = weak.clone();
-                                        let id = id.clone();
-                                        window.defer(cx, move |window, cx| {
-                                            let _ = weak.update(cx, |this, cx| {
-                                                this.begin_rename_group(&id, window, cx);
-                                            });
-                                        });
-                                    },
-                                ));
-                            }
-                            {
-                                let weak = weak.clone();
-                                let id = group_id.clone();
-                                menu = menu.item(menu_action(
-                                    tr("新建工作区…"),
-                                    true,
-                                    move |window, cx| {
-                                        let weak = weak.clone();
-                                        let id = id.clone();
-                                        window.defer(cx, move |window, cx| {
-                                            let _ = weak.update(cx, |this, cx| {
-                                                this.open_add_workspace_in_group(&id, window, cx);
-                                            });
-                                        });
-                                    },
-                                ));
-                            }
-                            menu = menu.item(PopupMenuItem::separator());
-                            {
-                                let weak = weak.clone();
-                                let id = group_id.clone();
-                                menu = menu.item(menu_action(
-                                    tr("解散分组"),
-                                    true,
-                                    move |window, cx| {
-                                        let weak = weak.clone();
-                                        let id = id.clone();
-                                        window.defer(cx, move |_window, cx| {
-                                            let _ = weak.update(cx, |this, cx| {
-                                                this.dissolve_group(&id, cx);
-                                            });
-                                        });
-                                    },
-                                ));
-                            }
-                            menu
                         });
                     let target = SidebarRowTarget::Group {
                         host: host.clone(),
@@ -2034,23 +1835,11 @@ impl DeckApp {
                             });
                         }
                     }
-                    if active_workspace {
-                        let close_weak = cx.entity().downgrade();
-                        let close_pane = owned_pane_id.clone();
-                        item = item.context_menu(move |menu, _window, _cx| {
-                            let weak = close_weak.clone();
-                            let pane_id = close_pane.clone();
-                            menu.item(menu_action(tr("关闭会话"), true, move |window, cx| {
-                                let weak = weak.clone();
-                                let pane_id = pane_id.clone();
-                                window.defer(cx, move |window, cx| {
-                                    let _ = weak.update(cx, |this, cx| {
-                                        this.close_session_pane(&pane_id, window, cx);
-                                    });
-                                });
-                            }))
-                        });
-                    }
+                    let menu_app = cx.entity().downgrade();
+                    let menu_target = SessionKey::new(&workspace_id, &owned_pane_id);
+                    item = item.context_menu(move |menu, _, cx| {
+                        menu::session(menu, &menu_app, Some(&menu_target), cx)
+                    });
                     let mut session_item = SessionSidebarItem::new(
                         item,
                         workspace_id.clone(),
@@ -2145,14 +1934,11 @@ impl DeckApp {
                     cx.notify();
                 }),
             );
-        // The product entry rule puts SSH in the workspace header `+` menu and
-        // in the workspace list's blank-area right-click menu, with the
-        // command palette as the third path (CLAUDE.md, "SSH entry").
         h_flex()
             .relative()
             .h_full()
             .flex_shrink_0()
-            .context_menu(move |menu, _window, _cx| workspace_area_menu(menu, blank_weak.clone()))
+            .context_menu(move |menu, _, cx| menu::workspace(menu, &blank_weak, None, cx))
             .child(
                 Sidebar::<SidebarSections>::new("v1-workspaces")
                     .collapsible(SidebarCollapsible::Icon)
@@ -2173,11 +1959,6 @@ impl DeckApp {
                         width: self.sidebar_width,
                         workspace_ratio: cx.global::<Prefs>().sidebar_workspaces_ratio,
                         collapsed: self.sidebar_collapsed,
-                        sessions_show_all: self.sessions_show_all,
-                        show_terminals: self
-                            .workspaces
-                            .get(&self.active_ws)
-                            .is_some_and(|workspace| workspace.show_terminals),
                         session_sort_mode: self.session_sort_mode,
                         app: section_app,
                     }),
@@ -2205,7 +1986,6 @@ impl DeckApp {
             .and_then(|space| self.space_indicator(space, cx));
         let mark = indicator
             .and_then(|indicator| self.mark_parts(&self.workspace_marks, &id, indicator, cx));
-        let weak = cx.entity().downgrade();
         let activate_id = id.clone();
         let activate_host = host.clone();
         let indent = sidebar_row_indent(self.sidebar_collapsed, nested_under_host, in_group);
@@ -2255,170 +2035,7 @@ impl DeckApp {
             indicator,
             mark: mark.clone(),
         });
-        let groups: Vec<(String, String)> = self
-            .workspaces
-            .groups()
-            .iter()
-            .map(|group| (group.id.clone(), group.name.clone()))
-            .collect();
-        let current_group = self.workspaces.group_of(&id).map(str::to_string);
-        let visible_count = self
-            .workspaces
-            .workspaces()
-            .iter()
-            .filter(|workspace| {
-                !workspace.is_closed() && !self.hidden_workspaces.contains(&workspace.id)
-            })
-            .count();
-        let can_delete = !self.is_remote() || self.server_client().is_some();
-        let can_pop_out = visible_count > 1 && (!self.is_remote() || self.remote_connected());
-        let show_terminals = self
-            .workspaces
-            .get(&id)
-            .is_some_and(|workspace| workspace.show_terminals);
-        let row_id = id.clone();
-        item = item.context_menu(move |menu, _window, _cx| {
-            let mut menu = menu;
-            {
-                let weak = weak.clone();
-                let id = id.clone();
-                menu = menu.item(
-                    menu_action(tr("显示终端"), true, move |window, cx| {
-                        let weak = weak.clone();
-                        let id = id.clone();
-                        window.defer(cx, move |_window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.toggle_workspace_terminals(&id, cx);
-                            });
-                        });
-                    })
-                    .checked(show_terminals),
-                );
-            }
-            menu = menu.item(PopupMenuItem::separator());
-            {
-                let weak = weak.clone();
-                let id = id.clone();
-                menu = menu.item(menu_action(tr("重命名…"), true, move |window, cx| {
-                    let weak = weak.clone();
-                    let id = id.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.begin_rename_workspace(&id, window, cx);
-                        });
-                    });
-                }));
-            }
-            menu = menu.item(PopupMenuItem::separator());
-            {
-                let weak = weak.clone();
-                let id = id.clone();
-                menu = menu.item(menu_action(
-                    tr("新建分组并移入…"),
-                    true,
-                    move |window, cx| {
-                        let weak = weak.clone();
-                        let id = id.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.begin_new_group(Some(id.clone()), window, cx);
-                            });
-                        });
-                    },
-                ));
-            }
-            for (group_id, group_name) in &groups {
-                if current_group.as_deref() == Some(group_id.as_str()) {
-                    continue;
-                }
-                let weak = weak.clone();
-                let id = id.clone();
-                let group_id = group_id.clone();
-                menu = menu.item(menu_action(
-                    SharedString::from(tr_args(
-                        "移入分组「{group_name}」",
-                        &[("group_name", group_name.clone())],
-                    )),
-                    true,
-                    move |window, cx| {
-                        let weak = weak.clone();
-                        let id = id.clone();
-                        let group_id = group_id.clone();
-                        window.defer(cx, move |_window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.move_workspace_to_group(&id, &group_id, cx);
-                            });
-                        });
-                    },
-                ));
-            }
-            if in_group {
-                let weak = weak.clone();
-                let id = id.clone();
-                menu = menu.item(menu_action(tr("移出分组"), true, move |window, cx| {
-                    let weak = weak.clone();
-                    let id = id.clone();
-                    window.defer(cx, move |_window, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.move_workspace_out_of_group(&id, cx);
-                        });
-                    });
-                }));
-            }
-            menu = menu.item(PopupMenuItem::separator());
-            {
-                let weak = weak.clone();
-                let id = id.clone();
-                menu = menu.item(menu_action(
-                    tr("移动到新窗口"),
-                    can_pop_out,
-                    move |window, cx| {
-                        let weak = weak.clone();
-                        let id = id.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.pop_out_workspace(&id, window, cx);
-                            });
-                        });
-                    },
-                ));
-            }
-            {
-                let weak = weak.clone();
-                let id = id.clone();
-                menu = menu.item(menu_action(
-                    tr("关闭工作区"),
-                    true,
-                    move |window, cx| {
-                        let weak = weak.clone();
-                        let id = id.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.close_workspace(&id, window, cx);
-                            });
-                        });
-                    },
-                ));
-            }
-            {
-                let weak = weak.clone();
-                let id = id.clone();
-                menu = menu.item(menu_action(
-                    tr("删除工作区…"),
-                    can_delete,
-                    move |window, cx| {
-                        let weak = weak.clone();
-                        let id = id.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.request_remove_workspace(&id, window, cx);
-                            });
-                        });
-                    },
-                ));
-            }
-            menu
-        });
+        let row_id = id;
         let target = SidebarRowTarget::Workspace {
             host: host.clone(),
             id: row_id.clone(),
