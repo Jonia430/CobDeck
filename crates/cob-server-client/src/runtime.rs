@@ -1,12 +1,16 @@
 //! A split client owns a stable session transport. Service requests borrow a
 //! replaceable second connection. Stop waits for in-flight filesystem writes
 //! but never takes a lock on the PTY, chat or session-tree request path.
-use super::*;
+use super::{Client, ClientError, DEFAULT_REQUEST_TIMEOUT, decode_result, protocol_violation};
 use cob_server_protocol::{
     CAPABILITY_SERVICE, CAPABILITY_SESSION_HOST, HostStatus, ListWorkspacesResult,
     METHOD_HOST_STATUS, METHOD_HOST_STOP, METHOD_SERVICE_BIND, METHOD_SERVICE_STOP,
     METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
 };
+use serde_json::Value;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 impl Client {
     pub fn is_session_host(&self) -> bool {

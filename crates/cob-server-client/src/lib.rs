@@ -24,21 +24,23 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-mod command;
-pub use command::{CommandConnection, connect_command};
-mod transfers;
-pub use transfers::{ResumedDownload};
-mod connection;
-pub use connection::{WelcomeView};
 mod agent;
-mod runtime;
+mod command;
+mod connection;
 mod host;
 mod local;
+mod runtime;
 mod session;
+mod transfers;
+mod tree;
+
 pub use agent::*;
+pub use command::{CommandConnection, connect_command};
+pub use connection::WelcomeView;
 pub use host::*;
 pub use local::LocalServer;
 pub use session::*;
+pub use transfers::ResumedDownload;
 
 /// Default deadline for one RPC request.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -212,48 +214,6 @@ pub struct Client {
 }
 
 impl Client {
-    pub async fn attach_tree(&self) -> Result<cob_server_protocol::SessionSnapshot, ClientError> {
-        use cob_server_protocol::*;
-        self.request_typed(
-            METHOD_TREE_ATTACH,
-            &TreeAttach {
-                session_id: DEFAULT_SESSION.into(),
-            },
-        )
-        .await
-    }
-    pub async fn update_tree(
-        &self,
-        change: &cob_server_protocol::TreeUpdate,
-    ) -> Result<u64, ClientError> {
-        self.request_typed(cob_server_protocol::METHOD_TREE_UPDATE, change)
-            .await
-    }
-    pub async fn rename_tree_workspace(
-        &self,
-        workspace_id: String,
-        name: String,
-    ) -> Result<bool, ClientError> {
-        use cob_server_protocol::*;
-        self.request_typed(METHOD_TREE_RENAME, &TreeRename { workspace_id, name })
-            .await
-    }
-    pub async fn delete_workspace(&self, workspace_id: String) -> Result<bool, ClientError> {
-        use cob_server_protocol::*;
-        self.request_typed(METHOD_TREE_DELETE, &CloseWorkspaceParams { workspace_id })
-            .await
-    }
-    pub async fn detach_workspace(&self, workspace_id: String) -> Result<bool, ClientError> {
-        use cob_server_protocol::*;
-        self.request_typed(METHOD_TREE_DETACH, &CloseWorkspaceParams { workspace_id })
-            .await
-    }
-    pub async fn set_tree_retention(&self, idle_days: u32) -> Result<bool, ClientError> {
-        use cob_server_protocol::*;
-        self.request_typed(METHOD_TREE_RETENTION, &TreeRetention { idle_days })
-            .await
-    }
-
     pub fn welcome(&self) -> &WelcomeView {
         &self.welcome
     }
@@ -300,7 +260,8 @@ impl Client {
         if self.is_closed() {
             return Err(ClientError::Closed);
         }
-        self.routed_request(method, params, timeout, cancelled).await
+        self.routed_request(method, params, timeout, cancelled)
+            .await
     }
 
     async fn wire_request(
@@ -369,7 +330,10 @@ impl Client {
         let (sender, rx) = mpsc::unbounded_channel();
         let mut listeners = self.shared.events.lock().await;
         if !self.is_closed() {
-            listeners.push(EventListener { sender, accepts: Box::new(accepts) });
+            listeners.push(EventListener {
+                sender,
+                accepts: Box::new(accepts),
+            });
         }
         rx
     }
