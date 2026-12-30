@@ -2359,7 +2359,8 @@ fn workspace_search_debounces_edits_and_opens_the_selected_occurrence(cx: &mut T
 
 #[gpui_kit::test]
 fn workspace_search_refreshes_edited_files_without_losing_selection(cx: &mut TestAppContext) {
-    use super::{ServerEventAction, ToolKind, WatchBatch};
+    use super::ToolKind;
+    use crate::server_events::{ServerEventAction, WatchBatch};
     use std::time::{Duration, Instant};
     cx.executor().allow_parking();
     let mut shell = open_shell(cx);

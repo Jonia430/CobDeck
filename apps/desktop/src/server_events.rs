@@ -37,7 +37,7 @@ pub(crate) fn subscription_topics() -> Vec<String> {
 /// before touching the active workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ServerEventGuard {
-    pub(crate) workspace_id: String,
+    pub(crate) ui_workspace_id: String,
     pub(crate) host_generation: u64,
     pub(crate) task_generation: u64,
 }
@@ -53,7 +53,7 @@ pub(crate) fn guard_is_current(
 ) -> bool {
     tool_visible
         && host_generation == guard.host_generation
-        && active_ws == guard.workspace_id
+        && active_ws == guard.ui_workspace_id
         && current_task_generation == guard.task_generation
 }
 
@@ -118,7 +118,7 @@ pub(crate) enum BackfillDecision {
 /// `events.since` must start after the previously applied sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ServerEventCursor {
-    workspace_id: String,
+    server_workspace_id: String,
     generation: u64,
     last_seq: u64,
 }
@@ -126,7 +126,7 @@ pub(crate) struct ServerEventCursor {
 impl ServerEventCursor {
     pub(crate) fn new(workspace_id: impl Into<String>, generation: u64, last_seq: u64) -> Self {
         Self {
-            workspace_id: workspace_id.into(),
+            server_workspace_id: workspace_id.into(),
             generation,
             last_seq,
         }
@@ -156,7 +156,7 @@ impl ServerEventCursor {
                 else {
                     return EventDecision::Ignore;
                 };
-                if payload.workspace_id != self.workspace_id {
+                if payload.workspace_id != self.server_workspace_id {
                     return EventDecision::Ignore;
                 }
                 EventDecision::Backfill {
@@ -169,7 +169,7 @@ impl ServerEventCursor {
 
     /// Decide how to apply an `events.since` response and advance the cursor.
     pub(crate) fn on_backfill(&mut self, result: &EventsSinceResult) -> BackfillDecision {
-        if result.workspace_id != self.workspace_id {
+        if result.workspace_id != self.server_workspace_id {
             return BackfillDecision::Ignore;
         }
         let next_seq = self.last_seq.max(result.seq);
@@ -190,7 +190,7 @@ impl ServerEventCursor {
                     else {
                         return self.reset_backfill(next_seq, result.generation);
                     };
-                    if payload.workspace_id != self.workspace_id
+                    if payload.workspace_id != self.server_workspace_id
                         || payload.generation < baseline_generation
                     {
                         return self.reset_backfill(next_seq, result.generation);
@@ -204,7 +204,7 @@ impl ServerEventCursor {
                     else {
                         return self.reset_backfill(next_seq, result.generation);
                     };
-                    if payload.workspace_id != self.workspace_id
+                    if payload.workspace_id != self.server_workspace_id
                         || payload.generation < baseline_generation
                     {
                         return self.reset_backfill(next_seq, result.generation);
@@ -231,7 +231,8 @@ impl ServerEventCursor {
 
     fn files_action(&mut self, seq: u64, payload: &Value) -> Option<ServerEventAction> {
         let payload = serde_json::from_value::<FilesChangedPayload>(payload.clone()).ok()?;
-        if payload.workspace_id != self.workspace_id || payload.generation < self.generation {
+        if payload.workspace_id != self.server_workspace_id || payload.generation < self.generation
+        {
             return None;
         }
         self.last_seq = seq;
@@ -243,7 +244,8 @@ impl ServerEventCursor {
         let Ok(payload) = serde_json::from_value::<GitChangedPayload>(payload.clone()) else {
             return false;
         };
-        if payload.workspace_id != self.workspace_id || payload.generation < self.generation {
+        if payload.workspace_id != self.server_workspace_id || payload.generation < self.generation
+        {
             return false;
         }
         self.last_seq = seq;
@@ -670,7 +672,7 @@ mod tests {
     #[test]
     fn guard_checks_visibility_host_workspace_and_task_generation() {
         let guard = ServerEventGuard {
-            workspace_id: WORKSPACE.into(),
+            ui_workspace_id: WORKSPACE.into(),
             host_generation: 3,
             task_generation: 5,
         };
