@@ -418,51 +418,6 @@ impl DeckApp {
         cx.notify();
     }
 
-    fn install_downloaded_update(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let titles = self.dirty_editor_titles(cx);
-        if titles.is_empty() {
-            self.launch_downloaded_update(path, window, cx);
-            return;
-        }
-        let risk = self.window_close_risk(cx);
-
-        self.pending_install = Some(path);
-        self.pending_window_close = true;
-        window.close_dialog(cx);
-        let view = cx.entity().downgrade();
-        window.defer(cx, move |window, cx| {
-            let _ = view.update(cx, |this, cx| {
-                this.confirm_window_close(titles, risk, window, cx);
-            });
-        });
-    }
-
-    pub(super) fn launch_downloaded_update(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_install = None;
-        self.pending_window_close = false;
-        match crate::platform::launch_file(&path) {
-            Ok(()) => {
-                self.kill_all_sessions(cx);
-                cx.quit();
-            }
-            Err(error) => {
-                log::warn!("launch update installer {}: {error}", path.display());
-                window.push_notification(Notification::error(tr("无法启动更新安装程序")), cx);
-                cx.notify();
-            }
-        }
-    }
-
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.open = true;
         self.settings.page = 0;
