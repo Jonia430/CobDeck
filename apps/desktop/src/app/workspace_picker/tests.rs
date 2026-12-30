@@ -1,7 +1,8 @@
 use super::{
-    DeckApp, HashMap, HostConnection, HostIdentity, HostSlot, HostState, LayoutStore, Space,
+    DeckApp, HashMap, HostConnection, HostIdentity, HostSlot, HostState, Space,
     collect_recent, recent_entry_input,
 };
+use crate::layout_store::LayoutStore;
 use crate::last_session;
 use cob_connections::RecentStore;
 use cob_workspace::WorkspaceSet;

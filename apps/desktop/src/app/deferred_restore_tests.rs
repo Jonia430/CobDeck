@@ -1,9 +1,11 @@
 use super::{
-    DeckApp, HashMap, HostConnection, HostIdentity, HostSlot, HostState, Layout, PaneRecord,
-    PersistedPaneKind, RemoteWindow, SshAuthChoice, TabLayout, deferred_remote_title,
-    should_defer_remote_terminal, take_deferred_remote_terminal,
+    DeckApp, HostConnection, HostIdentity, HostSlot, HostState, SshAuthChoice,
 };
-use crate::layout_store::{LayoutStore, WorkspaceLayout};
+use super::session::{deferred_remote_title, should_defer_remote_terminal, take_deferred_remote_terminal};
+use crate::layout_store::{LayoutStore, PaneKind as PersistedPaneKind, PaneRecord, WorkspaceLayout};
+use crate::remote::RemoteWindow;
+use cob_layout::{Layout, TabLayout};
+use std::collections::HashMap;
 use crate::prefs::{self, Prefs};
 use crate::search_model::SearchMode;
 use cob_ssh::SshControl;

@@ -1,6 +1,7 @@
 //! Mutable half of local control. Invoke only AFTER unique window routing.
 //! Keep one Collaboration per window, and one WaitState per in-flight request.
-use super::{DeckApp, PaneKindTag, SplitDirection, TabLayout, next_numbered_title};
+use super::{DeckApp, PaneKindTag, next_numbered_title};
+use cob_layout::{SplitDirection, TabLayout};
 use crate::control::{Query, denied};
 use api::{
     ControlCommand as C, ControlError as Error, ControlErrorCode as Code, ControlResult as R,

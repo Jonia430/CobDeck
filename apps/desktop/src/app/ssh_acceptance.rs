@@ -1,7 +1,9 @@
 //! Opt-in end-to-end test using GPUI test windows, each with a fresh login,
 //! an empty state directory and a real desktop session projection.
 use super::deferred_restore_tests::{init_gpui, open_remote_window};
-use super::{DeckApp, LayoutStore, RemoteWindow};
+use super::DeckApp;
+use crate::layout_store::LayoutStore;
+use crate::remote::RemoteWindow;
 use crate::runtime::runtime;
 use cob_server_bootstrap::{
     ServerInstall, ensure_compatible_server, open_stdio_stream_with_ttl, test_support::IsolatedHost,
