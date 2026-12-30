@@ -1,4 +1,5 @@
 use super::read::{RawSide};
+use super::parse::{parse_file, parse_track};
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 

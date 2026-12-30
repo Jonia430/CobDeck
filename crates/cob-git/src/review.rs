@@ -1,9 +1,7 @@
 //! Host-side operations on the exact content displayed by the diff viewer.
+use super::parse::status_path_string;
 use super::read::RawSide;
-use super::{
-    FileDiff, GitError, GitHunk, GitRepo, check_rel_bytes, decode_status_path, os_path,
-    status_path_string,
-};
+use super::{FileDiff, GitError, GitHunk, GitRepo, check_rel_bytes, decode_status_path, os_path};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
