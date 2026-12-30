@@ -1477,6 +1477,13 @@ impl TerminalPane {
         }
     }
 
+    pub(super) fn sync_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.shortcut = shortcut_resolver(cx);
+        if let Some(view) = &self.view {
+            view.update(cx, |view, cx| view.set_shortcut(self.shortcut.clone(), cx));
+        }
+    }
+
     pub fn set_style(
         &mut self,
         font_size: Pixels,
@@ -1485,10 +1492,6 @@ impl TerminalPane {
     ) {
         self.font_size = font_size;
         self.palette = palette;
-        self.shortcut = shortcut_resolver(cx);
-        if let Some(view) = &self.view {
-            view.update(cx, |view, cx| view.set_shortcut(self.shortcut.clone(), cx));
-        }
         let style = self.style(cx);
         if let Some(view) = &self.view {
             view.update(cx, |view, cx| {

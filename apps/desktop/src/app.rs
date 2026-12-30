@@ -66,7 +66,6 @@ use crate::frame_budget::{FrameBudget, collects_stats, should_degrade, traces_fr
 use crate::i18n::{tr, tr_args};
 use crate::last_session::{HostIdentity, LastSession};
 use crate::layout_store::{MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH};
-use crate::palette::terminal_palette;
 use crate::pane_dock::PaneDockLab;
 use crate::prefs::{self, Prefs};
 #[cfg(test)]
@@ -480,6 +479,7 @@ mod layouts;
 mod overlays;
 mod palette_path;
 mod panes;
+mod preferences;
 mod previews;
 mod prompt;
 mod recent;
@@ -674,7 +674,7 @@ impl DeckApp {
             },
         );
         let settings = settings::State::new(window, cx);
-        let prefs_sub = cx.observe_global::<Prefs>(|this, cx| this.apply_prefs(cx));
+        let prefs_sub = preferences::subscribe(cx);
         // External edits are noticed when the user returns to the window, not
         // by a watcher; stat is cheap and only the active workspace is read.
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
@@ -785,66 +785,6 @@ impl DeckApp {
 
     fn current_server_backend(&self) -> Option<ServerFs> {
         self.current_space().and_then(Space::backend).cloned()
-    }
-
-    // -- preferences -----------------------------------------------------
-
-    fn zoom_terminal(&mut self, step: f32, cx: &mut Context<Self>) {
-        prefs::zoom_terminal(cx, step);
-        self.apply_prefs(cx);
-    }
-
-    fn reset_terminal_zoom(&mut self, cx: &mut Context<Self>) {
-        prefs::reset_terminal_zoom(cx);
-        self.apply_prefs(cx);
-    }
-
-    fn apply_prefs(&mut self, cx: &mut Context<Self>) {
-        let retention = cx.global::<Prefs>().workspace_session_idle_days.max(1);
-        if let Some(tree) = self.host.tree.as_mut() {
-            tree.retention(retention);
-        }
-        let palette = terminal_palette(cx);
-        let font_size = px(prefs::terminal_size(cx));
-        let preview_tabs = cx.global::<Prefs>().preview_tabs;
-        let diff_mode = cx.global::<Prefs>().diff_mode;
-        let mut unpinned_preview = false;
-        for space in self.host.spaces.values_mut() {
-            if !preview_tabs {
-                unpinned_preview |= space.preview_file_tab_id.take().is_some();
-                unpinned_preview |= space.preview_diff_tab_id.take().is_some();
-            }
-            for pane in space.panes.values().filter_map(PaneItem::terminal) {
-                pane.update(cx, |pane, cx| {
-                    pane.set_style(font_size, palette, cx);
-                });
-            }
-            for pane in space.panes.values().filter_map(PaneItem::diff) {
-                pane.update(cx, |pane, cx| {
-                    pane.sync_preference_mode(diff_mode, cx);
-                });
-            }
-        }
-        for slot in self.hosts.values_mut() {
-            if let Some(tree) = &mut slot.state.tree {
-                tree.retention(retention);
-            }
-            for space in slot.state.spaces.values_mut() {
-                if !preview_tabs {
-                    space.preview_file_tab_id = None;
-                    space.preview_diff_tab_id = None;
-                }
-                for pane in space.panes.values().filter_map(PaneItem::diff) {
-                    pane.update(cx, |pane, cx| {
-                        pane.sync_preference_mode(diff_mode, cx);
-                    });
-                }
-            }
-        }
-        if unpinned_preview {
-            self.persist_layouts(cx);
-        }
-        cx.notify();
     }
 
     /// Create or drop the status-dot entities for the current workspace and

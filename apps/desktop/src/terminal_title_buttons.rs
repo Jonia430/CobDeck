@@ -46,9 +46,16 @@ pub(crate) struct TerminalTitleButtonEditor {
 
 impl TerminalTitleButtonEditor {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+        let mut buttons = cx.global::<Prefs>().terminal_title_buttons.clone();
         Self {
             drop_target: None,
-            _prefs_sub: cx.observe_global::<Prefs>(|_, cx| cx.notify()),
+            _prefs_sub: cx.observe_global::<Prefs>(move |_, cx| {
+                let current = &cx.global::<Prefs>().terminal_title_buttons;
+                if buttons != *current {
+                    buttons.clone_from(current);
+                    cx.notify();
+                }
+            }),
         }
     }
 
