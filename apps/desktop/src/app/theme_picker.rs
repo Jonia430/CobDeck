@@ -1,7 +1,18 @@
 //! The picker owns a local preview. Only a click or Enter writes preferences.
-use super::*;
+use crate::i18n::tr;
+use crate::prefs::{self, Prefs};
 use crate::theme::{self, ThemePackage};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::popover::{Popover, PopoverState};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    setting::{SettingField, SettingItem},
+    v_flex,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 
 pub(super) fn setting() -> SettingItem {
     let field = SettingField::<SharedString>::render(|options, window, cx| {

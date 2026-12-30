@@ -201,7 +201,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         self.drop_palette();
-        self.settings_open = false;
+        self.settings.open = false;
         self.dismiss_ssh(cx);
         let recent = self.picker_history();
         let hosts = self.picker_hosts(&recent);

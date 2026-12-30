@@ -20,7 +20,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.reinstalling_server || self.host_generation != generation {
+        if self.settings.reinstalling_server || self.host_generation != generation {
             return;
         }
         let Some(remote) = self.remote.clone().filter(|r| r.control.is_connected_now()) else {
@@ -40,7 +40,7 @@ impl DeckApp {
             return;
         }
         let host = remote.label();
-        self.reinstalling_server = true;
+        self.settings.reinstalling_server = true;
         cx.notify();
         let repair = crate::runtime::runtime().spawn(async move {
             match fallback {
@@ -51,13 +51,13 @@ impl DeckApp {
         cx.spawn_in(window, async move |this, cx| {
             let result = repair.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
-                this.reinstalling_server = false;
+                this.settings.reinstalling_server = false;
                 cx.notify();
                 if this.host_generation != generation {
                     return;
                 }
                 this.service_changed(window, cx);
-                if this.settings_open {
+                if this.settings.open {
                     this.refresh_connection_status(cx);
                 }
                 let notification = match result {

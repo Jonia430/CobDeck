@@ -8,12 +8,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use crate::server_events::WatchBatch;
-use cob_agent::{AgentHealth, AgentView, resolve_registry};
 use cob_connections::{RecentEntry, RecentStore};
 use cob_fs::{Cancellation, DeleteOutcome, Entry, EntryKind, FindHit, FsError};
 use cob_git::{CommitOptions, GitCommit, GitStatus};
@@ -37,7 +36,6 @@ use gpui_kit::component::{
     command::{Command, CommandGroup, CommandItem, CommandState},
     dialog::DialogFooter,
     empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle},
-    group_box::{GroupBox, GroupBoxVariants as _},
     h_flex,
     input::{
         Input, InputEvent, InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton,
@@ -45,23 +43,16 @@ use gpui_kit::component::{
     },
     kbd::Kbd,
     label::Label,
-    link::Link,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
-    progress::Progress,
     radio::{Radio, RadioGroup},
     resizable::{HandleEdge, resizable_panel, resize_handle, v_resizable},
     scroll::ScrollableElement as _,
     searchable_list::SearchableVec,
     select::{Select, SelectEvent, SelectState},
-    setting::{
-        NumberFieldOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage,
-        Settings,
-    },
     sidebar::{
         Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenuItem,
     },
-    switch::Switch,
     tab::{Tab, TabBar},
     tooltip::Tooltip,
     v_flex,
@@ -103,20 +94,16 @@ use crate::server_events::{
 use crate::server_git::{commits_from_protocol, status_from_protocol};
 use crate::server_session::{ServerSessionKey, ServerSessionRegistry, ServerSessionScope};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
-use crate::terminal_title_buttons::TerminalTitleButtonEditor;
 use crate::tool_panel::{
     FilesGitData, FilesGitFile, FilesToolData, GitToolCommit, GitToolData, GitToolFile,
     SearchToolData, ToolPanel,
 };
-use crate::ui::agent_icon::{
-    agent_icon as agent_identity_icon, session_icon as session_identity_icon,
-};
+use crate::ui::agent_icon::session_icon as session_identity_icon;
 use crate::ui::chrome::{self, title_button_tooltip};
 use crate::ui::motion::{StatusMotion, software_renderer, status_motion_permitted};
 use crate::ui::password_toggle::PasswordToggle;
 use crate::ui::status::{self, Flags, Indicator, StatusTone};
 use crate::ui::status_mark::{StatusMarkSpec, StatusMarkView};
-use crate::updates::{self, UpdateCheck, UpdateDownload};
 use crate::window_close::{window_close_body, window_close_confirm_label, window_close_title};
 
 /// The product mark keeps its embedded colors; GPUI's monochrome SVG path
@@ -3369,10 +3356,6 @@ mod watch_tests {
 
 static LAYOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// The automatic update check runs once per process. Opening another window
-/// must not spend another release API request.
-static AUTO_UPDATE_CHECK_STARTED: AtomicBool = AtomicBool::new(false);
-
 struct GitFileRow {
     path: String,
     code: char,
@@ -6221,8 +6204,6 @@ struct PendingDeferredActivation {
     pane_id: String,
 }
 
-type UpdateChannelSelect = SelectState<SearchableVec<&'static str>>;
-
 /// How the delete confirmation presents the operation for a workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeleteDialogMode {
@@ -6257,6 +6238,7 @@ mod chat;
 mod review;
 pub(crate) mod repository;
 mod control;
+mod settings;
 mod palette_path;
 mod session_tree;
 mod server_actions;
@@ -6264,14 +6246,6 @@ mod theme_picker;
 mod workspace_picker;
 #[cfg(test)]
 mod ssh_acceptance;
-
-#[derive(Clone)]
-struct SettingsAgent {
-    view: AgentView,
-    // Settings can detect extra commands in the project folder. New chats
-    // use the host's own executable lookup, outside the project.
-    chat_available: bool,
-}
 
 pub struct DeckApp {
     collaboration: collaboration::Collaboration,
@@ -6317,13 +6291,6 @@ pub struct DeckApp {
     /// Runtime-only server-session resume records for the active host.
     server_sessions: ServerSessionRegistry,
     root_focus: FocusHandle,
-    /// Non-tab-stop anchor at the start of the Settings card, used to enter
-    /// its tab order at the search box after the dialog or page changes.
-    settings_focus: FocusHandle,
-    /// gpui-kit 1.1 makes the Settings page list a tab stop between the
-    /// search box and the page content. Remember it so content navigation
-    /// does not treat the page list as a page control.
-    settings_sidebar_focus: Option<FocusHandle>,
     /// Keystroke interceptors are process-wide. Each shell instance handles
     /// only events from the window that owns it.
     window_id: WindowId,
@@ -6401,44 +6368,7 @@ pub struct DeckApp {
     /// synchronously from `render`, so the query callback resolves the
     /// candidate asynchronously and stores it here.
     palette_lookup: PaletteLookup,
-    settings_open: bool,
-    /// Settings page selected by a keyboard page shortcut. The gpui-kit
-    /// Settings component keeps its own selection for mouse clicks; a new
-    /// generation remounts it on the requested page.
-    settings_page: usize,
-    settings_generation: u64,
-    connection_rows: Vec<(String, String)>,
-    reinstalling_server: bool,
-    deployed_version: Option<String>,
-    status_request: u64,
-    /// Page row selected by arrow navigation in Settings. `None` means focus
-    /// is owned by GPUI in the search box or the active page.
-    settings_nav: Option<usize>,
-    /// Focus handle of the mounted Settings search box, captured after each
-    /// mount so content arrow navigation can stop at its boundary.
-    settings_search_focus: Option<(u64, FocusHandle)>,
-    /// What the current Settings generation should focus after it paints.
-    settings_focus_goal: SettingsFocusGoal,
-    /// Generation whose focus goal was last applied.
-    settings_focus_applied: Option<u64>,
-    /// Resolved agent catalog and the PATH probe result shown in Settings.
-    agent_views: Vec<SettingsAgent>,
-    agents_scanning: bool,
-    /// Latest background/manual release lookup. This is display-only state;
-    /// failures never propagate into the workspace lifecycle.
-    update_check: UpdateCheck,
-    /// Invalidates a release response after the update source changes.
-    update_generation: u64,
-    /// Native single-select used by the update channel row.
-    update_channel_select: Entity<UpdateChannelSelect>,
-    _update_channel_sub: Subscription,
-    /// Download state and cancellation for the available release.
-    update_download: UpdateDownload,
-    /// Invalidates progress events after cancellation or a source change.
-    update_download_generation: u64,
-    /// Shortcut currently waiting for the next chord in Settings.
-    recording_shortcut: Option<String>,
-    terminal_title_button_editor: Entity<TerminalTitleButtonEditor>,
+    settings: settings::State,
     _shortcut_interceptor: Option<Subscription>,
     /// The shell overlay currently shown. Dialogs use gpui-kit's dialog layer;
     /// the command palette is rendered inline so its native `Command` keeps
@@ -7924,35 +7854,7 @@ impl DeckApp {
                 }
             },
         );
-        let update_channel = cx.global::<Prefs>().update_source;
-        let update_channel_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(vec!["GitHub", "Gitee"]),
-                Some(IndexPath::new(match update_channel {
-                    updates::UpdateSource::Github => 0,
-                    updates::UpdateSource::Gitee => 1,
-                })),
-                window,
-                cx,
-            )
-        });
-        let terminal_title_button_editor = cx.new(|cx| TerminalTitleButtonEditor::new(cx));
-        let update_channel_sub = cx.subscribe(
-            &update_channel_select,
-            |this, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
-                let SelectEvent::Confirm(Some(value)) = event else {
-                    return;
-                };
-                this.set_update_source(
-                    if value.eq_ignore_ascii_case("github") {
-                        updates::UpdateSource::Github
-                    } else {
-                        updates::UpdateSource::Gitee
-                    },
-                    cx,
-                );
-            },
-        );
+        let settings = settings::State::new(window, cx);
         let prefs_sub = cx.observe_global::<Prefs>(|this, cx| this.apply_prefs(cx));
         // External edits are noticed when the user returns to the window, not
         // by a watcher; stat is cheap and only the active workspace is read.
@@ -8015,7 +7917,6 @@ impl DeckApp {
             host_generation: 0,
             server_sessions: ServerSessionRegistry::new(),
             root_focus: cx.focus_handle(),
-            settings_focus: cx.focus_handle().tab_stop(false),
             collaboration: Default::default(),
             window_id: window.window_handle().window_id(),
             tool_panels: Vec::new(),
@@ -8054,28 +7955,7 @@ impl DeckApp {
             palette: None,
             palette_open: false,
             palette_lookup: PaletteLookup::default(),
-            settings_open: false,
-            settings_page: 0,
-            settings_generation: 0,
-            connection_rows: Vec::new(),
-            reinstalling_server: false,
-            deployed_version: None,
-            status_request: 0,
-            settings_nav: None,
-            settings_search_focus: None,
-            settings_sidebar_focus: None,
-            settings_focus_goal: SettingsFocusGoal::Search,
-            settings_focus_applied: None,
-            agent_views: Vec::new(),
-            agents_scanning: false,
-            update_check: UpdateCheck::Idle,
-            update_generation: 0,
-            update_channel_select,
-            _update_channel_sub: update_channel_sub,
-            update_download: UpdateDownload::Idle,
-            update_download_generation: 0,
-            recording_shortcut: None,
-            terminal_title_button_editor,
+            settings,
             _shortcut_interceptor: None,
             shell_overlay: None,
             workspace_picker: None,
@@ -8114,11 +7994,7 @@ impl DeckApp {
             });
         }));
         app.install_close_guard(window, cx);
-        if cx.global::<Prefs>().auto_check_updates
-            && !AUTO_UPDATE_CHECK_STARTED.swap(true, Ordering::SeqCst)
-        {
-            app.check_updates(window, false, cx);
-        }
+        app.check_for_updates_on_startup(window, cx);
         app
     }
 
@@ -8757,7 +8633,7 @@ impl DeckApp {
                     cx.notify();
                     return;
                 }
-                if this.settings_open && this.active_ws == ws_id {
+                if this.settings.open && this.active_ws == ws_id {
                     this.refresh_connection_status(cx);
                 }
                 this.restart_file_updates(window, cx);
@@ -14496,7 +14372,7 @@ impl DeckApp {
         });
         self._prompt_sub = Some(sub);
         self.drop_palette();
-        self.settings_open = false;
+        self.settings.open = false;
         self.workspace_picker = None;
         self.dismiss_ssh(cx);
         self.show_overlay(Overlay::Prompt, window, cx);
@@ -15311,7 +15187,7 @@ impl DeckApp {
         self.palette = Some(state.clone());
         self.palette_open = true;
         self.reset_palette_path();
-        self.settings_open = false;
+        self.settings.open = false;
         self.workspace_picker = None;
         self.show_overlay(Overlay::Palette, window, cx);
         window.defer(cx, move |window, cx| {
@@ -15415,572 +15291,6 @@ impl DeckApp {
             });
         })
         .detach();
-    }
-
-    /// Probe the resolved agent registry for the active host. The settings
-    /// list must be populated immediately from the catalog, while PATH and
-    /// version checks stay off the render thread.
-    fn scan_agents(&mut self, cx: &mut Context<Self>) {
-        if self.agents_scanning {
-            return;
-        }
-        self.agents_scanning = true;
-        cx.notify();
-        let client = self.server_client();
-        let registry = resolve_registry(&[], &[]);
-        let host_generation = self.host_generation;
-        let (tx, rx) = async_channel::bounded(1);
-        crate::runtime::runtime().spawn(async move {
-            let result = match client {
-                Some(client) => client
-                    .agent_discover()
-                    .await
-                    .map(|r| r.agents)
-                    .unwrap_or_else(|error| {
-                        log::warn!("agent.discover failed: {error}");
-                        Vec::new()
-                    }),
-                None => Vec::new(),
-            };
-            let _ = tx.send(result).await;
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.host_generation != host_generation {
-                    return;
-                }
-                this.agent_views = registry
-                    .into_iter()
-                    .filter_map(|agent| {
-                        use cob_server_protocol::AgentHealthDto;
-                        let entry = result
-                            .iter()
-                            .find(|entry| entry.id == agent.definition.id)?;
-                        Some(SettingsAgent {
-                            chat_available: crate::chat_pane::remote_agent_available(entry)
-                                && cob_agent::chat::driver(&entry.id).is_some(),
-                            view: AgentView {
-                                agent,
-                                installed: entry.installed,
-                                path: entry.path.as_ref().map(PathBuf::from),
-                                version: entry.version.clone(),
-                                health: match entry.health {
-                                    AgentHealthDto::Ok => AgentHealth::Ok,
-                                    AgentHealthDto::Missing => AgentHealth::Missing,
-                                    AgentHealthDto::ProbeFailed => AgentHealth::ProbeFailed,
-                                },
-                            },
-                        })
-                    })
-                    .collect();
-                this.agents_scanning = false;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn rescan_agents(&mut self, cx: &mut Context<Self>) {
-        self.agents_scanning = false;
-        self.agent_views.clear();
-        self.scan_agents(cx);
-    }
-
-    fn set_update_source(&mut self, source: updates::UpdateSource, cx: &mut Context<Self>) {
-        if cx.global::<Prefs>().update_source == source {
-            return;
-        }
-        if let UpdateDownload::Downloading { cancel, .. } = &self.update_download {
-            cancel.cancel();
-        }
-        self.update_download_generation = self.update_download_generation.wrapping_add(1);
-        self.update_generation = self.update_generation.wrapping_add(1);
-        prefs::update(cx, |prefs| prefs.update_source = source);
-        self.update_check = UpdateCheck::Idle;
-        self.update_download = UpdateDownload::Idle;
-        cx.notify();
-    }
-
-    /// Check the selected release host without holding up startup or the UI.
-    /// The request has its own timeout, and every transport/API/parse failure
-    /// lands in `UpdateCheck::Failed` rather than becoming an application
-    /// error.
-    fn check_updates(&mut self, window: &mut Window, notify: bool, cx: &mut Context<Self>) {
-        if self.update_check.is_checking() {
-            return;
-        }
-        if let UpdateDownload::Downloading { cancel, .. } = &self.update_download {
-            cancel.cancel();
-        }
-        self.update_download_generation = self.update_download_generation.wrapping_add(1);
-        self.update_download = UpdateDownload::Idle;
-        let source = cx.global::<Prefs>().update_source;
-        self.update_generation = self.update_generation.wrapping_add(1);
-        let generation = self.update_generation;
-        self.update_check = UpdateCheck::Checking;
-
-        let (tx, rx) = async_channel::bounded(1);
-        crate::runtime::runtime().spawn(async move {
-            let result = updates::check(source).await;
-            let _ = tx.send(result).await;
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.update_generation != generation {
-                    return;
-                }
-                if notify {
-                    match &result {
-                        UpdateCheck::UpToDate { version, .. } => {
-                            window.push_notification(
-                                Notification::success(tr_args(
-                                    "当前已是最新版本（{version}）",
-                                    &[("version", version.clone())],
-                                )),
-                                cx,
-                            );
-                        }
-                        UpdateCheck::Failed => {
-                            window.push_notification(
-                                Notification::error(tr("检查更新失败，请稍后重试")),
-                                cx,
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-                this.update_check = result;
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn start_update_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(release) = self.update_check.available_release().cloned() else {
-            return;
-        };
-        let Some(asset) = release.asset.clone() else {
-            cx.open_url(&release.url);
-            return;
-        };
-        let version = release.version;
-        let cancel = Cancellation::new();
-        self.update_download_generation = self.update_download_generation.wrapping_add(1);
-        let generation = self.update_download_generation;
-        self.update_download = UpdateDownload::Downloading {
-            progress: 0,
-            cancel: cancel.clone(),
-        };
-
-        let (tx, rx) = async_channel::bounded(16);
-        crate::runtime::runtime().spawn(async move {
-            updates::download_asset(asset, prefs::updates_dir(), cancel, tx).await;
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            while let Ok(event) = rx.recv().await {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if this.update_download_generation != generation {
-                        return;
-                    }
-                    match event {
-                        updates::DownloadEvent::Progress(progress) => {
-                            if let UpdateDownload::Downloading {
-                                progress: current, ..
-                            } = &mut this.update_download
-                            {
-                                *current = progress;
-                                cx.notify();
-                            }
-                        }
-                        updates::DownloadEvent::Finished(path) => {
-                            this.update_download = UpdateDownload::Downloaded {
-                                version: version.clone(),
-                                path,
-                            };
-                            window.push_notification(
-                                Notification::success(tr_args(
-                                    "版本 {version} 下载完成",
-                                    &[("version", version.clone())],
-                                )),
-                                cx,
-                            );
-                            cx.notify();
-                        }
-                        updates::DownloadEvent::Failed(error) => {
-                            log::warn!("update download failed: {error}");
-                            this.update_download = UpdateDownload::Failed {
-                                version: version.clone(),
-                            };
-                            window.push_notification(
-                                Notification::error(tr("下载更新失败，请稍后重试")),
-                                cx,
-                            );
-                            cx.notify();
-                        }
-                    }
-                });
-            }
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
-        let UpdateDownload::Downloading { cancel, .. } = &self.update_download else {
-            return;
-        };
-        cancel.cancel();
-        self.update_download_generation = self.update_download_generation.wrapping_add(1);
-        self.update_download = UpdateDownload::Idle;
-        cx.notify();
-    }
-
-    fn install_downloaded_update(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let titles = self.dirty_editor_titles(cx);
-        if titles.is_empty() {
-            self.launch_downloaded_update(path, window, cx);
-            return;
-        }
-        let risk = self.window_close_risk(cx);
-
-        self.pending_install = Some(path);
-        self.pending_window_close = true;
-        window.close_dialog(cx);
-        let view = cx.entity().downgrade();
-        window.defer(cx, move |window, cx| {
-            let _ = view.update(cx, |this, cx| {
-                this.confirm_window_close(titles, risk, window, cx);
-            });
-        });
-    }
-
-    fn launch_downloaded_update(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_install = None;
-        self.pending_window_close = false;
-        match crate::platform::launch_file(&path) {
-            Ok(()) => {
-                self.kill_all_sessions(cx);
-                cx.quit();
-            }
-            Err(error) => {
-                log::warn!("launch update installer {}: {error}", path.display());
-                window.push_notification(Notification::error(tr("无法启动更新安装程序")), cx);
-                cx.notify();
-            }
-        }
-    }
-
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_open = true;
-        self.settings_page = 0;
-        self.refresh_connection_status(cx);
-        self.settings_generation = self.settings_generation.wrapping_add(1);
-        self.reset_settings_keyboard_state();
-        self.recording_shortcut = None;
-        self.drop_palette();
-        self.workspace_picker = None;
-        self.scan_agents(cx);
-        self.show_overlay(Overlay::Settings, window, cx);
-        self.schedule_settings_focus(window, cx);
-        cx.notify();
-    }
-
-    fn reset_settings_keyboard_state(&mut self) {
-        self.settings_nav = None;
-        self.settings_search_focus = None;
-        self.settings_sidebar_focus = None;
-        self.settings_focus_goal = SettingsFocusGoal::Search;
-        self.settings_focus_applied = None;
-    }
-
-    /// Focus work has to wait for the Settings element to render its new
-    /// keyed state: the card is drawn on the frame after the request, and the
-    /// new tab stops are only in the rendered frame after that. The first
-    /// callback queues the second one, which applies the focus goal.
-    fn schedule_settings_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let weak = cx.entity().downgrade();
-        let generation = self.settings_generation;
-        window.on_next_frame(move |window, _cx| {
-            let weak = weak.clone();
-            window.on_next_frame(move |window, cx| {
-                let _ = weak.update(cx, |app, cx| {
-                    if app.settings_open && app.settings_generation == generation {
-                        app.apply_settings_focus(window, cx);
-                    }
-                });
-            });
-        });
-    }
-
-    fn apply_settings_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let anchor = self.settings_focus.clone();
-        anchor.focus(window, cx);
-        match self.settings_focus_goal {
-            SettingsFocusGoal::Search => {
-                window.focus_next(cx);
-                self.remember_settings_search(window, cx);
-            }
-            SettingsFocusGoal::Nav => {
-                // Capture the search box handle for content boundary checks
-                // while keeping focus on the non-tab-stop anchor.
-                window.focus_next(cx);
-                self.remember_settings_search(window, cx);
-                anchor.focus(window, cx);
-            }
-            SettingsFocusGoal::Content => {
-                window.focus_next(cx);
-                self.remember_settings_search(window, cx);
-                // gpui-kit 1.1 makes the Settings page list a keyboard tab
-                // stop between the search box and the page content.
-                window.focus_next(cx);
-                self.settings_sidebar_focus = window.focused(cx);
-                window.focus_next(cx);
-            }
-        }
-        self.settings_focus_applied = Some(self.settings_generation);
-        cx.notify();
-    }
-
-    fn remember_settings_search(&mut self, window: &Window, cx: &App) {
-        self.settings_search_focus = window
-            .focused(cx)
-            .map(|handle| (self.settings_generation, handle));
-    }
-
-    fn settings_search_focus_handle(&self) -> Option<FocusHandle> {
-        self.settings_search_focus
-            .as_ref()
-            .filter(|(generation, _)| *generation == self.settings_generation)
-            .map(|(_, handle)| handle.clone())
-    }
-
-    /// Whether keyboard focus is on a control of the active Settings page
-    /// (not the search box, the card anchor or a popup outside the card).
-    fn settings_content_focused(&self, window: &Window, cx: &App) -> bool {
-        let Some(focused) = window.focused(cx) else {
-            return false;
-        };
-        focused != self.settings_focus
-            && focused.tab_stop
-            && Some(&focused) != self.settings_search_focus_handle().as_ref()
-            && self.settings_sidebar_focus.as_ref() != Some(&focused)
-            && self.settings_focus.contains_focused(window, cx)
-    }
-
-    /// Select a Settings page in the sidebar with the arrow keys. The
-    /// gpui-kit Settings owns its selection, so a fresh generation mounts it
-    /// at `page` and the sidebar active state follows the keyboard.
-    fn enter_settings_nav(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let page = page.min(SETTINGS_PAGE_COUNT - 1);
-        self.settings_nav = Some(page);
-        self.settings_page = page;
-        self.settings_generation = self.settings_generation.wrapping_add(1);
-        self.settings_focus_goal = SettingsFocusGoal::Nav;
-        self.settings_focus_applied = None;
-        self.settings_search_focus = None;
-        self.settings_focus.focus(window, cx);
-        self.schedule_settings_focus(window, cx);
-        cx.notify();
-    }
-
-    fn leave_settings_nav_for_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_nav = None;
-        self.settings_focus_goal = SettingsFocusGoal::Search;
-        if self.settings_focus_applied == Some(self.settings_generation) {
-            self.apply_settings_focus(window, cx);
-        } else {
-            // The pending mount callback will apply the new goal.
-            self.settings_focus.focus(window, cx);
-            cx.notify();
-        }
-    }
-
-    fn enter_settings_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_nav.take().is_none() {
-            return;
-        }
-        self.settings_focus_goal = SettingsFocusGoal::Content;
-        if self.settings_focus_applied == Some(self.settings_generation) {
-            self.apply_settings_focus(window, cx);
-        } else {
-            // The pending mount callback will apply the new goal.
-            cx.notify();
-        }
-    }
-
-    /// Move focus to the next or previous control on the active Settings
-    /// page, staying inside the page (the search box and dialog chrome are
-    /// boundaries, not neighbors).
-    fn move_settings_content_focus(
-        &mut self,
-        forward: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let before = window.focused(cx);
-        if forward {
-            window.focus_next(cx);
-        } else {
-            window.focus_prev(cx);
-        }
-        if !self.settings_content_focused(window, cx) {
-            if let Some(handle) = before {
-                handle.focus(window, cx);
-            }
-        }
-    }
-
-    /// Keyboard handling for the Settings page list and page content.
-    /// Tab and arrow keys move through the page list while it is selected;
-    /// in the content, Tab and Enter keep their native component behavior.
-    /// Returns true when the keystroke was consumed.
-    fn settings_key_navigation(
-        &mut self,
-        keystroke: &gpui_kit::Keystroke,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let key = keystroke.key.to_ascii_lowercase();
-        let unmodified = !keystroke.modifiers.control
-            && !keystroke.modifiers.alt
-            && !keystroke.modifiers.platform;
-        let plain = unmodified && !keystroke.modifiers.shift;
-
-        if self.settings_nav.is_some() && !self.settings_focus.is_focused(window) {
-            self.settings_nav = None;
-            cx.notify();
-        }
-
-        if let Some(page) = self.settings_nav {
-            if unmodified && key == "tab" {
-                if keystroke.modifiers.shift {
-                    if page > 0 {
-                        self.enter_settings_nav(page - 1, window, cx);
-                    } else {
-                        self.leave_settings_nav_for_search(window, cx);
-                    }
-                } else if page + 1 < SETTINGS_PAGE_COUNT {
-                    self.enter_settings_nav(page + 1, window, cx);
-                } else {
-                    self.enter_settings_content(window, cx);
-                }
-                return true;
-            }
-            if !plain {
-                return false;
-            }
-            match key.as_str() {
-                "down" => {
-                    let next = if page + 1 < SETTINGS_PAGE_COUNT {
-                        page + 1
-                    } else {
-                        0
-                    };
-                    self.enter_settings_nav(next, window, cx);
-                    return true;
-                }
-                "up" => {
-                    let prev = if page > 0 {
-                        page - 1
-                    } else {
-                        SETTINGS_PAGE_COUNT - 1
-                    };
-                    self.enter_settings_nav(prev, window, cx);
-                    return true;
-                }
-                "home" => {
-                    self.enter_settings_nav(0, window, cx);
-                    return true;
-                }
-                "end" => {
-                    self.enter_settings_nav(SETTINGS_PAGE_COUNT - 1, window, cx);
-                    return true;
-                }
-                "enter" | "right" => {
-                    self.enter_settings_content(window, cx);
-                    return true;
-                }
-                "left" => return true,
-                _ => {}
-            }
-            return false;
-        }
-
-        let search_focused = self
-            .settings_search_focus_handle()
-            .is_some_and(|handle| handle.is_focused(window));
-        if search_focused {
-            if plain && key == "left" {
-                let query_empty = window
-                    .focused_input(cx)
-                    .is_some_and(|input| input.value(cx).is_empty());
-                if query_empty {
-                    let page = self.settings_page;
-                    self.enter_settings_nav(page, window, cx);
-                    return true;
-                }
-            }
-            if plain && key == "tab" {
-                let query_empty = window
-                    .focused_input(cx)
-                    .is_some_and(|input| input.value(cx).is_empty());
-                if query_empty {
-                    self.enter_settings_nav(0, window, cx);
-                    return true;
-                }
-                if !keystroke.modifiers.shift {
-                    // Skip the Settings page list, which gpui-kit 1.1 puts
-                    // between the search box and the page content in the tab
-                    // order. Tab from a filtered search still enters the
-                    // matching content first.
-                    window.focus_next(cx);
-                    self.settings_sidebar_focus = window.focused(cx);
-                    window.focus_next(cx);
-                    cx.notify();
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        if plain && self.settings_content_focused(window, cx) {
-            match key.as_str() {
-                "left" => {
-                    let page = self.settings_page;
-                    self.enter_settings_nav(page, window, cx);
-                    return true;
-                }
-                "up" => {
-                    self.move_settings_content_focus(false, window, cx);
-                    return true;
-                }
-                "down" => {
-                    self.move_settings_content_focus(true, window, cx);
-                    return true;
-                }
-                _ => {}
-            }
-        }
-
-        false
     }
 
     fn recent_workspaces_path(&self) -> PathBuf {
@@ -16089,7 +15399,7 @@ impl DeckApp {
             connecting_host: None,
             error: None,
         });
-        self.settings_open = false;
+        self.settings.open = false;
         self.drop_palette();
         self.show_overlay(Overlay::SshForm, window, cx);
         window.defer(cx, move |window, cx| {
@@ -16702,9 +16012,9 @@ impl DeckApp {
     }
 
     fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_open = false;
+        self.settings.open = false;
         self.reset_settings_keyboard_state();
-        self.recording_shortcut = None;
+        self.settings.recording_shortcut = None;
         if self.palette_open {
             // The entity stays mounted only to paint its exit transition;
             // input stops here and `focus_active_tab` below moves focus away.
@@ -16823,152 +16133,6 @@ impl DeckApp {
         }
     }
 
-    fn refresh_connection_status(&mut self, cx: &mut Context<Self>) {
-        self.status_request = self.status_request.wrapping_add(1);
-        let request = self.status_request;
-        self.deployed_version = None;
-        cx.notify();
-        let space = self.current_space();
-        let terminal = space
-            .and_then(Space::active_pane)
-            .and_then(PaneItem::terminal)
-            .map(|pane| pane.read(cx).transport_label())
-            .unwrap_or_else(|| tr("当前面板不是终端"));
-        let mut rows = vec![
-            (
-                "CobDeck".to_string(),
-                format!(
-                    "{} · {} / {}",
-                    cob_brand::VERSION,
-                    std::env::consts::OS,
-                    std::env::consts::ARCH
-                ),
-            ),
-            (tr("当前终端"), terminal),
-        ];
-        let Some(remote) = &self.remote else {
-            rows.push((
-                tr("工作区服务"),
-                if self.is_remote() {
-                    tr("未连接")
-                } else {
-                    tr("本地工作区")
-                },
-            ));
-            self.connection_rows = rows;
-            return;
-        };
-        rows.push((
-            "SSH".into(),
-            if remote.control.is_connected_now() {
-                remote.label()
-            } else {
-                tr("未连接")
-            },
-        ));
-        let generation = self.host_generation;
-        if remote.control.is_connected_now() {
-            let control = remote.control.clone();
-            let home = remote.home.clone();
-            let probe = crate::runtime::runtime().spawn(async move {
-                crate::remote_server::deployed_version(&control, &home).await
-            });
-            cx.spawn(async move |this, cx| {
-                let result = probe.await;
-                let _ = this.update(cx, |app, cx| {
-                    if app.host_generation == generation && app.status_request == request && app.settings_open {
-                        app.deployed_version = Some(match result {
-                            Ok(Ok(version)) => version,
-                            _ => tr("未检测到可用的当前版本"),
-                        });
-                        cx.notify();
-                    }
-                });
-            }).detach();
-        }
-        let Some(client) = remote.client.clone().filter(|client| !client.is_closed())
-            .or_else(|| space.and_then(|s| s.backend.as_ref()).map(ServerFs::client).filter(|c| !c.is_closed()))
-        else {
-            rows.push((
-                tr("工作区服务"),
-                if space.is_some_and(|s| s.backend_connecting) {
-                    tr("正在准备")
-                } else {
-                    tr("服务不可用")
-                },
-            ));
-            self.connection_rows = rows;
-            return;
-        };
-        if client.is_session_host() {
-            rows.push(("Session Host".into(), client.welcome().server_version.clone()));
-        }
-        let Some(service) = client.workspace_channel() else {
-            rows.push((tr("运行中版本"), tr("Server 未运行")));
-            self.connection_rows = rows;
-            return;
-        };
-        use crate::remote_server::{UpgradeState, upgrade_state};
-        let welcome = service.welcome();
-        rows.push((tr("运行中版本"), welcome.server_version.clone()));
-        let status = match upgrade_state(&welcome.server_version, &welcome.capabilities) {
-            UpgradeState::Current => tr("版本一致"),
-            UpgradeState::Newer => tr("服务端版本较新，保留当前服务"),
-            UpgradeState::Unknown => tr("无法识别运行中版本"),
-            UpgradeState::Legacy => tr("旧服务不支持自动升级，请保存会话后重启服务"),
-            UpgradeState::Pending => tr("等待服务空闲后升级"),
-        };
-        rows.push((tr("升级状态"), status));
-        self.connection_rows = rows.clone();
-        self.connection_rows
-            .push(("Server RPC".into(), tr("连接中")));
-        let ws = self.active_ws.clone();
-        let probe = crate::runtime::runtime().spawn(async move {
-            let started = std::time::Instant::now();
-            // Only limit the UI wait. Let the client clean up its pending RPC on timeout.
-            let health = tokio::spawn(async move { client.health().await });
-            let result = tokio::time::timeout(Duration::from_secs(3), health).await;
-            (result, started.elapsed().as_millis())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = probe.await;
-            let _ = this.update(cx, |app, cx| {
-                if app.host_generation != generation
-                    || app.active_ws != ws
-                    || app.status_request != request
-                    || !app.settings_open
-                {
-                    return;
-                }
-                match result {
-                    Ok((Ok(Ok(Ok(info))), ms)) => {
-                        rows.push((
-                            "Server RPC".into(),
-                            format!("{} · {} · {ms} ms", tr("已响应"), info.status),
-                        ));
-                        rows.push((
-                            tr("服务端平台"),
-                            format!("{} / {}", info.platform.os, info.platform.arch),
-                        ));
-                        rows.push((tr("协议版本"), info.protocol_version.to_string()));
-                        rows.push((tr("运行时间（秒）"), (info.uptime_ms / 1000).to_string()));
-                    }
-                    Ok((Err(_), _)) => rows.push(("Server RPC".into(), tr("健康检查超时"))),
-                    Ok((Ok(Ok(Err(error))), _)) => rows.push((
-                        "Server RPC".into(),
-                        format!("{} · {error}", tr("健康检查失败")),
-                    )),
-                    Ok((Ok(Err(_)), _)) | Err(_) => {
-                        rows.push(("Server RPC".into(), tr("健康检查失败")))
-                    }
-                }
-                app.connection_rows = rows;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn run_command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         // Close first: commands that open another overlay must not be closed
         // by the tail of this function.
@@ -17061,7 +16225,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         if event.keystroke.key == "escape"
-            && (self.settings_open
+            && (self.settings.open
                 || self.workspace_picker.is_some()
                 || self.ssh_form.is_some()
                 || self.prompt.is_some())
@@ -17084,34 +16248,8 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.settings_open {
-            if let Some(action) = self.recording_shortcut.clone() {
-                let key = keystroke.key.to_ascii_lowercase();
-                if key == "escape" {
-                    self.recording_shortcut = None;
-                } else if matches!(key.as_str(), "backspace" | "delete")
-                    && !keystroke.modifiers.control
-                    && !keystroke.modifiers.alt
-                    && !keystroke.modifiers.platform
-                {
-                    prefs::set_shortcut(cx, action, String::new());
-                    self.recording_shortcut = None;
-                } else if shortcut_can_record(keystroke) {
-                    prefs::set_shortcut(cx, action, prefs::format_shortcut(keystroke));
-                    self.recording_shortcut = None;
-                }
-                cx.notify();
-                return true;
-            }
-            if let Some(page) = settings_page_shortcut(keystroke) {
-                self.settings_page = page;
-                self.settings_generation = self.settings_generation.wrapping_add(1);
-                self.reset_settings_keyboard_state();
-                self.schedule_settings_focus(window, cx);
-                cx.notify();
-                return true;
-            }
-            return self.settings_key_navigation(keystroke, window, cx);
+        if self.settings.open {
+            return self.handle_settings_shortcut(keystroke, window, cx);
         }
 
         if self.tool_visible
@@ -17172,7 +16310,7 @@ impl DeckApp {
             self.close_overlays(window, cx);
             return true;
         }
-        if action == "settings" && self.settings_open {
+        if action == "settings" && self.settings.open {
             self.close_overlays(window, cx);
             return true;
         }
@@ -17223,7 +16361,7 @@ impl DeckApp {
     }
 
     fn any_overlay_open(&self) -> bool {
-        self.settings_open
+        self.settings.open
             || self.palette_active()
             || self.workspace_picker.is_some()
             || self.ssh_form.is_some()
@@ -17913,13 +17051,13 @@ mod deferred_restore_tests {
                 assert!(app.remote.as_ref().unwrap().client.is_none());
                 let generation = app.host_generation;
                 app.reinstall_server(generation.wrapping_add(1), window, cx);
-                assert!(!app.reinstalling_server);
+                assert!(!app.settings.reinstalling_server);
                 app.reinstall_server(generation, window, cx);
-                assert!(app.reinstalling_server);
+                assert!(app.settings.reinstalling_server);
             });
         });
         // The SSH fixture has no Server asset support. A failed repair must allow retry.
-        assert!(wait_for_app(cx, &app, |app| !app.reinstalling_server));
+        assert!(wait_for_app(cx, &app, |app| !app.settings.reinstalling_server));
         server.disconnect_all();
     }
 
@@ -18794,7 +17932,7 @@ impl Render for DeckApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
-                if this.settings_open {
+                if this.settings.open {
                     this.close_overlays(window, cx);
                 } else {
                     this.open_settings(window, cx);
@@ -20267,9 +19405,9 @@ mod session_pane_zoom_tests {
         let mut shell = open_shell(cx);
         shell.cx.update(|window, cx| {
             shell.app.update(cx, |app, cx| {
-                app.agents_scanning = true;
+                app.settings.agents_scanning = true;
                 app.open_settings(window, cx);
-                app.connection_rows.extend([
+                app.settings.connection_rows.extend([
                     ("SSH".into(), "test@example".into()),
                     ("Server RPC".into(), "ok".into()),
                     ("Server".into(), "linux / x86_64".into()),
@@ -20284,7 +19422,7 @@ mod session_pane_zoom_tests {
         shell.cx.update(|_, cx| {
             shell.app.update(cx, |app, cx| {
                 app.refresh_connection_status(cx);
-                assert!(!app.connection_rows.iter().any(|(k, _)| k == "Server RPC"));
+                assert!(!app.settings.connection_rows.iter().any(|(k, _)| k == "Server RPC"));
             });
         });
         draw_settings(&mut shell);
@@ -20444,7 +19582,7 @@ mod session_pane_zoom_tests {
         shell.cx.update(|_, cx| {
             shell.app.update(cx, |app, _| {
                 // Keep the agent PATH scan out of the GPUI test scheduler.
-                app.agents_scanning = true;
+                app.settings.agents_scanning = true;
             });
         });
         shell.cx.update(|window, cx| {
@@ -20465,8 +19603,8 @@ mod session_pane_zoom_tests {
         shell.cx.simulate_keystrokes("ctrl-2");
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_page, 1);
-            assert!(app.settings_open);
+            assert_eq!(app.settings.page, 1);
+            assert!(app.settings.open);
         });
         draw_settings(&mut shell);
         shell.cx.simulate_input("no-such-setting");
@@ -20483,8 +19621,8 @@ mod session_pane_zoom_tests {
         draw_settings(&mut shell);
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_page, 0);
-            assert_eq!(app.settings_nav, None);
+            assert_eq!(app.settings.page, 0);
+            assert_eq!(app.settings.nav, None);
             assert!(
                 app.settings_search_focus_handle()
                     .expect("search handle")
@@ -20498,29 +19636,29 @@ mod session_pane_zoom_tests {
         draw_settings(&mut shell);
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_nav, Some(0));
-            assert_eq!(app.settings_page, 0);
-            assert!(app.settings_focus.is_focused(window));
+            assert_eq!(app.settings.nav, Some(0));
+            assert_eq!(app.settings.page, 0);
+            assert!(app.settings.focus.is_focused(window));
         });
         shell.cx.simulate_keystrokes("tab");
         draw_settings(&mut shell);
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_nav, Some(1));
-            assert_eq!(app.settings_page, 1);
+            assert_eq!(app.settings.nav, Some(1));
+            assert_eq!(app.settings.page, 1);
         });
         shell.cx.simulate_keystrokes("shift-tab");
         draw_settings(&mut shell);
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_nav, Some(0));
-            assert_eq!(app.settings_page, 0);
+            assert_eq!(app.settings.nav, Some(0));
+            assert_eq!(app.settings.page, 0);
         });
         shell.cx.simulate_keystrokes("shift-tab");
         draw_settings(&mut shell);
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_nav, None);
+            assert_eq!(app.settings.nav, None);
             assert!(
                 app.settings_search_focus_handle()
                     .expect("search handle")
@@ -20533,9 +19671,9 @@ mod session_pane_zoom_tests {
         draw_settings(&mut shell);
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_nav, Some(0));
-            assert_eq!(app.settings_page, 0);
-            assert!(app.settings_focus.is_focused(window));
+            assert_eq!(app.settings.nav, Some(0));
+            assert_eq!(app.settings.page, 0);
+            assert!(app.settings.focus.is_focused(window));
         });
 
         // Up/Down select pages in the sidebar; Right enters page content.
@@ -20543,15 +19681,15 @@ mod session_pane_zoom_tests {
         draw_settings(&mut shell);
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_nav, Some(1));
-            assert_eq!(app.settings_page, 1);
+            assert_eq!(app.settings.nav, Some(1));
+            assert_eq!(app.settings.page, 1);
         });
         shell.cx.simulate_keystrokes("up");
         draw_settings(&mut shell);
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_nav, Some(0));
-            assert_eq!(app.settings_page, 0);
+            assert_eq!(app.settings.nav, Some(0));
+            assert_eq!(app.settings.page, 0);
         });
         shell.cx.simulate_keystrokes("down");
         draw_settings(&mut shell);
@@ -20559,8 +19697,8 @@ mod session_pane_zoom_tests {
         draw_settings(&mut shell);
         let page_one_first = shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_nav, None);
-            assert_eq!(app.settings_page, 1);
+            assert_eq!(app.settings.nav, None);
+            assert_eq!(app.settings.page, 1);
             assert!(app.settings_content_focused(window, cx));
             window.focused(cx).expect("first page control")
         });
@@ -20601,14 +19739,14 @@ mod session_pane_zoom_tests {
         draw_settings(&mut shell);
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_nav, Some(1));
-            assert!(app.settings_focus.is_focused(window));
+            assert_eq!(app.settings.nav, Some(1));
+            assert!(app.settings.focus.is_focused(window));
         });
         shell.cx.simulate_keystrokes("enter");
         draw_settings(&mut shell);
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_nav, None);
+            assert_eq!(app.settings.nav, None);
             assert!(app.settings_content_focused(window, cx));
         });
 
@@ -20621,15 +19759,15 @@ mod session_pane_zoom_tests {
         draw_settings(&mut shell);
         shell.cx.update(|_, cx| {
             assert_eq!(
-                shell.app.read(cx).settings_nav,
-                Some(crate::app::SETTINGS_PAGE_COUNT - 1)
+                shell.app.read(cx).settings.nav,
+                Some(crate::app::settings::SETTINGS_PAGE_COUNT - 1)
             );
         });
         shell.cx.simulate_keystrokes("tab");
         draw_settings(&mut shell);
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_nav, None);
+            assert_eq!(app.settings.nav, None);
             assert!(app.settings_content_focused(window, cx));
         });
 
@@ -20639,7 +19777,7 @@ mod session_pane_zoom_tests {
         shell.cx.simulate_keystrokes("left");
         draw_settings(&mut shell);
         shell.cx.update(|_, cx| {
-            assert_eq!(shell.app.read(cx).settings_nav, Some(0));
+            assert_eq!(shell.app.read(cx).settings.nav, Some(0));
         });
         let card = shell
             .cx
@@ -20660,8 +19798,8 @@ mod session_pane_zoom_tests {
         );
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_nav, None);
-            assert!(app.settings_open);
+            assert_eq!(app.settings.nav, None);
+            assert!(app.settings.open);
         });
 
         // A filtered search sends Tab to the matching content, not the list.
@@ -20674,7 +19812,7 @@ mod session_pane_zoom_tests {
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
             assert_eq!(
-                app.settings_nav, None,
+                app.settings.nav, None,
                 "a filtered search tab goes to the matching content, not the page list"
             );
             assert!(app.settings_content_focused(window, cx));
@@ -20695,7 +19833,7 @@ mod session_pane_zoom_tests {
         draw_settings(&mut shell);
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
-            assert!(app.settings_open);
+            assert!(app.settings.open);
             assert!(
                 !app.settings_content_focused(window, cx),
                 "Enter on the dropdown moves focus to its popup menu"
@@ -20720,7 +19858,7 @@ mod session_pane_zoom_tests {
         assert!(shell.cx.debug_bounds("theme-preview-candidate").is_some());
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_nav, None);
+            assert_eq!(app.settings.nav, None);
             assert!(!app.settings_content_focused(window, cx));
             assert_eq!(cx.global::<Prefs>().theme_package().id, original.id);
         });
@@ -20729,7 +19867,7 @@ mod session_pane_zoom_tests {
         assert!(shell.cx.debug_bounds("theme-grid").is_none());
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
-            assert!(app.settings_open);
+            assert!(app.settings.open);
             assert!(app.settings_content_focused(window, cx));
             assert_eq!(cx.global::<Prefs>().theme_package().id, original.id);
         });
@@ -20764,7 +19902,7 @@ mod session_pane_zoom_tests {
         let mut shell = open_shell(cx);
         shell.cx.update(|_, cx| {
             shell.app.update(cx, |app, _| {
-                app.agents_scanning = true;
+                app.settings.agents_scanning = true;
             });
         });
         shell.cx.update(|window, cx| {
@@ -20786,7 +19924,7 @@ mod session_pane_zoom_tests {
         draw_settings(&mut shell);
         let focused = shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
-            assert_eq!(app.settings_page, 2);
+            assert_eq!(app.settings.page, 2);
             assert!(app.settings_content_focused(window, cx));
             window.focused(cx).expect("switch control")
         });
@@ -20804,7 +19942,7 @@ mod session_pane_zoom_tests {
                 !before,
                 "Enter toggles the focused switch like a click"
             );
-            assert!(app.settings_open);
+            assert!(app.settings.open);
         });
         // Toggle back so the shared prefs file keeps its original value.
         press_settings_key(&mut shell, "enter");
@@ -21103,7 +20241,7 @@ mod session_pane_zoom_tests {
         shell.cx.update(|window, cx| {
             cx.global_mut::<Prefs>().default_chat_agent = "gemini".into();
             shell.app.update(cx, |app, cx| {
-                app.agents_scanning = true;
+                app.settings.agents_scanning = true;
                 app.open_settings(window, cx);
             });
         });
@@ -21120,28 +20258,28 @@ mod session_pane_zoom_tests {
         shell.cx.update(|window, cx| {
             assert!(picker(window).label().unwrap().ends_with(&tr("默认")));
             shell.app.update(cx, |app, cx| {
-                app.agent_views = super::resolve_registry(&[], &[])
+                app.settings.agent_views = cob_agent::resolve_registry(&[], &[])
                     .into_iter()
                     .map(|agent| {
                         let installed =
                             matches!(agent.definition.id.as_str(), "claude" | "codex" | "gemini");
-                        super::SettingsAgent {
+                        super::settings::SettingsAgent {
                             chat_available: installed && agent.definition.id != "claude",
-                            view: super::AgentView {
+                            view: cob_agent::AgentView {
                                 agent,
                                 installed,
                                 path: None,
                                 version: None,
                                 health: if installed {
-                                    super::AgentHealth::Ok
+                                    cob_agent::AgentHealth::Ok
                                 } else {
-                                    super::AgentHealth::Missing
+                                    cob_agent::AgentHealth::Missing
                                 },
                             },
                         }
                     })
                     .collect();
-                app.agents_scanning = false;
+                app.settings.agents_scanning = false;
                 cx.notify();
             });
         });
@@ -22216,7 +21354,8 @@ mod session_pane_zoom_tests {
 
 #[cfg(test)]
 mod overlay_tests {
-    use super::{Overlay, SETTINGS_PAGE_COUNT, settings_page_shortcut};
+    use super::Overlay;
+    use super::settings::{SETTINGS_PAGE_COUNT, settings_page_shortcut};
 
     #[test]
     fn the_command_palette_is_inline_while_dialogs_keep_the_dialog_layer() {
@@ -24557,9 +23696,9 @@ impl DeckApp {
         }
         match overlay {
             Overlay::Settings => {
-                self.settings_open = false;
+                self.settings.open = false;
                 self.reset_settings_keyboard_state();
-                self.recording_shortcut = None;
+                self.settings.recording_shortcut = None;
             }
             Overlay::Palette => {
                 self.drop_palette();
@@ -24598,45 +23737,6 @@ impl DeckApp {
             Overlay::SshForm => self.ssh_form_card(window, cx),
             Overlay::Prompt => self.prompt_card(cx),
         }
-    }
-
-    fn settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .id("v1-settings-card")
-            .debug_selector(|| "v1-settings-card".into())
-            .key_context("SettingsCard")
-            .track_focus(&self.settings_focus)
-            .occlude()
-            .w_full()
-            .h(px(600.0))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
-                    if this.settings_nav.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(settings_view(
-                cx.entity().downgrade(),
-                self.settings_page,
-                {
-                    let mut rows = self.connection_rows.clone();
-                    if self.remote.as_ref().is_some_and(|r| r.control.is_connected_now()) {
-                        let version = self.deployed_version.clone().unwrap_or_else(|| tr("检测中…"));
-                        rows.insert(rows.len().min(3), (tr("已部署版本"), version));
-                    }
-                    rows
-                },
-                self.settings_generation,
-                self.recording_shortcut.clone(),
-                self.agent_views.clone(),
-                self.agents_scanning,
-                self.update_check.clone(),
-                self.update_channel_select.clone(),
-                self.update_download.clone(),
-                self.terminal_title_button_editor.clone(),
-            ))
     }
 
     /// The gpui-kit command palette: `CommandState` owns the query field,
@@ -25333,1525 +24433,6 @@ impl DeckApp {
     }
 }
 
-fn shortcut_item(
-    app: WeakEntity<DeckApp>,
-    action: &'static str,
-    label: impl Into<SharedString>,
-    recording: Option<&str>,
-) -> SettingItem {
-    let recording = recording.map(str::to_string);
-    SettingItem::new(
-        label,
-        SettingField::<SharedString>::render(move |_, _window, cx| {
-            let prefs = cx.global::<Prefs>();
-            let chord = prefs.shortcuts.get(action).cloned().unwrap_or_default();
-            let is_recording = recording.as_deref() == Some(action);
-            let conflict = prefs::shortcut_conflict(&prefs.shortcuts, action);
-            let display = if is_recording {
-                tr("按下快捷键…").to_string()
-            } else if chord.is_empty() {
-                tr("未绑定").to_string()
-            } else if conflict {
-                tr_args("{keys}（冲突）", &[("keys", chord)])
-            } else {
-                chord
-            };
-            let recorder = app.clone();
-            Button::new(SharedString::from(format!("v1-shortcut-{action}")))
-                .outline()
-                .small()
-                .w(px(160.0))
-                .label(display)
-                .on_click(move |_, window, cx| {
-                    let action = action.to_string();
-                    let _ = recorder.update(cx, |this, cx| {
-                        this.recording_shortcut = Some(action);
-                        window.focus(&this.root_focus, cx);
-                        cx.notify();
-                    });
-                })
-        }),
-    )
-    .keywords(["快捷键", "shortcut", action])
-}
-
-fn shortcut_section_header(
-    app: WeakEntity<DeckApp>,
-    title: impl Into<SharedString>,
-    id: &'static str,
-    tooltip: &'static str,
-    group: prefs::ShortcutGroup,
-) -> SettingItem {
-    let title = title.into();
-    SettingItem::render(move |_, _, _| {
-        let reset_app = app.clone();
-        h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .child(Label::new(title.clone()).text_sm())
-            .child(
-                Button::new(id)
-                    .ghost()
-                    .small()
-                    .icon(IconName::RotateCcw)
-                    .tooltip(tr(tooltip))
-                    .on_click(move |_, window, cx| {
-                        confirm_reset_shortcuts(reset_app.clone(), group, window, cx);
-                    }),
-            )
-    })
-    .keywords(["快捷键", tooltip, "reset"])
-}
-
-fn settings_label_item(label: impl Into<SharedString>, top_gap: bool) -> SettingItem {
-    let label = label.into();
-    SettingItem::render(move |_, _, cx| {
-        div().w_full().when(top_gap, |this| this.pt_4()).child(
-            Label::new(label.clone())
-                .text_sm()
-                .text_color(cx.theme().muted_foreground),
-        )
-    })
-}
-
-fn confirm_reset_shortcuts(
-    app: WeakEntity<DeckApp>,
-    group: prefs::ShortcutGroup,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let (title, body) = match group {
-        prefs::ShortcutGroup::Global => (
-            "恢复默认全局快捷键？",
-            "全局与窗格的自定义快捷键将恢复为默认设置，此操作无法撤销。",
-        ),
-        prefs::ShortcutGroup::Terminal => (
-            "恢复默认终端快捷键？",
-            "终端编辑的自定义快捷键将恢复为默认设置，此操作无法撤销。",
-        ),
-    };
-    window.open_dialog(cx, move |dialog, _window, _cx| {
-        let app = app.clone();
-        dialog
-            .title(tr(title))
-            .w(px(460.0))
-            .child(Label::new(tr(body)).text_sm())
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        Button::new("v1-reset-shortcuts-cancel")
-                            .label(tr("取消"))
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("v1-reset-shortcuts-confirm")
-                            .danger()
-                            .label(tr("恢复默认"))
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                let app = app.clone();
-                                window.defer(cx, move |_window, cx| {
-                                    prefs::reset_shortcut_group(cx, group);
-                                    let _ = app.update(cx, |_, cx| cx.notify());
-                                });
-                            }),
-                    ),
-            )
-    });
-}
-
-fn terminal_selection_options() -> Vec<(SharedString, SharedString)> {
-    vec![
-        (
-            SharedString::from("copy-and-clear"),
-            SharedString::from(tr("复制并取消选中")),
-        ),
-        (
-            SharedString::from("copy-and-keep"),
-            SharedString::from(tr("复制并保留选中")),
-        ),
-        (
-            SharedString::from("keep-only"),
-            SharedString::from(tr("仅保留选中")),
-        ),
-    ]
-}
-
-fn terminal_selection_id(action: prefs::TerminalSelectionAction) -> &'static str {
-    match action {
-        prefs::TerminalSelectionAction::CopyAndClear => "copy-and-clear",
-        prefs::TerminalSelectionAction::CopyAndKeep => "copy-and-keep",
-        prefs::TerminalSelectionAction::KeepOnly => "keep-only",
-    }
-}
-
-fn terminal_right_click_options() -> Vec<(SharedString, SharedString)> {
-    vec![
-        (SharedString::from("paste"), SharedString::from(tr("粘贴"))),
-        (
-            SharedString::from("copy-or-paste"),
-            SharedString::from(tr("有选中内容时复制，否则粘贴")),
-        ),
-        (
-            SharedString::from("show-menu"),
-            SharedString::from(tr("显示菜单")),
-        ),
-        (SharedString::from("none"), SharedString::from(tr("无操作"))),
-    ]
-}
-
-fn terminal_right_click_id(action: prefs::TerminalRightClickAction) -> &'static str {
-    match action {
-        prefs::TerminalRightClickAction::Paste => "paste",
-        prefs::TerminalRightClickAction::CopyOrPaste => "copy-or-paste",
-        prefs::TerminalRightClickAction::ShowMenu => "show-menu",
-        prefs::TerminalRightClickAction::None => "none",
-    }
-}
-
-fn terminal_middle_click_options() -> Vec<(SharedString, SharedString)> {
-    vec![
-        (SharedString::from("none"), SharedString::from(tr("无操作"))),
-        (SharedString::from("paste"), SharedString::from(tr("粘贴"))),
-        (
-            SharedString::from("copy-or-paste"),
-            SharedString::from(tr("有选中内容时复制，否则粘贴")),
-        ),
-    ]
-}
-
-fn terminal_middle_click_id(action: prefs::TerminalMiddleClickAction) -> &'static str {
-    match action {
-        prefs::TerminalMiddleClickAction::None => "none",
-        prefs::TerminalMiddleClickAction::Paste => "paste",
-        prefs::TerminalMiddleClickAction::CopyOrPaste => "copy-or-paste",
-    }
-}
-
-fn status_motion_options() -> Vec<(SharedString, SharedString)> {
-    vec![
-        (
-            SharedString::from("system"),
-            SharedString::from(tr("跟随系统")),
-        ),
-        (
-            SharedString::from("always"),
-            SharedString::from(tr("始终开启")),
-        ),
-        (SharedString::from("off"), SharedString::from(tr("关闭"))),
-    ]
-}
-
-fn status_motion_id(mode: prefs::StatusMotionMode) -> &'static str {
-    match mode {
-        prefs::StatusMotionMode::System => "system",
-        prefs::StatusMotionMode::Always => "always",
-        prefs::StatusMotionMode::Off => "off",
-    }
-}
-
-fn auto_save_id(mode: prefs::AutoSaveMode) -> &'static str {
-    match mode {
-        prefs::AutoSaveMode::Off => "off",
-        prefs::AutoSaveMode::AfterDelay => "after-delay",
-        prefs::AutoSaveMode::OnFocusChange => "on-focus-change",
-        prefs::AutoSaveMode::OnWindowChange => "on-window-change",
-    }
-}
-
-fn auto_save_from_id(id: &str) -> prefs::AutoSaveMode {
-    match id {
-        "off" => prefs::AutoSaveMode::Off,
-        "on-focus-change" => prefs::AutoSaveMode::OnFocusChange,
-        "on-window-change" => prefs::AutoSaveMode::OnWindowChange,
-        _ => prefs::AutoSaveMode::AfterDelay,
-    }
-}
-
-fn auto_save_options() -> Vec<(SharedString, SharedString)> {
-    [
-        ("off", tr("关闭")),
-        ("after-delay", tr("延迟后")),
-        ("on-focus-change", tr("焦点变化时")),
-        ("on-window-change", tr("窗口失焦时")),
-    ]
-    .into_iter()
-    .map(|(id, label)| (SharedString::from(id), SharedString::from(label)))
-    .collect()
-}
-
-fn workspace_session_idle_options() -> Vec<(SharedString, SharedString)> {
-    prefs::WORKSPACE_SESSION_IDLE_DAY_OPTIONS
-        .iter()
-        .map(|days| {
-            (
-                SharedString::from(days.to_string()),
-                SharedString::from(tr_args("{days} 天", &[("days", days.to_string())])),
-            )
-        })
-        .collect()
-}
-
-/// Settings pages in sidebar order; Ctrl+1..8 jump to them.
-const SETTINGS_PAGE_COUNT: usize = 8;
-
-/// Where the mounted Settings generation should put keyboard focus.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsFocusGoal {
-    /// The search box.
-    Search,
-    /// The page list (keyboard navigation highlight).
-    Nav,
-    /// The first control of the active page.
-    Content,
-}
-
-fn settings_page_shortcut(keystroke: &gpui_kit::Keystroke) -> Option<usize> {
-    if !keystroke.modifiers.control
-        || keystroke.modifiers.shift
-        || keystroke.modifiers.alt
-        || keystroke.modifiers.platform
-    {
-        return None;
-    }
-    let digit = keystroke.key.parse::<usize>().ok()?;
-    if !(1..=SETTINGS_PAGE_COUNT).contains(&digit) {
-        return None;
-    }
-    Some(digit - 1)
-}
-
-fn connection_card(app: WeakEntity<DeckApp>, rows: Vec<(String, String)>) -> SettingItem {
-    SettingItem::render(move |_, _, cx| {
-        let repair = app.upgrade().and_then(|entity| {
-            let this = entity.read(cx);
-            let remote = this.remote.as_ref()?;
-            let generation = this.host_generation;
-            let app = app.clone();
-            Some(
-                Button::new("reinstall-server")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Upload)
-                    .tooltip(if this.reinstalling_server {
-                        tr("正在上传 Server…")
-                    } else {
-                        if remote.client.as_ref().is_some_and(|c| c.is_session_host() && !c.is_closed()) {
-                            tr_args("重新上传 {host} 上的 Server，优先保留会话", &[("host", remote.label())])
-                        } else {
-                            tr_args("重新上传 Server 到 {host}", &[("host", remote.label())])
-                        }
-                    })
-                    .disabled(this.reinstalling_server || !remote.control.is_connected_now())
-                    .on_click(move |_, window, cx| {
-                        let _ = app.update(cx, |this, cx| {
-                            this.reinstall_server(generation, window, cx)
-                        });
-                    }),
-            )
-        });
-        let app = app.clone();
-        v_flex()
-            .id("connection-status-card")
-            .debug_selector(|| "connection-status-card".into())
-            .w_full()
-            .gap_2()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(div().flex_1().child(tr("CobDeck 连接状态")))
-                    .gap_1()
-                    .children(repair)
-                    .child(
-                        Button::new("refresh-connection-status")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .tooltip(tr("刷新"))
-                            .on_click(move |_, _, cx| {
-                                let _ =
-                                    app.update(cx, |this, cx| this.refresh_connection_status(cx));
-                            }),
-                    ),
-            )
-            .children(rows.iter().enumerate().map(|(ix, (key, value))| {
-                h_flex()
-                    .id(("connection-status-row", ix))
-                    .gap_3()
-                    .text_sm()
-                    .child(
-                        div()
-                            .w(px(135.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(key.clone()),
-                    )
-                    .child(div().flex_1().min_w_0().child(value.clone()))
-            }))
-    })
-}
-
-fn settings_view(
-    app: WeakEntity<DeckApp>,
-    page: usize,
-    connection_rows: Vec<(String, String)>,
-    generation: u64,
-    recording: Option<String>,
-    agent_views: Vec<SettingsAgent>,
-    agents_scanning: bool,
-    update_check: UpdateCheck,
-    update_channel_select: Entity<UpdateChannelSelect>,
-    update_download: UpdateDownload,
-    terminal_title_button_editor: Entity<TerminalTitleButtonEditor>,
-) -> Settings {
-    let zh = !crate::i18n::is_english();
-    let mut agent_views = agent_views;
-    if agent_views.is_empty() {
-        agent_views = resolve_registry(&[], &[])
-            .into_iter()
-            .map(|agent| SettingsAgent {
-                chat_available: false,
-                view: AgentView {
-                    agent,
-                    installed: false,
-                    path: None,
-                    version: None,
-                    health: AgentHealth::Missing,
-                },
-            })
-            .collect();
-    }
-    let mut chat_options = vec![(SharedString::from("auto"), SharedString::from(tr("默认")))];
-    chat_options.extend(agent_views.iter().filter_map(|entry| {
-        let definition = &entry.view.agent.definition;
-        (entry.chat_available && entry.view.agent.enabled).then(|| {
-            (
-                definition.id.clone().into(),
-                SharedString::from(definition.localized_name(zh).to_owned()),
-            )
-        })
-    }));
-    let available = chat_options
-        .iter()
-        .map(|(id, _)| id.clone())
-        .collect::<Vec<_>>();
-    let mut agent_items = agent_views
-        .into_iter()
-        .map(|SettingsAgent { view, .. }| {
-            let definition = view.agent.definition;
-            let id = definition.id.clone();
-            let icon_id = id.clone();
-            let bin = definition.bin.clone();
-            let name = definition.localized_name(zh).to_string();
-            let installed = view.installed;
-            let status = if installed {
-                view.version.unwrap_or_else(|| tr("已安装"))
-            } else if agents_scanning {
-                tr("检测中…")
-            } else {
-                tr("未安装")
-            };
-            SettingItem::render(move |_, _window, cx| {
-                h_flex()
-                    .w_full()
-                    .min_h(px(20.0))
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(agent_identity_icon(&icon_id).xsmall())
-                            .child(Label::new(name.clone()).text_sm()),
-                    )
-                    .child(
-                        Label::new(status.clone())
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(if installed {
-                                cx.theme().success
-                            } else {
-                                cx.theme().muted_foreground
-                            }),
-                    )
-            })
-            .keywords([id, bin])
-        })
-        .collect::<Vec<_>>();
-    let refresh_app = app.clone();
-    agent_items.insert(
-        0,
-        SettingItem::render(move |_, _, _| {
-            let app = refresh_app.clone();
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(Label::new(tr("Agent列表")).text_sm())
-                .child(
-                    Button::new("refresh-agent-catalog")
-                        .ghost()
-                        .small()
-                        .icon(IconName::RefreshCw)
-                        .tooltip(tr("刷新"))
-                        .disabled(agents_scanning)
-                        .on_click(move |_, _, cx| {
-                            let _ = app.update(cx, |this, cx| this.rescan_agents(cx));
-                        }),
-                )
-        }),
-    );
-    let reset_shortcuts_app = app.clone();
-    let update_app = app.clone();
-
-    Settings::new(SharedString::from(format!("v1-settings-{generation}")))
-        .default_selected_index(SelectIndex {
-            page_ix: page.min(SETTINGS_PAGE_COUNT - 1),
-            group_ix: None,
-        })
-        .page(
-            SettingPage::new(tr("外观"))
-                .icon(IconName::Palette)
-                .description(tr("主题、字体、字号与语言；修改立即保存"))
-                .default_open(true)
-                .group(
-                    SettingGroup::new().items([
-                        theme_picker::setting(),
-                        SettingItem::new(
-                            tr("圆角"),
-                            SettingField::number_input(
-                                NumberFieldOptions {
-                                    min: prefs::MIN_CORNER_RADIUS as f64,
-                                    max: prefs::MAX_CORNER_RADIUS as f64,
-                                    step: 1.0,
-                                },
-                                |cx| cx.global::<Prefs>().corner_radius as f64,
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| {
-                                        prefs.corner_radius = value as f32;
-                                    });
-                                },
-                            ),
-                        )
-                        .description(tr("统一控制按钮、输入框、列表、卡片与窗口圆角")),
-                        SettingItem::new(
-                            tr("界面语言"),
-                            SettingField::dropdown(
-                                vec![
-                                    (
-                                        SharedString::from(crate::i18n::ZH_CN),
-                                        SharedString::from(tr("中文")),
-                                    ),
-                                    (
-                                        SharedString::from(crate::i18n::EN),
-                                        SharedString::from("English"),
-                                    ),
-                                ],
-                                |cx| SharedString::from(cx.global::<Prefs>().language.clone()),
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| prefs.language = value.to_string());
-                                },
-                            ),
-                        ),
-                        SettingItem::new(
-                            tr("界面字体"),
-                            SettingField::dropdown(
-                                ui_font_options(),
-                                |cx| {
-                                    let family = &cx.global::<Prefs>().ui_font_family;
-                                    if family.trim().is_empty() {
-                                        SharedString::from(SYSTEM_UI_FONT)
-                                    } else {
-                                        SharedString::from(family.clone())
-                                    }
-                                },
-                                |name, cx| {
-                                    let value = if name.as_ref() == SYSTEM_UI_FONT {
-                                        String::new()
-                                    } else {
-                                        name.to_string()
-                                    };
-                                    prefs::update(cx, |prefs| prefs.ui_font_family = value);
-                                },
-                            ),
-                        ),
-                        SettingItem::new(
-                            tr("界面字号"),
-                            SettingField::number_input(
-                                NumberFieldOptions {
-                                    min: 11.0,
-                                    max: 22.0,
-                                    step: 1.0,
-                                },
-                                |cx| cx.global::<Prefs>().ui_font_size as f64,
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| {
-                                        prefs.ui_font_size = value as f32;
-                                    });
-                                },
-                            ),
-                        )
-                        .description(tr("作为正文基准，界面各层级按比例缩放")),
-                        SettingItem::new(
-                            tr("代码字号"),
-                            SettingField::number_input(
-                                NumberFieldOptions {
-                                    min: 8.0,
-                                    max: 32.0,
-                                    step: 1.0,
-                                },
-                                |cx| cx.global::<Prefs>().code_font_size as f64,
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| {
-                                        prefs.code_font_size = value as f32;
-                                    });
-                                },
-                            ),
-                        )
-                        .description(tr("编辑器与 diff 的等宽字号")),
-                    ]),
-                ),
-        )
-        .page(
-            SettingPage::new(tr("终端"))
-                .icon(IconName::SquareTerminal)
-                .description(tr("终端字体、字号、鼠标与标题栏按钮"))
-                .group(
-                    SettingGroup::new().items([
-                        settings_label_item(tr("鼠标操作"), false),
-                        SettingItem::new(
-                            tr("选中内容时"),
-                            SettingField::dropdown(
-                                terminal_selection_options(),
-                                |cx| {
-                                    SharedString::from(terminal_selection_id(
-                                        cx.global::<Prefs>().terminal_selection,
-                                    ))
-                                },
-                                |value, cx| {
-                                    let action = match value.as_ref() {
-                                        "copy-and-keep" => {
-                                            prefs::TerminalSelectionAction::CopyAndKeep
-                                        }
-                                        "keep-only" => prefs::TerminalSelectionAction::KeepOnly,
-                                        _ => prefs::TerminalSelectionAction::CopyAndClear,
-                                    };
-                                    prefs::update(cx, |prefs| {
-                                        prefs.terminal_selection = action;
-                                    });
-                                },
-                            ),
-                        ),
-                        SettingItem::new(
-                            tr("右键"),
-                            SettingField::dropdown(
-                                terminal_right_click_options(),
-                                |cx| {
-                                    SharedString::from(terminal_right_click_id(
-                                        cx.global::<Prefs>().terminal_right_click,
-                                    ))
-                                },
-                                |value, cx| {
-                                    let action = match value.as_ref() {
-                                        "copy-or-paste" => {
-                                            prefs::TerminalRightClickAction::CopyOrPaste
-                                        }
-                                        "show-menu" => prefs::TerminalRightClickAction::ShowMenu,
-                                        "none" => prefs::TerminalRightClickAction::None,
-                                        _ => prefs::TerminalRightClickAction::Paste,
-                                    };
-                                    prefs::update(cx, |prefs| {
-                                        prefs.terminal_right_click = action;
-                                    });
-                                },
-                            ),
-                        ),
-                        SettingItem::new(
-                            tr("中键"),
-                            SettingField::dropdown(
-                                terminal_middle_click_options(),
-                                |cx| {
-                                    SharedString::from(terminal_middle_click_id(
-                                        cx.global::<Prefs>().terminal_middle_click,
-                                    ))
-                                },
-                                |value, cx| {
-                                    let action = match value.as_ref() {
-                                        "paste" => prefs::TerminalMiddleClickAction::Paste,
-                                        "copy-or-paste" => {
-                                            prefs::TerminalMiddleClickAction::CopyOrPaste
-                                        }
-                                        _ => prefs::TerminalMiddleClickAction::None,
-                                    };
-                                    prefs::update(cx, |prefs| {
-                                        prefs.terminal_middle_click = action;
-                                    });
-                                },
-                            ),
-                        ),
-                        settings_label_item(tr("显示"), true),
-                        SettingItem::new(
-                            tr("终端字体"),
-                            SettingField::dropdown(
-                                terminal_font_options(),
-                                |cx| {
-                                    let family = &cx.global::<Prefs>().terminal_font_family;
-                                    if family.trim().is_empty() {
-                                        SharedString::from(BUNDLED_FONT)
-                                    } else {
-                                        SharedString::from(family.clone())
-                                    }
-                                },
-                                |name, cx| {
-                                    let value = if name.as_ref() == BUNDLED_FONT {
-                                        String::new()
-                                    } else {
-                                        name.to_string()
-                                    };
-                                    prefs::update(cx, |prefs| prefs.terminal_font_family = value);
-                                },
-                            ),
-                        ),
-                        SettingItem::new(
-                            tr("终端字号"),
-                            SettingField::number_input(
-                                NumberFieldOptions {
-                                    min: 8.0,
-                                    max: 32.0,
-                                    step: 1.0,
-                                },
-                                |cx| cx.global::<Prefs>().terminal_font_size as f64,
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| {
-                                        prefs.terminal_font_size = value as f32;
-                                    });
-                                },
-                            ),
-                        )
-                        .description(tr("只影响终端网格")),
-                        SettingItem::new(
-                            tr("新建终端默认显示时间"),
-                            SettingField::switch(
-                                |cx| cx.global::<Prefs>().default_terminal_line_timestamps,
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| {
-                                        prefs.default_terminal_line_timestamps = value;
-                                    });
-                                },
-                            ),
-                        )
-                        .description(tr("只影响之后新建的终端；可在标题栏菜单单独切换")),
-                        SettingItem::render(move |_, _, _| {
-                            div()
-                                .debug_selector(|| "settings-terminal-title-buttons".into())
-                                .child(terminal_title_button_editor.clone())
-                        }),
-                    ]),
-                ),
-        )
-        .page(
-            SettingPage::new(tr("编辑器"))
-                .icon(IconName::FileText)
-                .group(
-                SettingGroup::new().items([
-                    SettingItem::new(
-                        tr("自动保存"),
-                        SettingField::dropdown(
-                            auto_save_options(),
-                            |cx| SharedString::from(auto_save_id(cx.global::<Prefs>().auto_save)),
-                            |value, cx| {
-                                let mode = auto_save_from_id(value.as_ref());
-                                prefs::update(cx, |prefs| prefs.auto_save = mode);
-                            },
-                        ),
-                    ),
-                    SettingItem::new(
-                        tr("光标跳转箭头"),
-                        SettingField::switch(
-                            |cx| cx.global::<Prefs>().cursor_navigation,
-                            |value, cx| prefs::update(cx, |prefs| prefs.cursor_navigation = value),
-                        ),
-                    ),
-                    SettingItem::new(
-                        tr("预览标签页"),
-                        SettingField::switch(
-                            |cx| cx.global::<Prefs>().preview_tabs,
-                            |value, cx| {
-                                prefs::update(cx, |prefs| prefs.preview_tabs = value);
-                            },
-                        ),
-                    )
-                    .description(tr(
-                        "打开文件或 diff 时复用同一个标签页；按 Ctrl+S 固定后，再打开会新建标签页",
-                    )),
-                ]),
-            ),
-        )
-        .page(
-            SettingPage::new(tr("连接"))
-                .icon(IconName::Globe)
-                .description(tr("SSH 会话、连接与恢复"))
-                .group(SettingGroup::new().items([connection_card(app.clone(), connection_rows)]))
-                .group(
-                    SettingGroup::new().title("SSH").items([
-                        SettingItem::new(
-                            tr("记住 SSH 会话"),
-                            SettingField::switch(
-                                |cx| cx.global::<Prefs>().remember_ssh_sessions,
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| prefs.remember_ssh_sessions = value);
-                                },
-                            ),
-                        )
-                        .description(tr(
-                            "使用系统加密存储密码（Windows DPAPI），启动时自动重连上次使用的 SSH 主机",
-                        )),
-                        SettingItem::new(
-                            tr("工作区会话保留"),
-                            SettingField::dropdown(
-                                workspace_session_idle_options(),
-                                |cx| {
-                                    SharedString::from(
-                                        cx.global::<Prefs>()
-                                            .workspace_session_idle_days
-                                            .to_string(),
-                                    )
-                                },
-                                |value, cx| {
-                                    let days = value
-                                        .parse::<u32>()
-                                        .unwrap_or(prefs::DEFAULT_WORKSPACE_SESSION_IDLE_DAYS);
-                                    prefs::update(cx, |prefs| {
-                                        prefs.workspace_session_idle_days = days;
-                                    });
-                                },
-                            ),
-                        )
-                        .description(tr(
-                            "工作区关闭或所有客户端断开达到该天数后，服务器结束相关进程并保留布局",
-                        )),
-                    ]),
-                ),
-        )
-        .page(
-            SettingPage::new("Agent")
-                .icon(IconName::Bot)
-                .group(
-                    SettingGroup::new().items([
-                        SettingItem::new(
-                            tr("默认对话 Agent"),
-                            SettingField::dropdown(
-                                chat_options,
-                                move |cx| {
-                                    let id = &cx.global::<Prefs>().default_chat_agent;
-                                    available.iter().find(|key|key.as_ref() == id.as_str()).cloned().unwrap_or_else(|| "auto".into())
-                                },
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| {
-                                        prefs.default_chat_agent = if value.as_ref() == "auto" { String::new() } else { value.to_string() };
-                                    });
-                                },
-                            ),
-                        )
-                        .description(tr("用于新建对话。当前主机未安装所选 Agent 时，自动使用列表中首个可对话的 Agent。")),
-                        SettingItem::new(
-                            tr("状态动效"),
-                            SettingField::dropdown(
-                                status_motion_options(),
-                                |cx| {
-                                    SharedString::from(status_motion_id(
-                                        cx.global::<Prefs>().status_motion,
-                                    ))
-                                },
-                                |value, cx| {
-                                    let mode = match value.as_ref() {
-                                        "always" => prefs::StatusMotionMode::Always,
-                                        "off" => prefs::StatusMotionMode::Off,
-                                        _ => prefs::StatusMotionMode::System,
-                                    };
-                                    prefs::update(cx, |prefs| prefs.status_motion = mode);
-                                },
-                            ),
-                        )
-                        .description(tr("工作中的 Agent 状态点脉动")),
-                        SettingItem::new(
-                            tr("完成通知"),
-                            SettingField::switch(
-                                |cx| cx.global::<Prefs>().agent_notifications,
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| prefs.agent_notifications = value);
-                                },
-                            ),
-                        )
-                        .description(tr("后台标签的 Agent 回合结束时弹出通知")),
-                    ]),
-                )
-                .group(SettingGroup::new().items(agent_items)),
-        )
-        .page(
-            SettingPage::new(tr("快捷键"))
-                .icon(IconName::Command)
-                .description(tr("点击组合键后重新录制；退格清除，Esc 取消"))
-                .group(SettingGroup::new().items([
-                    shortcut_section_header(
-                        reset_shortcuts_app.clone(),
-                        tr("全局"),
-                        "v1-reset-global-shortcuts",
-                        "恢复全局快捷键",
-                        prefs::ShortcutGroup::Global,
-                    ),
-                    shortcut_item(app.clone(), "palette", tr("命令面板"), recording.as_deref()),
-                    shortcut_item(
-                        app.clone(),
-                        "quick_commands",
-                        tr("快捷命令"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(app.clone(), "settings", tr("设置"), recording.as_deref()),
-                    shortcut_item(
-                        app.clone(),
-                        "new_tab",
-                        tr("新建标签页"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "close_tab",
-                        tr("关闭标签页"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "next_tab",
-                        tr("下一个标签页"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "prev_tab",
-                        tr("上一个标签页"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "find_files",
-                        tr("快速打开文件"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "search_workspace",
-                        tr("搜索工作区内容"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "toggle_dock",
-                        tr("显示 / 隐藏右侧面板"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "toggle_sidebar",
-                        tr("折叠 / 展开侧栏"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "refresh",
-                        tr("刷新文件树与 Git"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(app.clone(), "save", tr("编辑器保存"), recording.as_deref()),
-                    shortcut_item(
-                        app.clone(),
-                        "markdown_preview",
-                        tr("切换 Markdown 预览"),
-                        recording.as_deref(),
-                    ),
-                ]))
-                .group(SettingGroup::new().items([
-                    shortcut_section_header(
-                        reset_shortcuts_app,
-                        tr("终端"),
-                        "v1-reset-terminal-shortcuts",
-                        "恢复终端快捷键",
-                        prefs::ShortcutGroup::Terminal,
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "terminal_copy",
-                        tr("复制"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "terminal_paste",
-                        tr("粘贴"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "split_right",
-                        tr("向右分屏"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "split_down",
-                        tr("向下分屏"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "close_pane",
-                        tr("关闭窗格"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "toggle_pane_zoom",
-                        tr("最大化 / 还原窗格"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "toggle_line_timestamps",
-                        tr("显示行时间"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "open_pane_workspace",
-                        tr("打开或切换到该目录的工作区"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "focus_prev_pane",
-                        tr("聚焦上一个窗格"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "focus_next_pane",
-                        tr("聚焦下一个窗格"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(app.clone(), "zoom_in", tr("终端放大"), recording.as_deref()),
-                    shortcut_item(
-                        app.clone(),
-                        "zoom_out",
-                        tr("终端缩小"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "zoom_reset",
-                        tr("终端缩放复位"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "terminal_beginning_of_line",
-                        tr("移到行首"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "terminal_end_of_line",
-                        tr("移到行尾"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "terminal_delete_to_start",
-                        tr("删除到行首"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "terminal_delete_to_end",
-                        tr("删除到行尾"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "terminal_delete_word",
-                        tr("删除前一个词"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "terminal_reverse_search",
-                        tr("反向搜索历史"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "terminal_clear_screen",
-                        tr("清屏"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app,
-                        "terminal_yank",
-                        tr("粘贴已删除文本"),
-                        recording.as_deref(),
-                    ),
-                ])),
-        )
-        .page(
-            SettingPage::new(tr("检查更新"))
-                .icon(IconName::RefreshCw)
-                .description(tr("从 GitHub 或 Gitee 检索最新发行版"))
-                .resettable(false)
-                .group(SettingGroup::new().items([
-                    auto_check_updates_card(),
-                    software_update_item(
-                        update_check,
-                        update_download,
-                        update_channel_select,
-                        update_app,
-                    ),
-                ])),
-        )
-        .page(
-            SettingPage::new(tr("关于"))
-                .icon(IconName::Info)
-                .description(tr("软件信息与源码仓库"))
-                .resettable(false)
-                .group(SettingGroup::new().items([about_item()])),
-        )
-}
-
-fn auto_check_updates_card() -> SettingItem {
-    SettingItem::render(move |_, _, cx| {
-        GroupBox::new()
-            .id("v1-auto-check-updates-card")
-            .outline()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(Label::new(tr("自动检查更新")).text_sm())
-                    .child(
-                        Switch::new("v1-auto-check-updates")
-                            .accessibility_label(tr("自动检查更新"))
-                            .checked(cx.global::<Prefs>().auto_check_updates)
-                            .on_click(|checked: &bool, _, cx| {
-                                prefs::update(cx, |prefs| {
-                                    prefs.auto_check_updates = *checked;
-                                });
-                            }),
-                    ),
-            )
-    })
-}
-
-fn software_update_item(
-    update_check: UpdateCheck,
-    update_download: UpdateDownload,
-    update_channel_select: Entity<UpdateChannelSelect>,
-    app: WeakEntity<DeckApp>,
-) -> SettingItem {
-    SettingItem::render(move |_, _, cx| {
-        let checking = update_check.is_checking();
-        let downloading = update_download.is_downloading();
-        let disabled = checking || downloading;
-        let control_width = px(104.0);
-        let check_app = app.clone();
-        let check_button = Button::new("v1-check-updates")
-            .primary()
-            .w(control_width)
-            .icon(IconName::RefreshCw)
-            .label(if checking {
-                tr("检查中…")
-            } else if update_check.available_release().is_some() {
-                tr("重新检查")
-            } else {
-                tr("检查更新")
-            })
-            .disabled(disabled)
-            .on_click(move |_, window, cx| {
-                let _ = check_app.update(cx, |this, cx| this.check_updates(window, true, cx));
-            });
-        let update_channel_control = div()
-            .w(control_width)
-            .flex_shrink_0()
-            .child(
-                Select::new(&update_channel_select)
-                    .menu_width(control_width)
-                    .accessibility_label(tr("更新渠道"))
-                    .disabled(disabled),
-            )
-            .into_any_element();
-        let version_separator = if crate::i18n::is_english() {
-            ": "
-        } else {
-            "："
-        };
-
-        let control_card = GroupBox::new().id("v1-update-main-card").outline().child(
-            v_flex()
-                .w_full()
-                .gap_4()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            Label::new(format!(
-                                "{}{}v{}",
-                                tr("当前版本"),
-                                version_separator,
-                                cob_brand::VERSION
-                            ))
-                            .text_sm()
-                            .font_semibold(),
-                        )
-                        .child(check_button),
-                )
-                .child(div().h(px(1.0)).w_full().bg(cx.theme().border))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            Label::new(tr("更新渠道"))
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(update_channel_control),
-                ),
-        );
-
-        let mut content = v_flex().w_full().gap_4().child(control_card);
-
-        if let Some(release) = update_check.available_release().cloned() {
-            content = content.child(update_available_card(
-                release,
-                update_download.clone(),
-                app.clone(),
-                cx,
-            ));
-        } else {
-            match &update_check {
-                UpdateCheck::UpToDate { version } => {
-                    content = content.child(update_result_card(
-                        IconName::CircleCheck,
-                        tr("已是最新版本"),
-                        tr_args(
-                            "你正在使用版本 {version}，无需更新。",
-                            &[("version", format!("v{version}"))],
-                        ),
-                        cx.theme().success,
-                        cx,
-                    ));
-                }
-                UpdateCheck::Failed => {
-                    content = content.child(update_result_card(
-                        IconName::TriangleAlert,
-                        tr("暂时无法连接更新服务器"),
-                        tr("请检查网络或代理设置，然后重新检查。"),
-                        cx.theme().danger,
-                        cx,
-                    ));
-                }
-                UpdateCheck::NoReleases { source } => {
-                    content = content.child(update_result_card(
-                        IconName::Info,
-                        tr("该渠道尚未发布可用版本"),
-                        tr_args(
-                            "{source} 仓库目前没有公开的 Release，发布后即可在这里检查更新。",
-                            &[("source", source.to_string())],
-                        ),
-                        cx.theme().primary,
-                        cx,
-                    ));
-                }
-                UpdateCheck::RateLimited { source } => {
-                    content = content.child(update_result_card(
-                        IconName::TriangleAlert,
-                        tr("该更新渠道请求过于频繁"),
-                        tr_args(
-                            "{source} API 已达到访问上限，请切换代理节点或稍后重试。",
-                            &[("source", source.to_string())],
-                        ),
-                        cx.theme().danger,
-                        cx,
-                    ));
-                }
-                _ => {}
-            }
-        }
-
-        content
-    })
-    .keywords([
-        "check updates",
-        "version",
-        "更新",
-        "版本",
-        "GitHub",
-        "Gitee",
-    ])
-}
-
-fn update_result_card(
-    icon: IconName,
-    title: String,
-    detail: String,
-    color: gpui_kit::Hsla,
-    cx: &App,
-) -> AnyElement {
-    GroupBox::new()
-        .id("v1-update-result-card")
-        .outline()
-        .child(
-            h_flex()
-                .w_full()
-                .items_start()
-                .gap_3()
-                .child(Icon::new(icon).large().text_color(color))
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .gap_1()
-                        .child(Label::new(title).text_sm().font_semibold())
-                        .child(
-                            Label::new(detail)
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground),
-                        ),
-                ),
-        )
-        .into_any_element()
-}
-
-fn update_available_card(
-    release: updates::ReleaseInfo,
-    download: UpdateDownload,
-    app: WeakEntity<DeckApp>,
-    cx: &App,
-) -> AnyElement {
-    let version = release.version.clone();
-    let download_button = |label: String| {
-        let app = app.clone();
-        Button::new("v1-download-update")
-            .primary()
-            .icon(IconName::Download)
-            .label(label)
-            .on_click(move |_, window, cx| {
-                let _ = app.update(cx, |this, cx| this.start_update_download(window, cx));
-            })
-    };
-
-    let action = match download {
-        UpdateDownload::Downloading { progress, .. } => {
-            let cancel_app = app.clone();
-            v_flex()
-                .w_full()
-                .gap_1()
-                .child(
-                    Label::new(tr_args(
-                        "下载中 {percent}%",
-                        &[("percent", progress.to_string())],
-                    ))
-                    .text_xs(),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Progress::new("v1-update-download-progress")
-                                    .value(progress as f32)
-                                    .large()
-                                    .w_full()
-                                    .accessibility_label(tr("更新下载进度")),
-                            ),
-                        )
-                        .child(
-                            Button::new("v1-cancel-update-download")
-                                .ghost()
-                                .xsmall()
-                                .label(tr("取消"))
-                                .tooltip(tr("取消下载"))
-                                .on_click(move |_, _, cx| {
-                                    let _ = cancel_app
-                                        .update(cx, |this, cx| this.cancel_update_download(cx));
-                                }),
-                        ),
-                )
-                .into_any_element()
-        }
-        UpdateDownload::Downloaded { version, path } => {
-            let install_app = app.clone();
-            let install_path = path.clone();
-            v_flex()
-                .gap_2()
-                .child(
-                    Label::new(tr_args("版本 {version} 下载完成", &[("version", version)]))
-                        .text_sm()
-                        .text_color(cx.theme().success),
-                )
-                .child(
-                    Label::new(path.display().to_string())
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .truncate(),
-                )
-                .child(
-                    Button::new("v1-install-downloaded-update")
-                        .primary()
-                        .label(tr("关闭并安装"))
-                        .on_click(move |_, window, cx| {
-                            let path = install_path.clone();
-                            let _ = install_app.update(cx, |this, cx| {
-                                this.install_downloaded_update(path, window, cx);
-                            });
-                        }),
-                )
-                .into_any_element()
-        }
-        UpdateDownload::Failed { version } => h_flex()
-            .items_center()
-            .gap_3()
-            .child(
-                Label::new(tr_args("版本 {version} 下载失败", &[("version", version)]))
-                    .text_sm()
-                    .text_color(cx.theme().danger),
-            )
-            .child(download_button(tr("立即下载")))
-            .into_any_element(),
-        UpdateDownload::Idle => {
-            if release.asset.is_some() {
-                download_button(tr("立即下载")).into_any_element()
-            } else {
-                Link::new("v1-open-release-page")
-                    .href(release.url.clone())
-                    .child(Label::new(tr("打开下载页")).text_sm())
-                    .into_any_element()
-            }
-        }
-    };
-
-    v_flex()
-        .w_full()
-        .gap_4()
-        .p_3()
-        .rounded_md()
-        .bg(cx.theme().tokens.group_box)
-        .child(
-            h_flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    Icon::new(IconName::Download)
-                        .large()
-                        .text_color(cx.theme().primary),
-                )
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            Label::new(tr_args("版本 {version} 可用", &[("version", version)]))
-                                .text_sm()
-                                .font_semibold(),
-                        )
-                        .child(
-                            Label::new(tr_args(
-                                "当前版本 v{version}",
-                                &[("version", cob_brand::VERSION.to_string())],
-                            ))
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                        ),
-                ),
-        )
-        .child(action)
-        .into_any_element()
-}
-
-fn about_item() -> SettingItem {
-    SettingItem::render(move |_, _, cx| {
-        GroupBox::new()
-            .id("v1-about-card")
-            .outline()
-            .child(
-                v_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        img(APP_LOGO.clone())
-                            .flex_shrink_0()
-                            .size(px(64.0)),
-                    )
-                    .child(
-                        Label::new(cob_brand::NAME)
-                            .text_lg()
-                            .font_semibold(),
-                    )
-                    .child(
-                        Label::new(tr_args(
-                            "版本 {version}",
-                            &[("version", cob_brand::VERSION.to_string())],
-                        ))
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        Label::new(tr(
-                            "为 Agent CLI 打造的终端工作台——一个窗口管理多个工作区，支持 Agent 状态跟踪、终端分屏、文件与 Git 管理，并可切换到 SSH 模式连接多台远程主机。",
-                        ))
-                        .text_sm()
-                        .text_center()
-                        .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_6()
-                            .child(
-                                Button::new("v1-about-github")
-                                    .link()
-                                    .label("GitHub")
-                                    .on_click(|_, _, cx| {
-                                        cx.open_url(updates::GITHUB_REPOSITORY);
-                                    }),
-                            )
-                            .child(
-                                Button::new("v1-about-gitee")
-                                    .link()
-                                    .label("Gitee")
-                                    .on_click(|_, _, cx| {
-                                        cx.open_url(updates::GITEE_REPOSITORY);
-                                    }),
-                            ),
-                    ),
-            )
-    })
-    .keywords(["about", "GitHub", "Gitee", "仓库", "版本"])
-}
-
 /// The workspace opened when no saved state exists: the user's home directory
 /// on every platform.
 ///
@@ -26863,78 +24444,4 @@ fn default_local_root() -> PathBuf {
         .filter(|dir| dir.is_dir())
         .or_else(|| std::env::current_dir().ok().filter(|dir| dir.is_dir()))
         .unwrap_or_else(|| PathBuf::from("."))
-}
-
-const BUNDLED_FONT: &str = "内置 Nerd Font";
-const SYSTEM_UI_FONT: &str = "系统默认";
-
-/// Common interface families plus the platform default and bundled Nerd Font.
-/// Font names are proper nouns; only the two synthetic choices are localized.
-fn ui_font_options() -> Vec<(SharedString, SharedString)> {
-    const FONTS: &[&str] = &[
-        "Segoe UI",
-        "Segoe UI Variable Text",
-        "Microsoft YaHei UI",
-        "Microsoft YaHei",
-        "Noto Sans",
-        "Noto Sans SC",
-        "Source Han Sans SC",
-        "HarmonyOS Sans SC",
-        "PingFang SC",
-        "SF Pro Text",
-        "Inter",
-        "Arial",
-        "Helvetica",
-        "DejaVu Sans",
-        "Ubuntu",
-        "Cantarell",
-    ];
-    std::iter::once((SYSTEM_UI_FONT, tr(SYSTEM_UI_FONT)))
-        .chain(std::iter::once((
-            crate::fonts::BUNDLED_FONT_FAMILY,
-            tr(BUNDLED_FONT),
-        )))
-        .chain(FONTS.iter().map(|font| (*font, font.to_string())))
-        .map(|(family, label)| (SharedString::from(family), SharedString::from(label)))
-        .collect()
-}
-
-/// Monospace families a terminal plausibly ships with. A free-form family list
-/// from gpui's text system is hundreds of entries and rebuilds every frame, so
-/// the common terminal fonts are offered explicitly.
-fn terminal_font_options() -> Vec<(SharedString, SharedString)> {
-    const FONTS: &[&str] = &[
-        "Cascadia Mono",
-        "Cascadia Code",
-        "Consolas",
-        "Courier New",
-        "JetBrains Mono",
-        "Fira Code",
-        "Source Code Pro",
-        "IBM Plex Mono",
-        "Noto Sans Mono",
-        "Sarasa Mono SC",
-        "Sarasa Term SC",
-        "Menlo",
-        "Monaco",
-        "DejaVu Sans Mono",
-        "Ubuntu Mono",
-        "Hack",
-        "Inconsolata",
-        "Victor Mono",
-        "Iosevka",
-        "SF Mono",
-    ];
-    std::iter::once(BUNDLED_FONT)
-        .chain(FONTS.iter().copied())
-        .map(|font| {
-            // The value stays the sentinel; only the label is localized.
-            let label = if font == BUNDLED_FONT {
-                tr(font)
-            } else {
-                font.to_string()
-            };
-            (SharedString::from(font), SharedString::from(label))
-        })
-        .collect()
 }
