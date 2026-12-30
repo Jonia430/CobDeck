@@ -1,6 +1,25 @@
 //! A host selection is provisional. Only a validated workspace (or a
 //! workspace already open on that host) changes the window's active host.
 use super::*;
+use super::recent::{
+    load_recent_store, load_recent_workspaces_for_scope, recent_entry_input,
+    recent_entry_matches_scope, recent_workspaces_path,
+};
+
+/// VS Code-style path suggestions for the add-workspace dialog. Unlike the
+/// workspace-scoped backend, this lists any absolute directory on the host
+/// through the window's control connection, so it can start at `~` and walk
+/// outside the active workspace.
+#[derive(Default)]
+struct RemotePicker {
+    /// The input text the current suggestions belong to.
+    query: String,
+    dirs: Vec<cob_server_protocol::HostDirEntry>,
+    loading: bool,
+    error: Option<SharedString>,
+    /// Bumped per query; a late Server reply for an older query is dropped.
+    generation: u64,
+}
 
 pub(super) struct WorkspacePicker {
     target: HostIdentity,
