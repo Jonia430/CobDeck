@@ -190,6 +190,21 @@ pub(crate) struct RemoteWindow {
     pub(crate) control: SshControl,
 }
 
+impl From<RemoteStart> for RemoteWindow {
+    fn from(start: RemoteStart) -> Self {
+        Self {
+            user: start.config.user.clone(),
+            host: start.config.host.clone(),
+            port: start.config.port,
+            config: start.config,
+            home: start.home,
+            client: start.client,
+            server_connect: Default::default(),
+            control: start.session.control,
+        }
+    }
+}
+
 impl RemoteWindow {
     /// All workspaces sharing this login must reuse one successful deployment.
     pub(crate) async fn deploy_server(&self) -> anyhow::Result<Arc<cob_server_client::Client>> {

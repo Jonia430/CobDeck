@@ -1,17 +1,11 @@
-//! The window mode the last run left, replayed on the next launch.
-//!
-//! `last-session.json` names either a local window or one SSH host. A remote
-//! restore reconnects with the saved session credentials and opens the host's
-//! last active workspace; when the profile or the connection is gone the shell
-//! falls back to a local window with the SSH form prefilled. The file itself is
-//! read before any window exists, so it stays a pure data type here.
+//! Host order and selection for the last active window. SSH credentials stay
+//! in the separate connection store.
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-/// One host a remote window had. The identity is serialized as its parts so a
-/// reader can rebuild it without the window's registry key.
+/// An SSH account, independent of its current connection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HostRef {
     pub(crate) user: String,
@@ -19,11 +13,47 @@ pub(crate) struct HostRef {
     pub(crate) port: u16,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum HostIdentity {
+    Local,
+    Ssh(HostRef),
+}
+
+impl HostIdentity {
+    pub(crate) fn new(user: impl Into<String>, host: impl Into<String>, port: u16) -> Self {
+        Self::Ssh(HostRef {
+            user: user.into(),
+            host: host.into(),
+            port,
+        })
+    }
+
+    pub(crate) fn id(&self) -> String {
+        match self {
+            Self::Local => "local".into(),
+            Self::Ssh(h) => format!("{}@{}:{}", h.user, h.host.to_ascii_lowercase(), h.port),
+        }
+    }
+
+    pub(crate) fn ssh(&self) -> Option<&HostRef> {
+        match self {
+            Self::Local => None,
+            Self::Ssh(h) => Some(h),
+        }
+    }
+}
+
 /// The last active window. A v1 file without `hosts` restores the single host
 /// named by `user`/`host`/`port`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum LastSession {
+    Window {
+        active: HostIdentity,
+        hosts: Vec<HostIdentity>,
+    },
+    // Pre-unification formats.
     Local,
     Remote {
         user: String,
@@ -34,6 +64,29 @@ pub(crate) enum LastSession {
         #[serde(default)]
         hosts: Vec<HostRef>,
     },
+}
+
+impl LastSession {
+    pub(crate) fn into_hosts(self) -> (HostIdentity, Vec<HostIdentity>) {
+        match self {
+            Self::Window { active, hosts } => (active, hosts),
+            Self::Local => (HostIdentity::Local, vec![HostIdentity::Local]),
+            Self::Remote {
+                user,
+                host,
+                port,
+                hosts,
+            } => {
+                let active = HostIdentity::new(user, host, port);
+                let mut order = vec![HostIdentity::Local];
+                order.extend(hosts.into_iter().map(HostIdentity::Ssh));
+                if !order.contains(&active) {
+                    order.push(active.clone());
+                }
+                (active, order)
+            }
+        }
+    }
 }
 
 /// Read the recorded mode. A missing or unreadable file means "local".
@@ -91,6 +144,39 @@ mod tests {
         };
         save(&path, &remote);
         assert_eq!(load(&path), Some(remote));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn mixed_order_survives_with_either_active_host() {
+        let path = temp_path("mixed");
+        let hosts = vec![HostIdentity::new("alice", "dev", 2222), HostIdentity::Local];
+        for active in &hosts {
+            save(
+                &path,
+                &LastSession::Window {
+                    active: active.clone(),
+                    hosts: hosts.clone(),
+                },
+            );
+            assert_eq!(
+                load(&path).unwrap().into_hosts(),
+                (active.clone(), hosts.clone())
+            );
+        }
+        let legacy = LastSession::Remote {
+            user: "alice".into(),
+            host: "dev".into(),
+            port: 2222,
+            hosts: vec![],
+        };
+        assert_eq!(
+            legacy.into_hosts(),
+            (
+                hosts[0].clone(),
+                vec![HostIdentity::Local, hosts[0].clone()]
+            )
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

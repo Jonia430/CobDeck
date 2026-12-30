@@ -82,7 +82,7 @@ use crate::file_ops::{
 };
 use crate::frame_budget::{FrameBudget, collects_stats, should_degrade, traces_frames};
 use crate::i18n::{tr, tr_args};
-use crate::last_session::{self, HostRef, LastSession};
+use crate::last_session::{self, HostIdentity, HostRef, LastSession};
 use crate::layout_store::{
     LayoutStore, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PaneKind as PersistedPaneKind, PaneRecord,
     WorkspaceLayout,
@@ -262,8 +262,6 @@ enum Cmd {
     ToggleSidebar,
     Settings,
     AddWorkspace,
-    NewLocalWindow,
-    ConnectSsh,
     Refresh,
 }
 
@@ -287,8 +285,6 @@ const COMMANDS: &[Cmd] = &[
     Cmd::ToggleSidebar,
     Cmd::Settings,
     Cmd::AddWorkspace,
-    Cmd::NewLocalWindow,
-    Cmd::ConnectSsh,
     Cmd::Refresh,
 ];
 
@@ -297,7 +293,6 @@ enum PaletteGroup {
     Terminal,
     Workspace,
     View,
-    Connections,
     Settings,
 }
 
@@ -305,7 +300,6 @@ const PALETTE_GROUPS: &[PaletteGroup] = &[
     PaletteGroup::Terminal,
     PaletteGroup::Workspace,
     PaletteGroup::View,
-    PaletteGroup::Connections,
     PaletteGroup::Settings,
 ];
 
@@ -315,7 +309,6 @@ impl PaletteGroup {
             Self::Terminal => tr("终端"),
             Self::Workspace => tr("工作区"),
             Self::View => tr("界面"),
-            Self::Connections => tr("连接"),
             Self::Settings => tr("设置"),
         }
     }
@@ -341,10 +334,8 @@ impl PaletteGroup {
                 Cmd::SearchWorkspace,
                 Cmd::AddWorkspace,
                 Cmd::OpenPaneWorkspace,
-                Cmd::NewLocalWindow,
             ],
             Self::View => &[Cmd::ToggleDock, Cmd::ToggleSidebar, Cmd::Refresh],
-            Self::Connections => &[Cmd::ConnectSsh],
             Self::Settings => &[Cmd::Settings],
         }
     }
@@ -372,7 +363,7 @@ fn command_shortcut_action(cmd: Cmd) -> Option<&'static str> {
         Cmd::ToggleSidebar => "toggle_sidebar",
         Cmd::Settings => "settings",
         Cmd::Refresh => "refresh",
-        Cmd::NewChat | Cmd::AddWorkspace | Cmd::NewLocalWindow | Cmd::ConnectSsh => return None,
+        Cmd::NewChat | Cmd::AddWorkspace => return None,
     })
 }
 
@@ -402,9 +393,7 @@ fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
         Cmd::SearchWorkspace => (tr("搜索工作区内容"), shortcut),
         Cmd::ToggleSidebar => (tr("折叠 / 展开工作区侧栏"), shortcut),
         Cmd::Settings => (tr("打开设置"), shortcut),
-        Cmd::AddWorkspace => (tr("添加工作区…"), String::new()),
-        Cmd::NewLocalWindow => (tr("打开本地窗口"), String::new()),
-        Cmd::ConnectSsh => (tr("连接 SSH…"), String::new()),
+        Cmd::AddWorkspace => (tr("新建工作区…"), String::new()),
         Cmd::Refresh => (tr("刷新文件树与 Git 状态"), shortcut),
     }
 }
@@ -644,8 +633,6 @@ fn command_icon(cmd: Cmd) -> IconName {
         Cmd::ToggleSidebar => IconName::PanelLeft,
         Cmd::Settings => IconName::Settings,
         Cmd::AddWorkspace => IconName::Folder,
-        Cmd::NewLocalWindow => IconName::SquareTerminal,
-        Cmd::ConnectSsh => IconName::Globe,
         Cmd::Refresh => IconName::RefreshCw,
     }
 }
@@ -2497,7 +2484,7 @@ fn workspace_sidebar_header(
                                 .ghost()
                                 .small()
                                 .icon(IconName::Plus)
-                                .tooltip(tr("新建工作区 / 分组，或连接 SSH"))
+                                .tooltip(tr("新建工作区 / 分组"))
                                 .dropdown_menu(move |menu, _window, _cx| {
                                     workspace_area_menu(menu, app.clone())
                                 }),
@@ -5294,12 +5281,10 @@ where
 }
 
 /// The workspace-area actions shared by the sidebar header `+` dropdown and
-/// the blank-area right-click menu: new workspace, new group and SSH.
+/// the blank-area right-click menu.
 fn workspace_area_menu(menu: PopupMenu, weak: WeakEntity<DeckApp>) -> PopupMenu {
     let new_workspace = weak.clone();
-    let new_group = weak.clone();
-    let local_window = weak.clone();
-    let ssh = weak;
+    let new_group = weak;
     menu.item(menu_action(
         tr("新建工作区…"),
         true,
@@ -5320,23 +5305,6 @@ fn workspace_area_menu(menu: PopupMenu, weak: WeakEntity<DeckApp>) -> PopupMenu 
             });
         },
     ))
-    .item(menu_action(
-        tr("打开本地窗口"),
-        true,
-        move |window, cx| {
-            let weak = local_window.clone();
-            window.defer(cx, move |window, cx| {
-                let _ = weak.update(cx, |this, cx| this.open_local_window(window, cx));
-            });
-        },
-    ))
-    .item(PopupMenuItem::separator())
-    .item(menu_action(tr("连接 SSH…"), true, move |window, cx| {
-        let weak = ssh.clone();
-        window.defer(cx, move |window, cx| {
-            let _ = weak.update(cx, |this, cx| this.open_ssh_form(window, cx));
-        });
-    }))
 }
 
 fn search_status(space: &Space, mode: SearchMode) -> SharedString {
@@ -5971,72 +5939,29 @@ struct RemotePicker {
     generation: u64,
 }
 
-/// A remote window being restored at startup. While this is present the
-/// window paints a full-screen restoring overlay instead of its local tabs;
-/// success replaces it with the real remote window, failure falls back to the
-/// local shell with the SSH form prefilled.
+/// Only the selected SSH account reconnects at startup. The other hosts
+/// are already registered and remain available even if authentication fails.
 #[derive(Clone)]
 struct StartupRemote {
-    user: String,
-    host: String,
-    port: u16,
-    /// The other hosts the saved window had. Restored as the window's rows
-    /// once multi-host reconnects them; a single-host file leaves this empty.
-    hosts: Vec<HostRef>,
-}
-
-/// One SSH host in a remote window. The id is `user@host:port`; it survives a
-/// disconnect, so an offline row keeps its identity and its saved workspaces.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HostIdentity {
-    user: String,
-    host: String,
-    port: u16,
+    account: HostRef,
+    keep_local: bool,
 }
 
 impl HostIdentity {
-    fn new(user: impl Into<String>, host: impl Into<String>, port: u16) -> Self {
-        Self {
-            user: user.into(),
-            host: host.into(),
-            port,
-        }
-    }
-
     fn from_remote(remote: &RemoteWindow) -> Self {
         Self::new(remote.user.clone(), remote.host.clone(), remote.port)
     }
 
-    fn from_ref(reference: &HostRef) -> Self {
-        Self::new(
-            reference.user.clone(),
-            reference.host.clone(),
-            reference.port,
-        )
-    }
-
-    fn id(&self) -> String {
-        format!("{}@{}:{}", self.user, self.host, self.port)
-    }
-
     fn label(&self) -> String {
-        if self.port == 22 {
-            format!("{}@{}", self.user, self.host)
-        } else {
-            format!("{}@{}:{}", self.user, self.host, self.port)
-        }
-    }
-
-    fn host_ref(&self) -> HostRef {
-        HostRef {
-            user: self.user.clone(),
-            host: self.host.clone(),
-            port: self.port,
+        match self {
+            Self::Local => tr("本地"),
+            Self::Ssh(h) if h.port == 22 => format!("{}@{}", h.user, h.host),
+            Self::Ssh(h) => format!("{}@{}:{}", h.user, h.host, h.port),
         }
     }
 }
 
-/// Connection lifecycle of one host in a remote window.
+/// Connection lifecycle of one host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostConnection {
     Connected,
@@ -6089,7 +6014,7 @@ fn recent_workspaces_path(workspaces_path: &Path) -> PathBuf {
 /// the entry carries no usable path.
 fn recent_entry_input(entry: &RecentEntry) -> Option<String> {
     match entry {
-        RecentEntry::Local { root } => {
+        RecentEntry::Local { root, .. } => {
             (!root.as_os_str().is_empty()).then(|| root.to_string_lossy().into_owned())
         }
         RecentEntry::Ssh { path, .. } => (!path.is_empty()).then(|| path.clone()),
@@ -6106,7 +6031,7 @@ fn recent_entry_matches_scope(
     if !is_remote {
         return matches!(entry, RecentEntry::Local { .. });
     }
-    let Some(host) = host else {
+    let Some(host) = host.and_then(HostIdentity::ssh) else {
         return false;
     };
     matches!(
@@ -6150,17 +6075,19 @@ fn load_recent_workspaces_for_scope(
         // sidebar's order.
         for workspace in workspaces.iter().rev() {
             if is_remote {
-                if let (Some(host), Some(root)) = (host, workspace.remote_root()) {
+                if let (Some(host), Some(root)) =
+                    (host.and_then(HostIdentity::ssh), workspace.remote_root())
+                {
                     store.record_ssh(&host.user, &host.host, host.port, root, None);
                 }
             } else if let Some(root) = workspace.local_root() {
                 store.record_local(root.to_path_buf());
             }
         }
-        if !store.is_empty() {
-            if let Err(error) = store.save(path) {
-                log::warn!("1.0 recent workspaces: save failed: {error}");
-            }
+        if !store.is_empty()
+            && let Err(error) = store.save(path)
+        {
+            log::warn!("1.0 recent workspaces: save failed: {error}");
         }
     }
     store
@@ -6193,9 +6120,11 @@ mod recent_workspace_tests {
     #[test]
     fn recent_entries_match_only_their_own_scope() {
         let local = RecentEntry::Local {
+            opened_at_ms: 0,
             root: PathBuf::from("/work/app"),
         };
         let remote = RecentEntry::Ssh {
+            opened_at_ms: 0,
             user: "alice".into(),
             host: "Example.COM".into(),
             port: 2222,
@@ -6223,6 +6152,7 @@ mod recent_workspace_tests {
         assert_eq!(recent_entry_input(&local).as_deref(), Some("/work/app"));
         assert_eq!(recent_entry_input(&remote).as_deref(), Some("/srv/app"));
         let empty_remote = RecentEntry::Ssh {
+            opened_at_ms: 0,
             user: "alice".into(),
             host: "example.com".into(),
             port: 22,
@@ -6285,6 +6215,8 @@ mod recent_workspace_tests {
 /// host's, so every existing code path keeps reading `self.workspaces`,
 /// `self.spaces`, `self.remote`, … unchanged.
 struct HostState {
+    file_clipboard: Option<FileClipboard>,
+    tree: Option<session_tree::Tree>,
     /// `None` while the host is disconnected: its panes and control channel
     /// are dropped, while workspaces and layouts stay in memory and on disk.
     remote: Option<RemoteWindow>,
@@ -6305,17 +6237,50 @@ struct HostState {
 }
 
 impl HostState {
+    fn load_local() -> Self {
+        let ui = prefs::state_dir().join("local-ui");
+        let workspaces_path = ui.join("workspaces.json");
+        let layouts_path = ui.join("layouts.json");
+        let mut workspaces = WorkspaceSet::load(&workspaces_path)
+            .or_else(|| WorkspaceSet::load_readonly(&prefs::workspaces_path()))
+            .unwrap_or_default();
+        if workspaces.is_empty() {
+            workspaces.project_local(default_local_root());
+        }
+        workspaces.validate_active();
+        // Only the sidebar and tool dock belong to the window. All tabs and
+        // pane identities come from tree.attach, including on the first run.
+        let mut layouts = if layouts_path.exists() {
+            LayoutStore::load(&layouts_path)
+        } else {
+            LayoutStore::load(&prefs::layouts_path())
+        };
+        layouts.workspaces.clear();
+        Self::from_disk(workspaces, layouts, workspaces_path, layouts_path)
+    }
+
     /// Load a host that is not connected yet from its own state subtree.
-    fn load(identity: &HostIdentity) -> Self {
+    fn load_ssh(identity: &HostRef) -> Self {
         let workspaces_path =
             prefs::remote_workspaces_path(&identity.user, &identity.host, identity.port);
         let layouts_path =
             prefs::remote_layouts_path(&identity.user, &identity.host, identity.port);
         let mut workspaces = WorkspaceSet::load_remote(&workspaces_path).unwrap_or_default();
         workspaces.validate_active();
-        let active_ws = workspaces.active_id().unwrap_or_default().to_string();
         let layouts = LayoutStore::load(&layouts_path);
+        Self::from_disk(workspaces, layouts, workspaces_path, layouts_path)
+    }
+
+    fn from_disk(
+        workspaces: WorkspaceSet,
+        layouts: LayoutStore,
+        workspaces_path: PathBuf,
+        layouts_path: PathBuf,
+    ) -> Self {
+        let active_ws = workspaces.active_id().unwrap_or_default().to_string();
         Self {
+            file_clipboard: None,
+            tree: None,
             remote: None,
             workspaces_baseline: workspaces.clone(),
             workspaces,
@@ -6335,6 +6300,8 @@ impl HostState {
     /// live `Space` is already in `spaces`; nothing has to be stashed.
     fn take_active(app: &mut DeckApp) -> Self {
         Self {
+            file_clipboard: app.file_clipboard.take(),
+            tree: app.tree.take(),
             remote: app.remote.take(),
             workspaces: std::mem::take(&mut app.workspaces),
             active_ws: std::mem::take(&mut app.active_ws),
@@ -6353,6 +6320,8 @@ impl HostState {
     /// Put this host's state back into the flat fields. The caller activates
     /// its workspace and opens the workspace backend.
     fn install(self, app: &mut DeckApp) {
+        app.file_clipboard = self.file_clipboard;
+        app.tree = self.tree;
         app.remote = self.remote;
         app.workspaces = self.workspaces;
         app.active_ws = self.active_ws;
@@ -6371,6 +6340,7 @@ impl HostState {
     /// workspaces and layouts. Background work in flight is discarded by the
     /// host generation check.
     fn kill_sessions(&mut self) {
+        self.tree = None;
         self.spaces.clear();
         self.remote = None;
     }
@@ -6407,7 +6377,15 @@ impl DeckApp {
         let barrier = self
             .tree
             .as_mut()
-            .and_then(session_tree::Tree::finish_local);
+            .and_then(session_tree::Tree::finish_local)
+            .or_else(|| {
+                self.hosts
+                    .get_mut("local")?
+                    .state
+                    .tree
+                    .as_mut()?
+                    .finish_local()
+            });
         async move {
             if let Some(ack) = barrier
                 && ack.recv().await.is_err()
@@ -6520,6 +6498,7 @@ pub(crate) mod repository;
 mod control;
 mod session_tree;
 mod server_actions;
+mod workspace_picker;
 #[cfg(test)]
 mod ssh_acceptance;
 
@@ -6541,8 +6520,7 @@ pub struct DeckApp {
     active_ws: String,
     spaces: HashMap<String, Space>,
     layouts: LayoutStore,
-    /// Per-window state files: the local pair by default, the host's own
-    /// directory in a remote window.
+    /// UI metadata for the active host.
     workspaces_path: PathBuf,
     layouts_path: PathBuf,
     /// Where this window records its mode for the next launch. Empty disables
@@ -6552,11 +6530,9 @@ pub struct DeckApp {
     /// as the window.
     #[cfg(test)]
     test_state_dir: Option<tempfile::TempDir>,
-    /// The active host's connection. `None` for a local window and while the
-    /// active remote host is disconnected.
+    /// SSH transport, absent on the local host and on disconnected accounts.
     remote: Option<RemoteWindow>,
-    /// The active host in a remote window. Set for the window's lifetime, also
-    /// while the host is offline; `None` in a local window.
+    /// Present even for an offline host. Only empty during removal or handover.
     active_host: Option<HostIdentity>,
     /// Every host that is not the active one, keyed by `HostIdentity::id`.
     hosts: HashMap<String, HostSlot>,
@@ -6568,9 +6544,6 @@ pub struct DeckApp {
     /// Hosts whose workspace rows are folded away in the multi-host sidebar.
     /// Runtime-only: connecting or reconnecting a host expands it again.
     collapsed_hosts: HashSet<String>,
-    /// True for the life of a remote window, even while the active host is
-    /// disconnected. Never derive this from `remote.is_some()`.
-    remote_window: bool,
     /// Last connection failure of the active host, for the host row's tooltip.
     active_host_error: Option<String>,
     /// Bumped on every host switch. An async result that would mutate the
@@ -6642,8 +6615,6 @@ pub struct DeckApp {
     /// An open name/path prompt.
     prompt: Option<PromptState>,
     _prompt_sub: Option<Subscription>,
-    /// A workspace created from a group's "new workspace" entry joins it.
-    pending_workspace_group: Option<String>,
     /// The GIT panel's commit-message input; Enter commits.
     commit_message: Entity<InputState>,
     /// The workspace set as this window last loaded or wrote, used by
@@ -6710,17 +6681,11 @@ pub struct DeckApp {
     /// the command palette is rendered inline so its native `Command` keeps
     /// ownership of the surface instead of being wrapped in another frame.
     shell_overlay: Option<Overlay>,
-    add_ws_open: bool,
-    add_ws_input: Option<Entity<InputState>>,
-    /// Recent workspace targets for the add-workspace dialog in the active
-    /// host's scope. Loaded on demand from a file beside `workspaces.json`.
-    add_ws_recent: RecentStore,
-    remote_picker: RemotePicker,
+    workspace_picker: Option<workspace_picker::WorkspacePicker>,
     ssh_form: Option<SshForm>,
-    /// Guards a late SSH connection result from opening a window after the
-    /// form was cancelled.
+    /// Ignore a login result after the form is cancelled.
     ssh_generation: u64,
-    /// The remote window this launch is restoring; `None` after it succeeds,
+    /// The SSH account this launch is restoring; `None` after it succeeds,
     /// fails or is cancelled.
     startup_remote: Option<StartupRemote>,
     /// Guards a late automatic-reconnect result after the user cancelled.
@@ -6746,7 +6711,6 @@ pub struct DeckApp {
     /// A deferred pane the user activated while the host was down. It is
     /// activated as soon as the host reconnect succeeds.
     pending_deferred_activation: Option<PendingDeferredActivation>,
-    _add_ws_sub: Option<Subscription>,
     _commit_sub: Subscription,
     _prefs_sub: Subscription,
     _activation_sub: Subscription,
@@ -6766,53 +6730,52 @@ pub struct DeckApp {
 }
 
 impl DeckApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let app = Self::new_local_shell(window, cx, true);
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, session: Option<LastSession>) -> Self {
+        let (active, mut hosts) = session.unwrap_or(LastSession::Local).into_hosts();
+        let mut app = Self::new_local_shell(window, cx, active == HostIdentity::Local);
+        let keep_local = hosts.contains(&HostIdentity::Local);
+        hosts.push(active.clone());
+        // The local shell is also the fallback if a saved SSH login fails.
+        hosts.push(HostIdentity::Local);
+        app.host_order.clear();
+        for identity in hosts {
+            let id = identity.id();
+            if app.host_order.contains(&id) {
+                continue;
+            }
+            app.host_order.push(id.clone());
+            if let Some(account) = identity.ssh() {
+                let state = HostState::load_ssh(account);
+                app.hosts.insert(
+                    id,
+                    HostSlot {
+                        identity,
+                        connection: HostConnection::Disconnected,
+                        error: None,
+                        ever_connected: !state.workspaces.is_empty(),
+                        state,
+                    },
+                );
+            }
+        }
+        if let HostIdentity::Ssh(account) = active {
+            app.startup_remote = Some(StartupRemote {
+                account,
+                keep_local,
+            });
+        }
         app.record_last_session();
         app
     }
 
-    /// A window that first shows a "restoring" overlay and reconnects the
-    /// saved remote host. Local panes are deliberately not started yet: the
-    /// loading window may only paint the overlay, and a failed restore
-    /// initializes the local shell at that point.
-    pub fn new_restoring_remote(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        user: String,
-        host: String,
-        port: u16,
-        hosts: Vec<HostRef>,
-    ) -> Self {
-        let mut app = Self::new_local_shell(window, cx, false);
-        app.startup_remote = Some(StartupRemote {
-            user,
-            host,
-            port,
-            hosts,
-        });
-        app
-    }
-
     fn new_local_shell(window: &mut Window, cx: &mut Context<Self>, initialize: bool) -> Self {
-        let ui = prefs::state_dir().join("local-ui");
-        let workspaces_path = ui.join("workspaces.json");
-        let layouts_path = ui.join("layouts.json");
-        let mut workspaces = WorkspaceSet::load(&workspaces_path)
-            .or_else(|| WorkspaceSet::load_readonly(&prefs::workspaces_path()))
-            .unwrap_or_default();
-        if workspaces.is_empty() {
-            workspaces.project_local(default_local_root());
-        }
-        workspaces.validate_active();
-        // Only the sidebar and tool dock belong to the window. All tabs and
-        // pane identities come from tree.attach, including on the first run.
-        let mut layouts = if layouts_path.exists() {
-            LayoutStore::load(&layouts_path)
-        } else {
-            LayoutStore::load(&prefs::layouts_path())
-        };
-        layouts.workspaces.clear();
+        let HostState {
+            workspaces,
+            layouts,
+            workspaces_path,
+            layouts_path,
+            ..
+        } = HostState::load_local();
         let mut app = Self::assemble(
             window,
             cx,
@@ -6858,6 +6821,19 @@ impl DeckApp {
     }
 
     fn host_connection(&self, host_id: &str) -> Option<HostConnection> {
+        if host_id == "local" {
+            return Some(if self.local_connecting {
+                HostConnection::Connecting
+            } else if self
+                .local_client
+                .as_ref()
+                .is_none_or(|client| client.is_closed())
+            {
+                HostConnection::Disconnected
+            } else {
+                HostConnection::Connected
+            });
+        }
         if self.host_reconnecting.contains(host_id) {
             return Some(HostConnection::Connecting);
         }
@@ -6938,27 +6914,30 @@ impl DeckApp {
         }
     }
 
-    /// `true` when the host already has a live control channel in this window,
-    /// active or stashed.
     fn host_is_connected(&self, host_id: &str) -> bool {
-        if self.active_host_id().as_deref() == Some(host_id) {
-            return self.remote_connected();
-        }
-        self.hosts.get(host_id).is_some_and(|slot| {
-            slot.connection.is_connected()
-                && slot
-                    .state
-                    .remote
-                    .as_ref()
-                    .is_some_and(|remote| remote.control.is_connected_now())
-        })
+        self.host_connection(host_id)
+            .is_some_and(HostConnection::is_connected)
     }
 
     /// Switch the window's active host. The outgoing host keeps its sessions
     /// running in `hosts`; only its frames stop until it is shown again.
     fn switch_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_host_id().as_deref() == Some(host_id) {
+        if !self.install_host(host_id, window, cx) {
             return;
+        }
+        let active = self.active_ws.clone();
+        self.activate_workspace(&active, window, cx);
+        if let Some(workspace) = self.workspaces.get(&active).cloned()
+            && (!self.is_remote() || self.remote_connected())
+        {
+            self.remember_recent_workspace(&workspace);
+        }
+    }
+
+    /// A direct workspace jump must not also open the host's previous folder.
+    fn install_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.active_host_id().as_deref() == Some(host_id) || !self.hosts.contains_key(host_id) {
+            return false;
         }
         if self
             .pending_deferred_activation
@@ -6976,11 +6955,12 @@ impl DeckApp {
         self.host_generation = self.host_generation.wrapping_add(1);
         self.git_generation = self.git_generation.wrapping_add(1);
         self.cancel_search();
-        self.add_ws_recent = RecentStore::default();
-        if self.touch_active_workspace() {
-            self.save_workspaces();
+        if self.active_host.is_some() && self.startup_remote.is_none() {
+            if self.touch_active_workspace() || self.workspace_save_pending {
+                self.save_workspaces();
+            }
+            self.persist_layouts(cx);
         }
-        self.persist_layouts(cx);
         // Background hosts keep their sessions alive but stop painting; the
         // next `sync_pane_visibility` only sees the host that is installed.
         for space in self.spaces.values() {
@@ -6990,7 +6970,7 @@ impl DeckApp {
                 }
             }
         }
-        let was_connected = self.remote_connected();
+        let was_connected = !self.is_remote() || self.remote_connected();
         if let Some(identity) = self.active_host.take() {
             let mut state = HostState::take_active(self);
             // A Server handshake still in flight is dropped by the generation
@@ -7019,23 +6999,21 @@ impl DeckApp {
             );
         }
         let Some(mut target) = self.hosts.remove(host_id) else {
-            return;
+            return false;
         };
         self.active_host = Some(target.identity.clone());
         self.active_host_error = target.error.take();
-        self.tree = None;
         target.state.install(self);
         // The host's panes were hidden while the theme may have changed; give
         // them the current palette and font size before they paint again.
         self.apply_prefs(cx);
-        let active = self.active_ws.clone();
-        self.reconcile_marks(cx);
-        self.activate_workspace(&active, window, cx);
+        self.resume_tree(window, cx);
         self.refresh_tool_panels(cx);
         self.sync_pane_visibility(cx);
-        self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
         self.record_last_session();
         cx.notify();
+        true
     }
 
     /// Fold or unfold every workspace and group row under one host in the
@@ -7070,6 +7048,10 @@ impl DeckApp {
         if self.active_host_id().as_deref() != Some(host_id) {
             self.switch_host(host_id, window, cx);
         }
+        let HostIdentity::Ssh(identity) = identity else {
+            self.connect_local_server(&self.active_ws.clone(), window, cx);
+            return;
+        };
         let saved = crate::connections::saved_login(&identity.user, &identity.host, identity.port);
         let saved_error = match saved {
             Ok(Some(saved)) => {
@@ -7100,12 +7082,12 @@ impl DeckApp {
 
     fn start_saved_host_reconnect(
         &mut self,
-        identity: HostIdentity,
+        identity: HostRef,
         config: SshConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let host_id = identity.id();
+        let host_id = HostIdentity::Ssh(identity.clone()).id();
         if !self.host_reconnecting.insert(host_id.clone()) {
             return;
         }
@@ -7144,9 +7126,7 @@ impl DeckApp {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.host_reconnecting.remove(&host_id);
-                if this.host_generation != generation
-                    || this.host_identity(&identity.id()).is_none()
-                {
+                if this.host_generation != generation || this.host_identity(&host_id).is_none() {
                     return;
                 }
                 match result {
@@ -7190,18 +7170,26 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.host_is_connected(host_id) {
+        if !self
+            .workspaces_on_host(Some(host_id))
+            .is_some_and(|set| set.get(workspace_id).is_some())
+        {
             return;
         }
-        if self.active_host_id().as_deref() != Some(host_id) {
-            self.switch_host(host_id, window, cx);
-        }
-        if self.active_host_id().as_deref() != Some(host_id) {
-            return;
-        }
-        if self.remote_connected() {
+        self.install_host(host_id, window, cx);
+        if self.is_remote() && !self.remote_connected() {
+            self.workspaces.activate(workspace_id);
+            self.active_ws = workspace_id.to_owned();
+            self.open_host(host_id, window, cx);
+        } else {
+            if self.active_ws == workspace_id
+                && let Some(workspace) = self.workspaces.get(workspace_id).cloned()
+            {
+                self.remember_recent_workspace(&workspace);
+            }
             self.activate_workspace(workspace_id, window, cx);
         }
+        self.request_tree_workspace(workspace_id);
     }
 
     /// Make room for a host that has no workspace yet and return the id of the
@@ -7236,43 +7224,81 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let identity = HostIdentity::new(
-            start.config.user.clone(),
-            start.config.host.clone(),
-            start.config.port,
-        );
+        let remote = RemoteWindow::from(start);
+        let home = remote.home.clone();
+        self.install_remote(remote, window, cx);
+        let active = self
+            .ensure_host_workspace(&home)
+            .ok_or_else(|| tr("无法打开远程工作区"))?;
+        if self.active_ws == active
+            && let Some(workspace) = self.workspaces.get(&active).cloned()
+        {
+            self.remember_recent_workspace(&workspace);
+        }
+        self.activate_workspace(&active, window, cx);
+        self.request_tree_workspace(&active);
+        self.finish_pending_deferred_activation(window, cx);
+        self.record_last_session();
+        Ok(())
+    }
+
+    /// A reconnect can rebuild clean workspaces from the session tree. Keep
+    /// unsaved buffers alive until the deferred snapshot can be applied and
+    /// detach their terminals from the dead transport.
+    fn prepare_ssh_reconnect(
+        spaces: &mut HashMap<String, Space>,
+        layouts: &LayoutStore,
+        cx: &App,
+    ) {
+        spaces.retain(|id, space| {
+            if !space.panes.values().any(|pane| pane.is_dirty(cx)) {
+                return false;
+            }
+            space.backend = None;
+            space.backend_connecting = false;
+            space.remote_backend_error = None;
+            if let Some(saved) = layouts.workspaces.get(id) {
+                space.panes.retain(|pane_id, item| {
+                    if item.terminal().is_some()
+                        && let Some(record) = saved.panes.get(pane_id)
+                    {
+                        space.deferred_remote_terminals.insert(pane_id.clone(), record.clone());
+                        return false;
+                    }
+                    true
+                });
+            }
+            true
+        });
+    }
+
+    fn install_remote(
+        &mut self,
+        remote: RemoteWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let identity = HostIdentity::from_remote(&remote);
         let host_id = identity.id();
-        // A successful connection or reconnect always starts expanded.
         self.collapsed_hosts.remove(&host_id);
-        // Preserve server-session resume state before a dead host's spaces are
-        // rebuilt or replaced, so restored panes re-attach instead of creating.
+        if self.host_is_connected(&host_id) {
+            self.install_host(&host_id, window, cx);
+            if let Some(current) = &mut self.remote
+                && current.client.as_ref().is_none_or(|c| c.is_closed())
+                && Arc::ptr_eq(&current.server_connect, &remote.server_connect)
+            {
+                current.client = remote.client;
+            }
+            return;
+        }
         self.capture_server_session_states(cx);
-        let remote = RemoteWindow {
-            user: start.config.user.clone(),
-            host: start.config.host.clone(),
-            port: start.config.port,
-            home: start.home.clone(),
-            client: start.client.clone(),
-            server_connect: Default::default(),
-            config: start.config.clone(),
-            control: start.session.control.clone(),
-        };
-        let home = start.home.clone();
         if self.active_host_id().as_deref() == Some(host_id.as_str()) {
-            let live = self.remote_connected()
-                && self
-                    .current_space()
-                    .is_some_and(|space| !space.layout.tabs.is_empty());
             let previous_dead = self
                 .remote
                 .as_ref()
                 .is_some_and(|remote| !remote.control.is_connected_now());
             self.remote = Some(remote);
             self.active_host_error = None;
-            if live {
-                self.record_last_session();
-                return Ok(());
-            }
             if previous_dead {
                 // The old control died silently. Persist the layouts and
                 // rebuild the spaces with the new control so every terminal
@@ -7283,21 +7309,14 @@ impl DeckApp {
                 }
                 self.persist_layouts(cx);
                 self.cancel_search();
-                self.spaces.clear();
-                // The dead host's spaces are discarded; drop their cached
-                // Docks as well so their panels cannot pin killed panes.
+                Self::prepare_ssh_reconnect(&mut self.spaces, &self.layouts, cx);
+                self.tree = None;
+                // Drop cached Docks so they cannot pin stale terminal views.
                 self.drop_host_pane_docks(&host_id);
                 self.host_generation = self.host_generation.wrapping_add(1);
                 self.git_generation = self.git_generation.wrapping_add(1);
             }
-            let active = match self.ensure_host_workspace(&home) {
-                Some(id) => id,
-                None => return Err(tr("无法打开远程工作区").to_string()),
-            };
-            self.activate_workspace(&active, window, cx);
-            self.finish_pending_deferred_activation(window, cx);
-            self.record_last_session();
-            return Ok(());
+            return;
         }
         let mut slot = match self.hosts.remove(&host_id) {
             Some(slot) => slot,
@@ -7306,7 +7325,7 @@ impl DeckApp {
                 connection: HostConnection::Connecting,
                 error: None,
                 ever_connected: false,
-                state: HostState::load(&identity),
+                state: HostState::load_ssh(identity.ssh().expect("SSH connection")),
             },
         };
         let previous_dead = slot
@@ -7321,7 +7340,8 @@ impl DeckApp {
                     .workspaces
                     .touch_opened(&slot.state.active_ws, now);
             }
-            slot.state.spaces.clear();
+            Self::prepare_ssh_reconnect(&mut slot.state.spaces, &slot.state.layouts, cx);
+            slot.state.tree = None;
             // Drop the background host's cached Docks before rebuilding its
             // spaces against the new control.
             self.drop_host_pane_docks(&host_id);
@@ -7330,22 +7350,11 @@ impl DeckApp {
         slot.connection = HostConnection::Connected;
         slot.error = None;
         slot.ever_connected = true;
-        if slot.state.active_ws.is_empty() {
-            if let Some(id) = slot.state.workspaces.active_id().map(str::to_string) {
-                slot.state.active_ws = id;
-            } else if let Ok(workspace) = slot.state.workspaces.add_remote(home) {
-                slot.state.active_ws = workspace.id.clone();
-                let _ = slot.state.workspaces.save(&slot.state.workspaces_path);
-                slot.state.workspaces_baseline = slot.state.workspaces.clone();
-            }
-        }
         if !self.host_order.contains(&host_id) {
             self.host_order.push(host_id.clone());
         }
         self.hosts.insert(host_id.clone(), slot);
-        self.switch_host(&host_id, window, cx);
-        self.finish_pending_deferred_activation(window, cx);
-        Ok(())
+        self.install_host(&host_id, window, cx);
     }
 
     /// Activate the deferred pane that waited for a host reconnect.
@@ -7408,6 +7417,9 @@ impl DeckApp {
     /// End one host's sessions, drop its control channel and keep its
     /// workspaces (they stay as a disconnected row).
     fn disconnect_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if host_id == "local" {
+            return;
+        }
         if self.host_has_dirty_editors(host_id, cx) {
             window.push_notification(
                 Notification::error(tr("断开该主机前，请先保存或关闭其中未保存的文件")),
@@ -7430,6 +7442,7 @@ impl DeckApp {
                 }
             }
             self.spaces.clear();
+            self.tree = None;
             self.remote = None;
             self.active_host_error = None;
             self.record_last_session();
@@ -7509,6 +7522,9 @@ impl DeckApp {
                 }
             }
             for id in &ids {
+                if let Some(tree) = &mut self.tree {
+                    tree.detach(id);
+                }
                 self.layouts.workspaces.remove(id);
                 self.server_sessions.remove_workspace(id);
                 if !self.removed_layouts.contains(id) {
@@ -7519,7 +7535,8 @@ impl DeckApp {
             self.save_workspaces();
             self.persist_layouts(cx);
             self.spaces.clear();
-            self.close_server_sessions_on(self.remote.as_ref(), deferred_ids);
+            self.close_server_sessions_by_id(deferred_ids);
+            self.tree = None;
             self.remote = None;
             self.active_ws.clear();
             self.active_host = None;
@@ -7548,6 +7565,9 @@ impl DeckApp {
                 .map(|workspace| workspace.id.clone())
                 .collect();
             for id in &ids {
+                if let Some(tree) = &mut slot.state.tree {
+                    tree.detach(id);
+                }
                 slot.state.layouts.workspaces.remove(id);
                 slot.state.server_sessions.remove_workspace(id);
                 let _ = slot.state.workspaces.remove(id);
@@ -7561,7 +7581,11 @@ impl DeckApp {
                 .state
                 .layouts
                 .save_merged(&slot.state.layouts_path, &live, &ids);
-            self.close_server_sessions_on(slot.state.remote.as_ref(), deferred_ids);
+            if host_id == "local" {
+                Self::close_client_sessions(self.local_client.clone(), deferred_ids);
+            } else {
+                self.close_server_sessions_on(slot.state.remote.as_ref(), deferred_ids);
+            }
         }
         self.drop_host_pane_docks(host_id);
         self.host_order.retain(|id| id != host_id);
@@ -7598,6 +7622,9 @@ impl DeckApp {
         if is_active {
             self.cancel_search();
             self.persist_layouts(cx);
+            if self.workspace_save_pending {
+                self.save_workspaces();
+            }
         }
         let Some(identity) = self.host_identity(host_id) else {
             return;
@@ -7834,7 +7861,7 @@ impl DeckApp {
                     .hosts
                     .get(host_id)
                     .is_some_and(|slot| slot.ever_connected);
-            let workspaces_enabled = connection.is_connected();
+            let workspaces_enabled = connection != HostConnection::Connecting;
             let collapsible = host_sidebar_collapsible(connection, ever_connected);
             let collapsed = collapsible && self.collapsed_hosts.contains(host_id);
             let hidden = if is_active {
@@ -7889,8 +7916,13 @@ impl DeckApp {
             let collapse_weak = cx.entity().downgrade();
             let collapse_host = host_id.clone();
             let host_for_click = host_id.clone();
+            let is_local = identity == HostIdentity::Local;
             let mut item = SidebarMenuItem::new(identity.label())
-                .icon(IconName::Server)
+                .icon(if is_local {
+                    IconName::SquareTerminal
+                } else {
+                    IconName::Server
+                })
                 .active(is_active)
                 .suffix({
                     move |_, cx| {
@@ -7966,13 +7998,8 @@ impl DeckApp {
                             let host = host.clone();
                             window.defer(cx, move |window, cx| {
                                 let _ = weak.update(cx, |this, cx| {
-                                    if this.active_host_id().as_deref() != Some(host.as_str()) {
-                                        this.switch_host(&host, window, cx);
-                                    }
-                                    if this.host_is_connected(&host) {
-                                        this.open_add_workspace(window, cx);
-                                    } else {
-                                        this.open_host(&host, window, cx);
+                                    if let Some(identity) = this.host_identity(&host) {
+                                        this.open_add_workspace_on(identity, window, cx);
                                     }
                                 });
                             });
@@ -8001,14 +8028,16 @@ impl DeckApp {
                 }
                 {
                     let weak = weak.clone();
+                    let host = menu_host.clone();
                     menu = menu.item(menu_action(
-                        tr("打开本地窗口"),
-                        true,
+                        tr("重新连接"),
+                        connection == HostConnection::Disconnected,
                         move |window, cx| {
                             let weak = weak.clone();
+                            let host = host.clone();
                             window.defer(cx, move |window, cx| {
                                 let _ =
-                                    weak.update(cx, |this, cx| this.open_local_window(window, cx));
+                                    weak.update(cx, |this, cx| this.open_host(&host, window, cx));
                             });
                         },
                     ));
@@ -8018,22 +8047,26 @@ impl DeckApp {
                     let weak = weak.clone();
                     let host = menu_host.clone();
                     let name = menu_name.clone();
-                    menu = menu.item(menu_action(tr("断开连接"), true, move |window, cx| {
-                        let weak = weak.clone();
-                        let host = host.clone();
-                        let name = name.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.confirm_host_action(
-                                    HostAction::Disconnect,
-                                    host.clone(),
-                                    name.clone(),
-                                    window,
-                                    cx,
-                                );
+                    menu = menu.item(menu_action(
+                        tr("断开连接"),
+                        !is_local && connection.is_connected(),
+                        move |window, cx| {
+                            let weak = weak.clone();
+                            let host = host.clone();
+                            let name = name.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.confirm_host_action(
+                                        HostAction::Disconnect,
+                                        host.clone(),
+                                        name.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
                             });
-                        });
-                    }));
+                        },
+                    ));
                 }
                 {
                     let weak = weak.clone();
@@ -8105,68 +8138,6 @@ impl DeckApp {
         rows
     }
 
-    /// A window for one SSH host. Its workspaces and layouts live under
-    /// `remote/<user>@<host>-<port>/`.
-    pub fn new_remote(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        remote: RemoteWindow,
-        other_hosts: Vec<HostRef>,
-    ) -> Self {
-        let workspaces_path =
-            prefs::remote_workspaces_path(&remote.user, &remote.host, remote.port);
-        let layouts_path = prefs::remote_layouts_path(&remote.user, &remote.host, remote.port);
-        let mut workspaces = WorkspaceSet::load_remote(&workspaces_path).unwrap_or_default();
-        if workspaces.is_empty() {
-            // A host with no saved workspace opens its login directory.
-            if let Ok(workspace) = workspaces.add_remote(remote.home.clone()) {
-                log::info!("1.0 remote: first workspace {}", workspace.id);
-                let _ = workspaces.save(&workspaces_path);
-            }
-        }
-        workspaces.validate_active();
-        let layouts = LayoutStore::load(&layouts_path);
-        let mut app = Self::assemble(
-            window,
-            cx,
-            workspaces,
-            layouts,
-            workspaces_path,
-            layouts_path,
-            Some(remote),
-        );
-        // The other hosts of a restored window come back as disconnected
-        // rows; only the active host reconnected. They keep their saved
-        // workspaces and layouts in this window's registry.
-        for reference in other_hosts {
-            let identity = HostIdentity::from_ref(&reference);
-            let id = identity.id();
-            if app.active_host.as_ref() == Some(&identity) || app.hosts.contains_key(&id) {
-                continue;
-            }
-            let state = HostState::load(&identity);
-            if !app.host_order.contains(&id) {
-                app.host_order.push(id.clone());
-            }
-            app.hosts.insert(
-                id,
-                HostSlot {
-                    identity,
-                    connection: HostConnection::Disconnected,
-                    error: None,
-                    ever_connected: false,
-                    state,
-                },
-            );
-        }
-        app.reconcile_marks(cx);
-        app.init_tool_dock(window, cx);
-        let active = app.active_ws.clone();
-        app.activate_workspace(&active, window, cx);
-        app.record_last_session();
-        app
-    }
-
     /// A window that adopts one live workspace from another window ("move to
     /// new window"). The shells, editors and backend move with the `Space`;
     /// only their subscriptions are re-created in this window's context.
@@ -8234,9 +8205,8 @@ impl DeckApp {
         app
     }
 
-    /// A remote window that adopts one whole host from another window ("move
-    /// host to a new window"). Every live session, view, editor buffer and the
-    /// control channel move with the `HostState`; nothing reconnects.
+    /// Move a host and its live panes to another window. Rebind the session
+    /// tree there since its event handlers belong to the original window.
     fn new_host_handover(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -8244,6 +8214,8 @@ impl DeckApp {
         state: HostState,
     ) -> Self {
         let HostState {
+            file_clipboard,
+            tree: _, // The event subscription belongs to the original window.
             remote,
             workspaces,
             active_ws,
@@ -8267,9 +8239,10 @@ impl DeckApp {
             remote,
         );
         app.server_sessions = server_sessions;
-        // A disconnected host has no `remote`, but the window is still a
-        // remote window for the rest of its life.
-        app.remote_window = true;
+        app.file_clipboard = file_clipboard;
+        if identity == HostIdentity::Local {
+            app.local_host = Some(crate::local_server::LocalHost::for_app(cx));
+        }
         app.active_host = Some(identity.clone());
         app.host_order = vec![identity.id()];
         app.active_ws = active_ws.clone();
@@ -8364,8 +8337,12 @@ impl DeckApp {
             this.finish_local_writes()
         });
         let workspaces_baseline = workspaces.clone();
-        let remote_window = remote.is_some();
-        let active_host = remote.as_ref().map(HostIdentity::from_remote);
+        let active_host = Some(
+            remote
+                .as_ref()
+                .map(HostIdentity::from_remote)
+                .unwrap_or(HostIdentity::Local),
+        );
         let host_order: Vec<String> = active_host
             .as_ref()
             .map(|host| vec![host.id()])
@@ -8388,7 +8365,6 @@ impl DeckApp {
             host_reconnecting: HashSet::new(),
             host_order,
             collapsed_hosts: HashSet::new(),
-            remote_window,
             active_host_error: None,
             #[cfg(test)]
             transport_fixture_home: None,
@@ -8431,7 +8407,6 @@ impl DeckApp {
             file_clipboard: None,
             prompt: None,
             _prompt_sub: None,
-            pending_workspace_group: None,
             commit_message,
             workspaces_baseline,
             hidden_workspaces: HashSet::new(),
@@ -8463,10 +8438,7 @@ impl DeckApp {
             terminal_title_button_editor,
             _shortcut_interceptor: None,
             shell_overlay: None,
-            add_ws_open: false,
-            add_ws_input: None,
-            add_ws_recent: RecentStore::default(),
-            remote_picker: RemotePicker::default(),
+            workspace_picker: None,
             ssh_form: None,
             ssh_generation: 0,
             startup_remote: None,
@@ -8480,7 +8452,6 @@ impl DeckApp {
             pending_window_close: false,
             pending_install: None,
             pending_deferred_activation: None,
-            _add_ws_sub: None,
             _commit_sub: commit_sub,
             _prefs_sub: prefs_sub,
             _activation_sub: activation_sub,
@@ -8512,7 +8483,7 @@ impl DeckApp {
     }
 
     fn is_remote(&self) -> bool {
-        self.remote_window
+        matches!(self.active_host, Some(HostIdentity::Ssh(_)))
     }
 
     /// Keep the native close button from closing the window behind the user's
@@ -8523,7 +8494,7 @@ impl DeckApp {
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             view.update(cx, |this, cx| {
-                // A restore window is a loading screen that replaces itself.
+                // The startup shell has not activated any panes yet.
                 if this.startup_remote.is_some() {
                     return true;
                 }
@@ -8753,10 +8724,8 @@ impl DeckApp {
     }
 
     fn activate_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // An offline remote workspace has no pane runtime. Only the host row
-        // may reconnect it; a workspace click or shortcut must not turn into a
-        // second connection path.
-        if self.is_remote() && !self.remote_connected() {
+        // Offline row clicks route through open_workspace_on_host for authentication.
+        if id.is_empty() || (self.is_remote() && !self.remote_connected()) {
             return;
         }
         if self.await_tree(id, window, cx) {
@@ -8773,6 +8742,11 @@ impl DeckApp {
             self.workspaces.touch_opened(&previous_ws, now);
         }
         self.workspaces.mark_opened(id, now);
+        if previous_ws != id
+            && let Some(workspace) = self.workspaces.get(id).cloned()
+        {
+            self.remember_recent_workspace(&workspace);
+        }
         self.stop_file_updates();
         self.active_ws = id.to_string();
         if previous_ws != self.active_ws {
@@ -8851,8 +8825,16 @@ impl DeckApp {
     /// Explicitly close server sessions that have no live pane handle (for
     /// example a reclaimed persisted session or a removed deferred pane).
     fn close_server_sessions_by_id(&self, ids: Vec<String>) {
+        if let Some(client) = self.server_client() {
+            Self::close_client_sessions(Some(client), ids);
+        } else {
+            self.close_server_sessions_on(self.remote.as_ref(), ids);
+        }
+    }
+
+    fn close_client_sessions(client: Option<Arc<Client>>, ids: Vec<String>) {
         if !ids.is_empty()
-            && let Some(client) = self.server_client()
+            && let Some(client) = client
         {
             crate::runtime::runtime().spawn(async move {
                 for session_id in ids {
@@ -8861,8 +8843,6 @@ impl DeckApp {
                     }
                 }
             });
-        } else {
-            self.close_server_sessions_on(self.remote.as_ref(), ids);
         }
     }
 
@@ -9126,7 +9106,9 @@ impl DeckApp {
                     }
                 };
                 let client = backend.client();
-                if client.is_local() {
+                // Dirty editors can outlive either transport. Rebinding keeps
+                // the saved etag and undo stack; live backends ignore the call.
+                if client.is_local() || space.panes.values().any(|item| item.is_dirty(cx)) {
                     for item in space.panes.values() {
                         if let Some(editor) = item.editor(cx).cloned() {
                             editor.update(cx, |editor, cx| editor.reconnect_backend(backend.clone(), cx));
@@ -9942,8 +9924,12 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_workspace_group = Some(group_id.to_string());
         self.open_add_workspace(window, cx);
+        if let Some(host) = self.active_host_id()
+            && let Some(picker) = &mut self.workspace_picker
+        {
+            picker.group = Some((host, group_id.to_string()));
+        }
     }
 
     fn request_remove_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -10187,6 +10173,9 @@ impl DeckApp {
     /// live `Space` entities (and its dirty buffers) move to the new window,
     /// which adopts it as the active workspace.
     fn pop_out_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_remote() && !self.remote_connected() {
+            return;
+        }
         let visible = self
             .workspaces
             .workspaces()
@@ -10615,6 +10604,31 @@ impl DeckApp {
         pane
     }
 
+    fn is_current_terminal(&self, id: &str, pane: &Entity<TerminalPane>) -> bool {
+        self.current_space()
+            .and_then(|space| space.panes.get(id))
+            .and_then(PaneItem::terminal)
+            == Some(pane)
+    }
+
+    /// Pane ids repeat across hosts and workspaces. Check the actual emitter
+    /// when GPUI runs the action, after any queued host or workspace change.
+    fn defer_terminal_action(
+        id: &str,
+        pane: &Entity<TerminalPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &str, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let id = id.to_owned();
+        let pane = pane.clone();
+        cx.defer_in(window, move |this, window, cx| {
+            if this.is_current_terminal(&id, &pane) {
+                action(this, &id, window, cx);
+            }
+        });
+    }
+
     fn add_terminal_item(
         space: &mut Space,
         pane_id: String,
@@ -10626,7 +10640,7 @@ impl DeckApp {
         let sub = cx.subscribe_in(
             &pane,
             window,
-            move |this, _pane, event: &PaneEvent, window, cx| match event {
+            move |this, pane, event: &PaneEvent, window, cx| match event {
                 PaneEvent::Changed => cx.notify(),
                 PaneEvent::Zoom(step) => {
                     let step = *step as f32;
@@ -10634,57 +10648,60 @@ impl DeckApp {
                         this.zoom_terminal(step, cx);
                     });
                 }
-                PaneEvent::Activated => {
-                    let pane_id = pane_for_activation.clone();
-                    cx.defer_in(window, move |this, window, cx| {
+                PaneEvent::Activated => Self::defer_terminal_action(
+                    &pane_for_activation,
+                    pane,
+                    window,
+                    cx,
+                    |this, pane_id, window, cx| {
                         let tab_id = this
                             .current_space()
-                            .and_then(|space| space.layout.pane_tab(&pane_id))
+                            .and_then(|space| space.layout.pane_tab(pane_id))
                             .map(|tab| tab.id.clone());
                         if let Some(tab_id) = tab_id {
-                            this.activate_pane(&tab_id, &pane_id, window, cx);
+                            this.activate_pane(&tab_id, pane_id, window, cx);
                         }
-                    });
-                }
-                PaneEvent::Connected => {
-                    let pane_id = pane_for_activation.clone();
-                    cx.defer_in(window, move |this, window, cx| {
-                        this.focus_connected_terminal(&pane_id, window, cx);
-                    });
-                }
-                PaneEvent::ReconnectRequested => {
-                    let pane_id = pane_for_activation.clone();
-                    // Resolve the target host/workspace/tab now, while the
-                    // event still belongs to the pane that emitted it.
-                    let host_id = this.active_host_id();
-                    let workspace_id = this.active_ws.clone();
-                    let tab_id = this
-                        .current_space()
-                        .and_then(|space| space.layout.pane_tab(&pane_id))
-                        .map(|tab| tab.id.clone());
-                    if let (Some(host_id), Some(tab_id)) = (host_id, tab_id) {
-                        cx.defer_in(window, move |this, window, cx| {
-                            if this.active_host_id().as_deref() != Some(host_id.as_str()) {
-                                return;
-                            }
+                    },
+                ),
+                PaneEvent::Connected => Self::defer_terminal_action(
+                    &pane_for_activation,
+                    pane,
+                    window,
+                    cx,
+                    Self::focus_connected_terminal,
+                ),
+                PaneEvent::ReconnectRequested => Self::defer_terminal_action(
+                    &pane_for_activation,
+                    pane,
+                    window,
+                    cx,
+                    |this, pane_id, window, cx| {
+                        let tab_id = this
+                            .current_space()
+                            .and_then(|space| space.layout.pane_tab(pane_id))
+                            .map(|tab| tab.id.clone());
+                        if let (Some(host_id), Some(tab_id)) = (this.active_host_id(), tab_id) {
                             this.request_deferred_activation(
                                 host_id,
-                                workspace_id,
+                                this.active_ws.clone(),
                                 &tab_id,
-                                &pane_id,
+                                pane_id,
                                 window,
                                 cx,
                             );
-                        });
-                    }
-                }
-                PaneEvent::BackendRetryRequested => {
-                    let pane_id = pane_for_activation.clone();
-                    cx.defer_in(window, move |this, window, cx| {
+                        }
+                    },
+                ),
+                PaneEvent::BackendRetryRequested => Self::defer_terminal_action(
+                    &pane_for_activation,
+                    pane,
+                    window,
+                    cx,
+                    |this, pane_id, window, cx| {
                         let workspace_id = this.active_ws.clone();
                         let Some(root) = this
                             .current_space()
-                            .filter(|space| space.layout.pane_tab(&pane_id).is_some())
+                            .filter(|space| space.layout.pane_tab(pane_id).is_some())
                             .map(Space::root_display)
                         else {
                             return;
@@ -10696,8 +10713,8 @@ impl DeckApp {
                         if !this.await_tree(&workspace_id, window, cx) {
                             this.connect_server_backend(workspace_id, root, window, cx);
                         }
-                    });
-                }
+                    },
+                ),
                 PaneEvent::ServerSessionChanged => {
                     cx.defer_in(window, |this, _window, cx| {
                         this.persist_layouts(cx);
@@ -10710,8 +10727,9 @@ impl DeckApp {
                     // Notify only when the result is not in front of the
                     // user: a background tab, a hidden workspace or an
                     // inactive window.
-                    let looking =
-                        this.pane_is_visible(&pane_for_activation) && window.is_window_active();
+                    let looking = this.is_current_terminal(&pane_for_activation, pane)
+                        && this.pane_is_visible(&pane_for_activation)
+                        && window.is_window_active();
                     if !looking && cx.global::<Prefs>().agent_notifications {
                         window.push_notification(
                             Notification::info(tr_args(
@@ -14876,11 +14894,7 @@ impl DeckApp {
         self._prompt_sub = Some(sub);
         self.drop_palette();
         self.settings_open = false;
-        self.add_ws_open = false;
-        self.add_ws_input = None;
-        self.add_ws_recent = RecentStore::default();
-        self.remote_picker = RemotePicker::default();
-        self._add_ws_sub = None;
+        self.workspace_picker = None;
         self.dismiss_ssh(cx);
         self.show_overlay(Overlay::Prompt, window, cx);
         let input = self.prompt.as_ref().map(|prompt| prompt.input.clone());
@@ -15627,8 +15641,9 @@ impl DeckApp {
     }
 
     fn apply_prefs(&mut self, cx: &mut Context<Self>) {
+        let retention = cx.global::<Prefs>().workspace_session_idle_days.max(1);
         if let Some(tree) = self.tree.as_mut() {
-            tree.retention(cx.global::<Prefs>().workspace_session_idle_days.max(1));
+            tree.retention(retention);
         }
         let palette = terminal_palette(cx);
         let font_size = px(prefs::terminal_size(cx));
@@ -15652,6 +15667,9 @@ impl DeckApp {
             }
         }
         for slot in self.hosts.values_mut() {
+            if let Some(tree) = &mut slot.state.tree {
+                tree.retention(retention);
+            }
             for space in slot.state.spaces.values_mut() {
                 if !preview_tabs {
                     space.preview_file_tab_id = None;
@@ -15691,10 +15709,7 @@ impl DeckApp {
         self.palette_open = true;
         self.reset_palette_path();
         self.settings_open = false;
-        self.add_ws_open = false;
-        self.add_ws_input = None;
-        self.add_ws_recent = RecentStore::default();
-        self._add_ws_sub = None;
+        self.workspace_picker = None;
         self.show_overlay(Overlay::Palette, window, cx);
         window.defer(cx, move |window, cx| {
             state.update(cx, |state, cx| state.focus(window, cx));
@@ -16078,11 +16093,7 @@ impl DeckApp {
         self.reset_settings_keyboard_state();
         self.recording_shortcut = None;
         self.drop_palette();
-        self.add_ws_open = false;
-        self.add_ws_input = None;
-        self.add_ws_recent = RecentStore::default();
-        self.remote_picker = RemotePicker::default();
-        self._add_ws_sub = None;
+        self.workspace_picker = None;
         self.scan_agents(cx);
         self.show_overlay(Overlay::Settings, window, cx);
         self.schedule_settings_focus(window, cx);
@@ -16376,17 +16387,6 @@ impl DeckApp {
         recent_workspaces_path(&self.workspaces_path)
     }
 
-    /// Load the active host's recent-workspace store for the add dialog.
-    fn load_recent_workspaces(&mut self) {
-        let path = self.recent_workspaces_path();
-        self.add_ws_recent = load_recent_workspaces_for_scope(
-            &path,
-            self.workspaces.workspaces(),
-            self.is_remote(),
-            self.active_host.as_ref(),
-        );
-    }
-
     /// Record a workspace that was just opened or added. The store is re-read
     /// before saving so another window's entries survive.
     fn remember_recent_workspace(&mut self, workspace: &Workspace) {
@@ -16397,245 +16397,22 @@ impl DeckApp {
             self.is_remote(),
             self.active_host.as_ref(),
         );
-        let changed = if workspace.is_remote() {
-            match (self.active_host.as_ref(), workspace.remote_root()) {
-                (Some(host), Some(root)) => {
-                    store.record_ssh(&host.user, &host.host, host.port, root, None)
-                }
-                _ => false,
+        match self.active_host.as_ref() {
+            Some(HostIdentity::Ssh(host)) if let Some(root) = workspace.remote_root() => {
+                store.record_ssh(&host.user, &host.host, host.port, root, None);
             }
-        } else if let Some(root) = workspace.local_root() {
-            store.record_local(root.to_path_buf())
-        } else {
-            false
-        };
-        if changed {
-            if let Err(error) = store.save(&path) {
-                log::warn!("1.0 recent workspaces: save failed: {error}");
+            Some(HostIdentity::Local) if let Some(root) = workspace.local_root() => {
+                store.record_local(root.to_path_buf());
             }
+            _ => return,
         }
-        if self.add_ws_open {
-            self.add_ws_recent = store;
-        }
-    }
-
-    /// Drop one entry from the active host's recent list.
-    fn forget_recent_workspace(&mut self, entry: RecentEntry, cx: &mut Context<Self>) {
-        let path = self.recent_workspaces_path();
-        let mut store = load_recent_store(&path);
-        if store.forget(&entry) {
-            if let Err(error) = store.save(&path) {
-                log::warn!("1.0 recent workspaces: save failed: {error}");
-            }
-        }
-        self.add_ws_recent = store;
-        cx.notify();
-    }
-
-    fn open_add_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.load_recent_workspaces();
-        let placeholder = if self.is_remote() {
-            tr("远程目录的绝对路径（例如 /srv/app）…")
-        } else {
-            tr("工作区目录的绝对路径…")
-        };
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        let sub = cx.subscribe_in(
-            &input,
-            window,
-            |this, _input, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => {
-                    this.add_workspace_from_input(window, cx);
-                }
-                InputEvent::Change => this.sync_remote_picker(window, cx),
-                _ => {}
-            },
-        );
-        self.add_ws_input = Some(input.clone());
-        self._add_ws_sub = Some(sub);
-        self.add_ws_open = true;
-        self.drop_palette();
-        self.settings_open = false;
-        self.dismiss_ssh(cx);
-        if self.is_remote() {
-            // A new remote workspace starts at the login directory, the way a
-            // fresh shell does, rather than at the workspace that happens to
-            // be active. `~` is what the input shows; adding it expands to the
-            // home path reported by the remote `host.info`.
-            if let Some(input) = self.add_ws_input.clone() {
-                input.update(cx, |state, cx| state.set_value("~/", window, cx));
-            }
-            self.remote_picker = RemotePicker::default();
-            self.sync_remote_picker(window, cx);
-        }
-        self.show_overlay(Overlay::AddWorkspace, window, cx);
-        window.defer(cx, move |window, cx| {
-            input.update(cx, |state, cx| state.focus(window, cx));
-        });
-        cx.notify();
-    }
-
-    /// List the directories that match the current remote path input.
-    ///
-    /// This deliberately does not use the workspace-scoped [`Backend`]: that
-    /// backend is rooted at the current workspace and rejects absolute paths,
-    /// so the picker uses the host directory RPC instead.
-    fn sync_remote_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_remote() {
-            return;
-        }
-        let Some(input) = self.add_ws_input.clone() else {
-            self.remote_picker = RemotePicker::default();
-            return;
-        };
-        let mut query = input.read(cx).value().to_string();
-        // A bare `~` is the default; list its children like `~/`.
-        if query == "~" {
-            query.push('/');
-        }
-        if query == self.remote_picker.query {
-            return;
-        }
-        let generation = self.remote_picker.generation.wrapping_add(1);
-        self.remote_picker = RemotePicker {
-            query: query.clone(),
-            generation,
-            loading: true,
-            ..RemotePicker::default()
-        };
-        let home = self
-            .remote
-            .as_ref()
-            .map(|remote| remote.home.clone())
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-        let Some((parent, prefix)) = crate::remote::split_remote_query(&query, &home) else {
-            self.remote_picker.loading = false;
-            cx.notify();
-            return;
-        };
-        let Some(client) = self
-            .remote
-            .as_ref()
-            .and_then(|remote| remote.client.clone())
-        else {
-            self.remote_picker.loading = false;
-            self.remote_picker.error = Some(tr("没有活动的 SSH 连接").into());
-            cx.notify();
-            return;
-        };
-        cx.spawn_in(window, async move |this, cx| {
-            // Typing quickly must not cost one RPC round trip per keystroke:
-            // wait for a short pause, then list only the final query. A newer
-            // keystroke bumps the generation and this task bails out.
-            cx.background_executor()
-                .timer(Duration::from_millis(160))
-                .await;
-            let Ok(still_current) = this.update(cx, |this, _| {
-                this.remote_picker.generation == generation && this.add_ws_input.is_some()
-            }) else {
-                return;
-            };
-            if !still_current {
-                return;
-            }
-            let (tx, rx) = async_channel::bounded(1);
-            crate::runtime::runtime().spawn(async move {
-                let result = client
-                    .host_list_dirs(&parent)
-                    .await
-                    .map(|listing| listing.dirs);
-                let _ = tx.send(result).await;
-            });
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, _window, cx| {
-                if this.remote_picker.generation != generation || this.add_ws_input.is_none() {
-                    return;
-                }
-                this.remote_picker.loading = false;
-                match result {
-                    Ok(dirs) => {
-                        let needle = prefix.to_lowercase();
-                        this.remote_picker.dirs = dirs
-                            .into_iter()
-                            .filter(|dir| {
-                                needle.is_empty() || dir.name.to_lowercase().starts_with(&needle)
-                            })
-                            .take(12)
-                            .collect();
-                    }
-                    Err(error) => {
-                        this.remote_picker.dirs.clear();
-                        this.remote_picker.error = Some(
-                            tr_args("无法列出目录：{error}", &[("error", error.to_string())])
-                                .into(),
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Native folder picker for a local workspace. Filling the field and
-    /// returning focus to it keeps the dialog's Add button as the explicit
-    /// confirm, matching the remote suggestion list.
-    fn pick_local_workspace_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_remote() || self.add_ws_input.is_none() {
-            return;
+        store.touch_front(now.as_millis() as u64);
+        if let Err(error) = store.save(&path) {
+            log::warn!("saving recent workspaces: {error}");
         }
-        let receiver = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: None,
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let paths = match receiver.await {
-                Ok(Ok(Some(paths))) => paths,
-                Ok(Ok(None)) => return,
-                Ok(Err(error)) => {
-                    log::warn!("choose workspace folder: {error}");
-                    return;
-                }
-                Err(_) => return,
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                let Some(input) = this.add_ws_input.clone() else {
-                    return;
-                };
-                let value = path.to_string_lossy().into_owned();
-                input.update(cx, |state, cx| {
-                    state.set_value(value, window, cx);
-                    state.focus(window, cx);
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// A suggestion click completes the typed path and lists its children.
-    fn pick_remote_dir(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.add_ws_input.clone() else {
-            return;
-        };
-        let next = if path.ends_with('/') {
-            path.to_string()
-        } else {
-            format!("{path}/")
-        };
-        input.update(cx, |state, cx| {
-            state.set_value(next, window, cx);
-            state.focus(window, cx);
-        });
-        self.sync_remote_picker(window, cx);
     }
 
     fn open_ssh_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -16711,11 +16488,6 @@ impl DeckApp {
         });
         self.settings_open = false;
         self.drop_palette();
-        self.add_ws_open = false;
-        self.add_ws_input = None;
-        self.add_ws_recent = RecentStore::default();
-        self.remote_picker = RemotePicker::default();
-        self._add_ws_sub = None;
         self.show_overlay(Overlay::SshForm, window, cx);
         window.defer(cx, move |window, cx| {
             host.update(cx, |state, cx| state.focus(window, cx));
@@ -16758,9 +16530,9 @@ impl DeckApp {
                                     window.close_dialog(cx);
                                     let weak = confirm_weak.clone();
                                     let id = confirm_id.clone();
-                                    window.defer(cx, move |_window, cx| {
+                                    window.defer(cx, move |window, cx| {
                                         let _ = weak.update(cx, |this, cx| {
-                                            this.forget_saved_ssh(&id, cx);
+                                            this.forget_saved_ssh(&id, window, cx);
                                         });
                                     });
                                 }),
@@ -16770,17 +16542,26 @@ impl DeckApp {
     }
 
     /// Drop one saved SSH profile from the history dropdown.
-    fn forget_saved_ssh(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn forget_saved_ssh(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         match crate::connections::forget_saved_session(id) {
             Ok(_) => {
                 if let Some(form) = &mut self.ssh_form {
                     form.saved_sessions.retain(|session| session.id != id);
                 }
+                self.refresh_picker_hosts();
             }
             Err(error) => {
                 if let Some(form) = &mut self.ssh_form {
                     form.error =
                         Some(tr_args("无法删除已保存会话：{error}", &[("error", error)]).into());
+                } else {
+                    window.push_notification(
+                        Notification::error(tr_args(
+                            "无法删除已保存会话：{error}",
+                            &[("error", error)],
+                        )),
+                        cx,
+                    );
                 }
             }
         }
@@ -16943,83 +16724,60 @@ impl DeckApp {
         }
     }
 
-    /// Record this window's mode for the next launch. A window still restoring
-    /// writes nothing: its final mode is only known once the reconnect lands
-    /// (remote) or fails (local).
     fn record_last_session(&self) {
-        if self.startup_remote.is_some() {
+        if self.startup_remote.is_some() || self.last_session_path.as_os_str().is_empty() {
             return;
         }
-        // The active host's identity survives a disconnect, so an offline
-        // remote window still records its host and reconnects next launch.
-        let identity = self
-            .remote
-            .as_ref()
-            .map(HostIdentity::from_remote)
-            .or_else(|| self.active_host.clone());
-        let session = match identity {
-            Some(identity) => {
-                // Every host this window had, the active one included, so the
-                // next launch can rebuild the registry rows.
-                let mut hosts: Vec<HostRef> = self
-                    .host_order
-                    .iter()
-                    .filter_map(|id| self.host_identity(id))
-                    .map(|identity| identity.host_ref())
-                    .collect();
-                if !hosts.contains(&identity.host_ref()) {
-                    hosts.push(identity.host_ref());
-                }
-                LastSession::Remote {
-                    user: identity.user,
-                    host: identity.host,
-                    port: identity.port,
-                    hosts,
-                }
-            }
-            None => LastSession::Local,
+        let Some(active) = self.active_host.clone() else {
+            return;
         };
-        if self.last_session_path.as_os_str().is_empty() {
-            return;
-        }
-        last_session::save(&self.last_session_path, &session);
+        let hosts = self
+            .host_order
+            .iter()
+            .filter_map(|id| self.host_identity(id))
+            .collect();
+        last_session::save(
+            &self.last_session_path,
+            &LastSession::Window { active, hosts },
+        );
     }
 
-    /// Reconnect the saved host with its stored credentials. The local shell
-    /// is only a loading screen: success opens the remote window and removes
-    /// it, failure keeps the local window and opens the SSH form prefilled.
+    /// Reconnect in the existing shell without opening another OS window.
     fn start_remote_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(startup) = self.startup_remote.clone() else {
             return;
         };
-        let saved =
-            match crate::connections::saved_login(&startup.user, &startup.host, startup.port) {
-                Ok(Some(saved)) => saved,
-                Ok(None) => {
-                    self.finish_remote_restore_failure(
-                        tr("没有此主机的已保存会话。请输入密码后重新连接。"),
-                        window,
-                        cx,
-                    );
-                    return;
-                }
-                Err(error) => {
-                    self.finish_remote_restore_failure(
-                        tr_args(
-                            "无法读取已保存的凭据：{error}",
-                            &[("error", error.to_string())],
-                        ),
-                        window,
-                        cx,
-                    );
-                    return;
-                }
-            };
-        let mut config = Self::config_for_saved_login(&startup.host, startup.port, saved);
+        let saved = match crate::connections::saved_login(
+            &startup.account.user,
+            &startup.account.host,
+            startup.account.port,
+        ) {
+            Ok(Some(saved)) => saved,
+            Ok(None) => {
+                self.finish_remote_restore_failure(
+                    tr("没有此主机的已保存会话。请输入密码后重新连接。"),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            Err(error) => {
+                self.finish_remote_restore_failure(
+                    tr_args(
+                        "无法读取已保存的凭据：{error}",
+                        &[("error", error.to_string())],
+                    ),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        };
+        let mut config =
+            Self::config_for_saved_login(&startup.account.host, startup.account.port, saved);
         config.resolve_alias();
         self.startup_generation = self.startup_generation.wrapping_add(1);
         let generation = self.startup_generation;
-        let startup_hosts = startup.hosts.clone();
         let (tx, rx) = async_channel::bounded(1);
         #[cfg(test)]
         let fixture_home = self.transport_fixture_home.clone();
@@ -17041,46 +16799,23 @@ impl DeckApp {
             };
             match result {
                 Ok(start) => {
-                    let opened = this.update_in(cx, move |this, _window, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
                         if this.startup_generation != generation || this.startup_remote.is_none() {
-                            return None;
+                            return;
                         }
-                        Some(this.open_remote_window_with_hosts(start, startup_hosts, cx))
+                        this.init_tool_dock(window, cx);
+                        if let Err(error) = this.join_host(start, window, cx) {
+                            this.finish_remote_restore_failure(error, window, cx);
+                            return;
+                        }
+                        if !startup.keep_local {
+                            this.hosts.remove("local");
+                            this.host_order.retain(|id| id != "local");
+                        }
+                        this.startup_remote = None;
+                        this.record_last_session();
+                        cx.notify();
                     });
-                    let Ok(Some(opened)) = opened else {
-                        return;
-                    };
-                    match opened.await {
-                        Ok((handle, _)) => {
-                            let _ = this.update_in(cx, |this, window, cx| {
-                                if this.startup_generation != generation
-                                    || this.startup_remote.is_none()
-                                {
-                                    let _ =
-                                        handle.update(cx, |_, window, _| window.remove_window());
-                                    return;
-                                }
-                                let _ = handle.update(cx, |_, window, _| window.activate_window());
-                                this.dismiss_ssh(cx);
-                                this.startup_remote = None;
-                                window.remove_window();
-                            });
-                        }
-                        Err(error) => {
-                            let message = tr_args(
-                                "无法打开 SSH 窗口：{error}",
-                                &[("error", error.to_string())],
-                            );
-                            let _ = this.update_in(cx, |this, window, cx| {
-                                if this.startup_generation != generation
-                                    || this.startup_remote.is_none()
-                                {
-                                    return;
-                                }
-                                this.finish_remote_restore_failure(&message, window, cx);
-                            });
-                        }
-                    }
                 }
                 Err(error) => {
                     let _ = this.update_in(cx, |this, window, cx| {
@@ -17095,7 +16830,7 @@ impl DeckApp {
         cx.notify();
     }
 
-    /// Fall back to a normal local window after a failed automatic reconnect,
+    /// Keep the local workspaces available after a failed automatic reconnect,
     /// with the SSH form prefilled and focused on the password field.
     fn finish_remote_restore_failure(
         &mut self,
@@ -17110,16 +16845,16 @@ impl DeckApp {
         self.ensure_local_shell(window, cx);
         self.record_last_session();
         self.fill_ssh_account(
-            &startup.user,
-            &startup.host,
-            startup.port,
+            &startup.account.user,
+            &startup.account.host,
+            startup.account.port,
             Some(error.into()),
             window,
             cx,
         );
     }
 
-    /// Keep using a local window when the user declines the automatic remote
+    /// Keep using local workspaces when the user declines the automatic remote
     /// restore. The in-flight connection is discarded by its generation.
     fn cancel_remote_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.startup_remote.take().is_none() {
@@ -17128,7 +16863,7 @@ impl DeckApp {
         self.startup_generation = self.startup_generation.wrapping_add(1);
         self.ensure_local_shell(window, cx);
         self.record_last_session();
-        window.push_notification(Notification::info(tr("已取消恢复远程窗口")), cx);
+        window.push_notification(Notification::info(tr("已取消恢复 SSH 工作区")), cx);
         cx.notify();
     }
 
@@ -17279,12 +17014,13 @@ impl DeckApp {
             };
             match result {
                 Ok(start) => {
-                    let to_open = this.update_in(cx, |this, window, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
                         if this.ssh_generation != generation {
-                            return None;
+                            return;
                         }
                         if let Some(form) = &mut this.ssh_form {
                             form.connecting = false;
+                            form.connecting_host = None;
                         }
                         // Remember the login for the next launch's remote
                         // restore (a platform without DPAPI skips it).
@@ -17316,88 +17052,31 @@ impl DeckApp {
                                 auth_override,
                             );
                         }
+                        if this.workspace_picker.is_some() {
+                            this.picker_authenticated(start.into(), window, cx);
+                            return;
+                        }
                         let identity = HostIdentity::new(
                             start.config.user.clone(),
                             start.config.host.clone(),
                             start.config.port,
                         );
                         let host_id = identity.id();
-                        // A host that is already one of this window's rows
-                        // always reconnects into it; a brand-new host joins
-                        // when `multi_host_window` is on. A local window
-                        // always opens a remote one.
-                        let join = this.is_remote()
-                            && (this.hosts.contains_key(&host_id)
-                                || this.active_host_id().as_deref() == Some(host_id.as_str())
-                                || cx.global::<Prefs>().multi_host_window);
-                        if join {
-                            match this.join_host(start, window, cx) {
-                                Ok(()) => {
-                                    // The form is content inside a gpui-kit native
-                                    // dialog. Dropping `ssh_form` alone leaves the
-                                    // dialog shell open with an empty body, so close
-                                    // both the shell overlay and its dialog.
-                                    this.close_overlays(window, cx);
-                                }
-                                Err(error) => {
-                                    this.abort_remote_reconnect_waiters(
-                                        &host_id,
-                                        Some(error.clone()),
-                                        cx,
-                                    );
-                                    if let Some(form) = &mut this.ssh_form {
-                                        form.error = Some(error.into());
-                                    }
-                                }
-                            }
-                            cx.notify();
-                            None
-                        } else {
-                            Some((host_id, this.open_remote_window(start, cx)))
-                        }
-                    });
-                    let Ok(Some((host_id, opened))) = to_open else {
-                        return;
-                    };
-                    match opened.await {
-                        Ok((handle, _)) => {
-                            let _ = this.update_in(cx, |this, window, cx| {
-                                if this.ssh_generation != generation {
-                                    let _ =
-                                        handle.update(cx, |_, window, _| window.remove_window());
-                                    return;
-                                }
-                                let _ = handle.update(cx, |_, window, _| window.activate_window());
-                                this.dismiss_ssh(cx);
-                                // The form is content inside a gpui-kit native
-                                // dialog. Dropping `ssh_form` alone leaves the
-                                // dialog shell open with an empty body, so close
-                                // both the shell overlay and its dialog.
-                                this.close_overlays(window, cx);
-                                cx.notify();
-                            });
-                        }
-                        Err(error) => {
-                            let message = tr_args(
-                                "无法打开 SSH 窗口：{error}",
-                                &[("error", error.to_string())],
-                            );
-                            let _ = this.update_in(cx, |this, _window, cx| {
-                                if this.ssh_generation != generation {
-                                    return;
-                                }
+                        match this.join_host(start, window, cx) {
+                            Ok(()) => this.close_overlays(window, cx),
+                            Err(error) => {
                                 this.abort_remote_reconnect_waiters(
                                     &host_id,
-                                    Some(message.clone()),
+                                    Some(error.clone()),
                                     cx,
                                 );
                                 if let Some(form) = &mut this.ssh_form {
-                                    form.error = Some(message.into());
+                                    form.error = Some(error.into());
                                 }
-                                cx.notify();
-                            });
+                            }
                         }
-                    }
+                        cx.notify();
+                    });
                 }
                 Err(error) => {
                     let _ = this.update_in(cx, |this, _window, cx| {
@@ -17419,93 +17098,6 @@ impl DeckApp {
         cx.notify();
     }
 
-    /// Open the host in its own window. A remote window never mixes local
-    /// panes with Server sessions.
-    fn open_remote_window(
-        &mut self,
-        start: crate::remote::RemoteStart,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::Task<anyhow::Result<(gpui_kit::AnyWindowHandle, Entity<DeckApp>)>> {
-        self.open_remote_window_with_hosts(start, Vec::new(), cx)
-    }
-
-    /// Open a remote window that also registers the saved window's other
-    /// hosts as disconnected rows.
-    fn open_remote_window_with_hosts(
-        &mut self,
-        start: crate::remote::RemoteStart,
-        other_hosts: Vec<HostRef>,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::Task<anyhow::Result<(gpui_kit::AnyWindowHandle, Entity<DeckApp>)>> {
-        let remote = RemoteWindow {
-            user: start.config.user.clone(),
-            host: start.config.host.clone(),
-            port: start.config.port,
-            home: start.home.clone(),
-            client: start.client.clone(),
-            server_connect: Default::default(),
-            config: start.config.clone(),
-            control: start.session.control.clone(),
-        };
-        log::info!("1.0 remote: opening {} ({})", remote.label(), remote.home);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(
-                    px(prefs::DEFAULT_WINDOW_SIZE.0),
-                    px(prefs::DEFAULT_WINDOW_SIZE.1),
-                ),
-                cx,
-            ))),
-            window_min_size: Some(size(
-                px(prefs::MIN_WINDOW_SIZE.0),
-                px(prefs::MIN_WINDOW_SIZE.1),
-            )),
-            ..TitleBar::window_options()
-        };
-        gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| DeckApp::new_remote(window, cx, remote, other_hosts.clone()))
-        })
-    }
-
-    /// Open another local workspace window. A remote window never has to be
-    /// closed or converted to reach the standard local workspace set.
-    fn open_local_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(
-                    px(prefs::DEFAULT_WINDOW_SIZE.0),
-                    px(prefs::DEFAULT_WINDOW_SIZE.1),
-                ),
-                cx,
-            ))),
-            window_min_size: Some(size(
-                px(prefs::MIN_WINDOW_SIZE.0),
-                px(prefs::MIN_WINDOW_SIZE.1),
-            )),
-            ..TitleBar::window_options()
-        };
-        let opened = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| DeckApp::new(window, cx))
-        });
-        cx.spawn_in(window, async move |this, cx| match opened.await {
-            Ok((handle, _)) => {
-                let _ = this.update_in(cx, |_this, _window, cx| {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
-                });
-            }
-            Err(error) => {
-                log::warn!("1.0 window: opening a local window failed: {error}");
-                let message = tr_args("无法打开本地窗口：{error}", &[("error", error.to_string())]);
-                let _ = this.update_in(cx, |_this, window, cx| {
-                    window.push_notification(Notification::error(message), cx);
-                });
-            }
-        })
-        .detach();
-    }
-
     fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
         self.reset_settings_keyboard_state();
@@ -17516,14 +17108,9 @@ impl DeckApp {
             self.palette_open = false;
         }
         self.reset_palette_path();
-        self.add_ws_open = false;
-        self.add_ws_input = None;
-        self.add_ws_recent = RecentStore::default();
-        self.remote_picker = RemotePicker::default();
-        self._add_ws_sub = None;
+        self.workspace_picker = None;
         self.prompt = None;
         self._prompt_sub = None;
-        self.pending_workspace_group = None;
         self.dismiss_ssh(cx);
         // Only close a dialog when one of ours was open: `close_overlays` also
         // runs before every command, and must not dismiss a confirmation
@@ -17535,62 +17122,6 @@ impl DeckApp {
         cx.notify();
     }
 
-    fn add_workspace_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = &self.add_ws_input else {
-            return;
-        };
-        let raw = input.read(cx).value().trim().to_string();
-        if raw.is_empty() {
-            return;
-        }
-        self.open_workspace_path(raw, window, cx);
-    }
-
-    fn open_workspace_path(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.server_client() else {
-            self.workspace_add_failed(tr("请先连接工作区"), window, cx);
-            if !self.is_remote() {
-                self.connect_local_server(&self.active_ws.clone(), window, cx);
-            }
-            return;
-        };
-        let path = if let Some(remote) = self.remote.as_ref() {
-            expand_remote_tilde(&raw, &remote.home)
-        } else {
-            std::env::current_dir()
-                .unwrap_or_default()
-                .join(raw)
-                .display()
-                .to_string()
-        };
-        let generation = self.host_generation;
-        let (tx, rx) = async_channel::bounded(1);
-        crate::runtime::runtime().spawn(async move {
-            let result = client.host_canonical_dir(&path).await.map(|dir| dir.path);
-            let _ = tx.send(result).await;
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = rx.recv().await else { return };
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.host_generation != generation {
-                    return;
-                }
-                let workspace = match result {
-                    Ok(root) if this.is_remote() => {
-                        this.workspaces.add_remote(root).map_err(|e| e.to_string())
-                    }
-                    Ok(root) => Ok(this.workspaces.project_local(root.into())),
-                    Err(error) => Err(error.to_string()),
-                };
-                match workspace {
-                    Ok(workspace) => this.finish_add_workspace(workspace, window, cx),
-                    Err(error) => this.workspace_add_failed(error, window, cx),
-                }
-            });
-        })
-        .detach();
-    }
-
     fn finish_add_workspace(
         &mut self,
         workspace: cob_workspace::Workspace,
@@ -17598,18 +17129,23 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let id = workspace.id.clone();
-        self.remember_recent_workspace(&workspace);
-        // A workspace created from a group's row joins that group.
-        if let Some(group) = self.pending_workspace_group.take() {
+        if self.active_ws == id {
+            self.remember_recent_workspace(&workspace);
+        }
+        // A workspace created from a group's row joins it only on its original host.
+        self.hidden_workspaces.remove(&id);
+        if let Some((host, group)) = self.workspace_picker.as_mut().and_then(|p| p.group.take())
+            && self.active_host_id().as_deref() == Some(&host)
+        {
             self.workspaces.move_workspace_into_group(&id, &group);
         }
         self.save_workspaces();
         self.close_overlays(window, cx);
         self.activate_workspace(&id, window, cx);
+        self.request_tree_workspace(&id);
     }
 
     fn workspace_add_failed(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_workspace_group = None;
         window.push_notification(
             Notification::error(tr_args("无法添加工作区：{error}", &[("error", error)])),
             cx,
@@ -17676,13 +17212,9 @@ impl DeckApp {
                 }
             }
             WorkspaceAction::Switch(id) => {
-                if let Some(workspace) = self.workspaces.get(&id).cloned() {
-                    self.remember_recent_workspace(&workspace);
-                }
                 self.activate_workspace(&id, window, cx);
             }
             WorkspaceAction::Create => {
-                self.pending_workspace_group = None;
                 self.open_workspace_path(cwd.display().to_string(), window, cx);
             }
         }
@@ -17911,8 +17443,6 @@ impl DeckApp {
             }
             Cmd::Settings => self.open_settings(window, cx),
             Cmd::AddWorkspace => self.open_add_workspace(window, cx),
-            Cmd::NewLocalWindow => self.open_local_window(window, cx),
-            Cmd::ConnectSsh => self.open_ssh_form(window, cx),
             Cmd::Refresh => {
                 self.refresh_search(cx);
                 self.reload_files(window, cx);
@@ -17929,11 +17459,15 @@ impl DeckApp {
     ) {
         if event.keystroke.key == "escape"
             && (self.settings_open
-                || self.add_ws_open
+                || self.workspace_picker.is_some()
                 || self.ssh_form.is_some()
                 || self.prompt.is_some())
         {
-            self.close_overlays(window, cx);
+            if self.ssh_form.is_some() && self.workspace_picker.is_some() {
+                self.return_to_picker(window, cx);
+            } else {
+                self.close_overlays(window, cx);
+            }
             cx.stop_propagation();
         }
     }
@@ -18088,7 +17622,7 @@ impl DeckApp {
     fn any_overlay_open(&self) -> bool {
         self.settings_open
             || self.palette_active()
-            || self.add_ws_open
+            || self.workspace_picker.is_some()
             || self.ssh_form.is_some()
             || self.prompt.is_some()
     }
@@ -18572,7 +18106,10 @@ mod deferred_restore_tests {
         cx.executor().allow_parking();
     }
 
-    fn remote_fixture(server: &TestSshServer, count: usize) -> (WorkspaceSet, LayoutStore, String) {
+    pub(super) fn remote_fixture(
+        server: &TestSshServer,
+        count: usize,
+    ) -> (WorkspaceSet, LayoutStore, String) {
         let local = tempfile::tempdir().expect("local fallback root");
         let mut workspaces =
             WorkspaceSet::new_default(local.path().to_path_buf()).expect("workspace set");
@@ -18606,7 +18143,7 @@ mod deferred_restore_tests {
         (workspaces, store, remote.id)
     }
 
-    fn start_server_and_session() -> (TestSshServer, cob_ssh::SshConnection) {
+    pub(super) fn start_server_and_session() -> (TestSshServer, cob_ssh::SshConnection) {
         crate::runtime::runtime().block_on(async {
             let server = TestSshServer::start().await.expect("test SSH server");
             let session = cob_ssh::connect_control(server.config.clone())
@@ -18628,7 +18165,10 @@ mod deferred_restore_tests {
         })
     }
 
-    fn remote_window(server: &TestSshServer, session: &cob_ssh::SshConnection) -> RemoteWindow {
+    pub(super) fn remote_window(
+        server: &TestSshServer,
+        session: &cob_ssh::SshConnection,
+    ) -> RemoteWindow {
         RemoteWindow {
             user: server.config.user.clone(),
             host: server.config.host.clone(),
@@ -18641,7 +18181,7 @@ mod deferred_restore_tests {
         }
     }
 
-    fn open_remote_app<'a>(
+    pub(super) fn open_remote_app<'a>(
         cx: &'a mut TestAppContext,
         server: &TestSshServer,
         initial: cob_ssh::SshConnection,
@@ -18650,7 +18190,7 @@ mod deferred_restore_tests {
         open_remote_app_with_client(cx, server, initial, count, None)
     }
 
-    fn open_remote_app_with_client<'a>(
+    pub(super) fn open_remote_app_with_client<'a>(
         cx: &'a mut TestAppContext,
         server: &TestSshServer,
         initial: cob_ssh::SshConnection,
@@ -18718,7 +18258,7 @@ mod deferred_restore_tests {
         );
     }
 
-    fn wait_for_app(
+    pub(super) fn wait_for_app(
         cx: &mut gpui_kit::VisualTestContext,
         app: &Entity<DeckApp>,
         mut ready: impl FnMut(&DeckApp) -> bool,
@@ -18797,6 +18337,8 @@ mod deferred_restore_tests {
                     .expect("test state directory")
                     .path();
                 let target_state = HostState {
+                    file_clipboard: None,
+                    tree: None,
                     remote: None,
                     workspaces: WorkspaceSet::default(),
                     active_ws: String::new(),
@@ -19281,7 +18823,7 @@ mod deferred_restore_tests {
         let config = server.config.clone();
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
-                app.start_saved_host_reconnect(identity.clone(), config, window, cx);
+                app.start_saved_host_reconnect(identity.ssh().unwrap().clone(), config, window, cx);
             });
         });
         assert!(
@@ -19488,11 +19030,6 @@ impl DeckApp {
     }
 
     fn remember_window_size(&mut self, window: &Window, cx: &mut Context<Self>) {
-        // The saved size belongs to the local startup window; resizing a
-        // remote window must not change where the next launch opens.
-        if self.is_remote() {
-            return;
-        }
         // Sample at a readable rate instead of once per rendered frame; a
         // resize drag still persists within ~700 ms of settling.
         if self.last_window_size_check.elapsed() < Duration::from_millis(700) {
@@ -19521,17 +19058,18 @@ impl DeckApp {
 }
 
 impl DeckApp {
-    /// The startup window while the saved remote host reconnects. Success
-    /// replaces this window with the remote one; Cancel keeps the local shell
-    /// that is already built underneath.
+    /// Allow cancelling a slow SSH restore without losing the host list.
     fn restoring_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(startup) = &self.startup_remote else {
             return div().into_any_element();
         };
-        let target = if startup.port == 22 {
-            format!("{}@{}", startup.user, startup.host)
+        let target = if startup.account.port == 22 {
+            format!("{}@{}", startup.account.user, startup.account.host)
         } else {
-            format!("{}@{}:{}", startup.user, startup.host, startup.port)
+            format!(
+                "{}@{}:{}",
+                startup.account.user, startup.account.host, startup.account.port
+            )
         };
         v_flex()
             .size_full()
@@ -19546,7 +19084,7 @@ impl DeckApp {
                     .gap_4()
                     .child(
                         Label::new(tr_args(
-                            "正在恢复远程窗口：{target}",
+                            "正在恢复 SSH 工作区：{target}",
                             &[("target", target.clone())],
                         ))
                         .text_lg(),
@@ -19556,17 +19094,17 @@ impl DeckApp {
                             .text_sm()
                             .text_color(cx.theme().muted_foreground),
                     )
-                    .children((startup.hosts.len() > 1).then(|| {
+                    .children((self.host_order.len() > 1).then(|| {
                         Label::new(tr_args(
                             "该窗口保存了 {count} 台主机",
-                            &[("count", startup.hosts.len().to_string())],
+                            &[("count", self.host_order.len().to_string())],
                         ))
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                     }))
                     .child(
                         Button::new("v1-cancel-restore")
-                            .label(tr("取消并打开本地窗口"))
+                            .label(tr("取消并使用本地工作区"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.cancel_remote_restore(window, cx);
                             })),
@@ -19942,6 +19480,44 @@ mod session_pane_zoom_tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
+    }
+
+    #[gpui_kit::test]
+    fn ssh_reconnect_keeps_unsaved_editor_until_the_new_tree_can_be_applied(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut shell = open_shell(cx);
+        let workspace = shell.workspace_a.clone();
+        std::fs::write(shell._dirs[0].path().join("keep.txt"), "before").unwrap();
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "keep.txt", "editor"));
+        set_layout(&mut shell, &workspace, layout);
+        let editor = shell.cx.update(|window, cx| {
+            cx.global_mut::<Prefs>().auto_save = cob_config::AutoSaveMode::Off;
+            shell.app.update(cx, |app, cx| {
+                let space = app.spaces.get_mut(&workspace).unwrap();
+                let backend = space.backend.clone().unwrap();
+                let content = backend.read_file("keep.txt").fixture();
+                let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
+                DeckApp::install_editor(space, "editor".into(), editor.clone(), window, cx);
+                editor.read(cx).diff_state().update(cx, |input, cx| input.focus(window, cx));
+                editor
+            })
+        });
+        draw_settings(&mut shell);
+        shell.cx.simulate_input("dirty");
+        draw_settings(&mut shell);
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, cx| {
+                assert!(editor.read(cx).is_dirty());
+                app.persist_layouts(cx);
+                DeckApp::prepare_ssh_reconnect(&mut app.spaces, &app.layouts, cx);
+                assert_eq!(app.spaces.len(), 1);
+                let space = app.spaces.get(&workspace).unwrap();
+                assert!(space.backend.is_none());
+                assert_eq!(space.panes["editor"].editor(cx), Some(&editor));
+                assert!(editor.read(cx).is_dirty());
+            });
+        });
     }
 
     #[gpui_kit::test]
@@ -21668,6 +21244,49 @@ mod session_pane_zoom_tests {
     }
 
     #[gpui_kit::test]
+    fn workspace_picker_host_dropdown_and_history_controls_are_reachable(cx: &mut TestAppContext) {
+        use crate::i18n::tr;
+        use gpui_kit::{MouseButton, base::test_support::find, px, size};
+        let mut shell = open_shell(cx);
+        shell.cx.simulate_resize(size(px(980.), px(620.)));
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.init_tool_dock(window, cx);
+                app.open_add_workspace(window, cx);
+            })
+        });
+        draw_settings(&mut shell);
+        let button = shell.cx.update(|window, _| {
+            for id in [
+                "v1-recent-all",
+                "v1-recent-scoped",
+                "v1-add-ws-browse",
+                "v1-add-ws-confirm",
+            ] {
+                let item = find(window, &[], &id.into()).unwrap_or_else(|| panic!("missing {id}"));
+                assert!(
+                    item.visible() && item.bounds().bottom() <= window.viewport_size().height,
+                    "{id}"
+                );
+            }
+            find(window, &[], &"v1-add-ws-host".into())
+                .unwrap()
+                .bounds()
+                .center()
+        });
+        shell
+            .cx
+            .simulate_mouse_down(button, MouseButton::Left, Default::default());
+        draw_settings(&mut shell);
+        shell.cx.update(|window, _| {
+            let menu = find(window, &[], &"popup-menu".into()).expect("host picker menu");
+            let first = find(window, menu.path(), &0usize.into()).unwrap();
+            assert_eq!(first.label(), Some(tr("本地").as_str()));
+            assert_eq!(first.checked(), Some(true));
+        });
+    }
+
+    #[gpui_kit::test]
     fn local_add_workspace_uses_the_native_folder_picker(cx: &mut TestAppContext) {
         let shell = open_shell(cx);
         shell.cx.update(|window, cx| {
@@ -21679,7 +21298,7 @@ mod session_pane_zoom_tests {
         // Cancelling the picker leaves the typed path untouched.
         shell.cx.update(|window, cx| {
             shell.app.update(cx, |app, cx| {
-                let input = app.add_ws_input.clone().expect("add input");
+                let input = app.workspace_picker.as_ref().expect("picker").input.clone();
                 input.update(cx, |state, cx| state.set_value("typed", window, cx));
                 app.pick_local_workspace_folder(window, cx);
             });
@@ -21693,7 +21312,14 @@ mod session_pane_zoom_tests {
         });
         shell.cx.cx.run_until_parked();
         shell.cx.update(|_, cx| {
-            let input = shell.app.read(cx).add_ws_input.clone().expect("add input");
+            let input = shell
+                .app
+                .read(cx)
+                .workspace_picker
+                .as_ref()
+                .expect("picker")
+                .input
+                .clone();
             assert_eq!(input.read(cx).value().as_ref(), "typed");
         });
 
@@ -21711,7 +21337,14 @@ mod session_pane_zoom_tests {
             .simulate_path_prompt_response(move |_| Some(vec![expected.clone()]));
         shell.cx.cx.run_until_parked();
         shell.cx.update(|_, cx| {
-            let input = shell.app.read(cx).add_ws_input.clone().expect("add input");
+            let input = shell
+                .app
+                .read(cx)
+                .workspace_picker
+                .as_ref()
+                .expect("picker")
+                .input
+                .clone();
             assert_eq!(
                 input.read(cx).value().as_ref(),
                 chosen.to_string_lossy().as_ref()
@@ -22960,7 +22593,7 @@ fn overlay_title(overlay: Overlay) -> SharedString {
     match overlay {
         Overlay::Settings => tr("设置").into(),
         Overlay::Palette => SharedString::default(),
-        Overlay::AddWorkspace => tr("添加工作区").into(),
+        Overlay::AddWorkspace => tr("新建工作区").into(),
         Overlay::SshForm => tr("连接 SSH").into(),
         Overlay::Prompt => SharedString::default(),
     }
@@ -23173,7 +22806,10 @@ impl DeckApp {
                             .child(chrome::divider(cx).mx_1())
                             .child(chrome::location(
                                 &current,
-                                self.active_host.as_ref().map(|host| host.label()),
+                                self.active_host
+                                    .as_ref()
+                                    .filter(|_| self.host_order.len() > 1 || self.is_remote())
+                                    .map(HostIdentity::label),
                                 compact,
                                 cx,
                             )),
@@ -23760,19 +23396,19 @@ impl DeckApp {
     }
 
     fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let workspace_count = (self.host_order.len() <= 1).then(|| {
+        let show_hosts = self.host_order.len() > 1 || self.is_remote();
+        let workspace_count = (!show_hosts).then(|| {
             self.workspaces
                 .workspaces()
                 .iter()
                 .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
                 .count()
         });
-        // A multi-host window lists a row per host with its workspaces
-        // beneath; with one host the original grouped list is unchanged.
-        let rows: Vec<SidebarRow> = if self.host_order.len() > 1 {
+        // A local-only window keeps the compact list. A lone SSH row still needs reconnect actions.
+        let rows: Vec<SidebarRow> = if show_hosts {
             self.host_sidebar_rows(cx)
         } else {
-            self.workspace_rows(false, !self.is_remote() || self.remote_connected(), cx)
+            self.workspace_rows(false, true, cx)
         };
 
         let menu_weak = cx.entity().downgrade();
@@ -23866,6 +23502,7 @@ impl DeckApp {
             .and_then(|indicator| self.mark_parts(&self.workspace_marks, &id, indicator, cx));
         let weak = cx.entity().downgrade();
         let activate_id = id.clone();
+        let activate_host = host.clone();
         let indent = sidebar_row_indent(self.sidebar_collapsed, nested_under_host, in_group);
         let mut item = SidebarMenuItem::new(name)
             .active(active)
@@ -23877,7 +23514,11 @@ impl DeckApp {
             if !enabled {
                 return;
             }
-            this.activate_workspace(&activate_id, window, cx);
+            if let Some(host) = &activate_host {
+                this.open_workspace_on_host(host, &activate_id, window, cx);
+            } else {
+                this.activate_workspace(&activate_id, window, cx);
+            }
         }));
         item = style_workspace_sidebar_item(item, self.sidebar_collapsed, active, cx);
         if closed && indicator.is_none() && !self.sidebar_collapsed {
@@ -23931,7 +23572,7 @@ impl DeckApp {
             .iter()
             .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
             .count();
-        let can_pop_out = visible_count > 1;
+        let can_pop_out = visible_count > 1 && (!self.is_remote() || self.remote_connected());
         let show_terminals = self
             .workspaces
             .get(&id)
@@ -25271,14 +24912,15 @@ impl DeckApp {
                 self.drop_palette();
             }
             Overlay::AddWorkspace => {
-                self.add_ws_open = false;
-                self.add_ws_input = None;
-                self.add_ws_recent = RecentStore::default();
-                self.remote_picker = RemotePicker::default();
-                self._add_ws_sub = None;
-                self.pending_workspace_group = None;
+                self.workspace_picker = None;
             }
-            Overlay::SshForm => self.dismiss_ssh(cx),
+            Overlay::SshForm => {
+                self.dismiss_ssh(cx);
+                if self.workspace_picker.is_some() {
+                    cx.defer_in(window, |this, window, cx| this.return_to_picker(window, cx));
+                    return;
+                }
+            }
             Overlay::Prompt => {
                 self.prompt = None;
                 self._prompt_sub = None;
@@ -25556,197 +25198,6 @@ impl DeckApp {
             .into_any_element()
     }
 
-    fn add_workspace_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(input) = self.add_ws_input.clone() else {
-            return div().into_any_element();
-        };
-        let is_remote = self.is_remote();
-        let path_input = if is_remote {
-            Input::new(&input).into_any_element()
-        } else {
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .child(div().flex_1().min_w_0().child(Input::new(&input)))
-                .child(
-                    Button::new("v1-add-ws-browse")
-                        .ghost()
-                        .icon(IconName::FolderOpen)
-                        .tooltip(tr("选择文件夹…"))
-                        .accessibility_label(tr("选择文件夹…"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.pick_local_workspace_folder(window, cx);
-                        })),
-                )
-                .into_any_element()
-        };
-        let picker = is_remote.then(|| {
-            (
-                self.remote_picker.dirs.clone(),
-                self.remote_picker.loading,
-                self.remote_picker.error.clone(),
-            )
-        });
-        let picker_view = picker.map(|(dirs, loading, error)| {
-            let rows: Vec<AnyElement> = dirs
-                .into_iter()
-                .map(|entry| {
-                    let path = entry.path.clone();
-                    Button::new(SharedString::from(format!("v1-remote-dir-{}", entry.path)))
-                        .ghost()
-                        .small()
-                        .w_full()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap_2()
-                                .child(Icon::new(IconName::Folder).xsmall())
-                                .child(Label::new(entry.name).text_sm()),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.pick_remote_dir(&path, window, cx);
-                        }))
-                        .into_any_element()
-                })
-                .collect();
-            v_flex()
-                .items_start()
-                .w_full()
-                .max_h(px(190.0))
-                .overflow_y_scrollbar()
-                .children(rows)
-                .children((loading || error.is_some()).then(|| {
-                    Label::new(if loading {
-                        tr("正在读取目录…").to_string()
-                    } else {
-                        error.unwrap_or_default().to_string()
-                    })
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                }))
-        });
-        let muted = cx.theme().muted_foreground;
-        let recent_entries: Vec<RecentEntry> = self
-            .add_ws_recent
-            .entries()
-            .iter()
-            .filter(|entry| {
-                recent_entry_matches_scope(entry, self.is_remote(), self.active_host.as_ref())
-            })
-            .cloned()
-            .collect();
-        let recent_empty = recent_entries.is_empty();
-        let recent_rows: Vec<AnyElement> = recent_entries
-            .into_iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                let is_ssh = entry.is_ssh();
-                let display = entry.display();
-                let can_open = recent_entry_input(&entry).is_some();
-                let (open_entry, remove_entry) = (entry.clone(), entry);
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new(("v1-add-ws-recent-open", index))
-                            .ghost()
-                            .small()
-                            .flex_1()
-                            .min_w_0()
-                            .disabled(!can_open)
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Icon::new(if is_ssh {
-                                            IconName::Server
-                                        } else {
-                                            IconName::FolderClock
-                                        })
-                                        .xsmall(),
-                                    )
-                                    .child(
-                                        div().flex_1().min_w_0().truncate().child(
-                                            Label::new(display)
-                                                .id(("v1-add-ws-recent-label", index))
-                                                .text_sm(),
-                                        ),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let Some(path) = recent_entry_input(&open_entry) else {
-                                    return;
-                                };
-                                let Some(input) = this.add_ws_input.clone() else {
-                                    return;
-                                };
-                                input.update(cx, |state, cx| state.set_value(path, window, cx));
-                                this.add_workspace_from_input(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(("v1-add-ws-recent-remove", index))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Trash)
-                            .text_color(muted)
-                            .tooltip(tr("从历史中移除"))
-                            .accessibility_label(tr("从历史中移除"))
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.forget_recent_workspace(remove_entry.clone(), cx);
-                            })),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        let recent_view = v_flex()
-            .items_start()
-            .w_full()
-            .gap_1()
-            .child(Label::new(tr("最近打开")).text_xs().text_color(muted))
-            .when(recent_empty, |this| {
-                this.child(
-                    Label::new(tr("还没有最近打开的工作区"))
-                        .text_xs()
-                        .text_color(muted),
-                )
-            })
-            .children((!recent_empty).then(|| {
-                v_flex()
-                    .items_start()
-                    .w_full()
-                    .max_h(px(150.0))
-                    .overflow_y_scrollbar()
-                    .children(recent_rows)
-            }));
-        v_flex()
-            .id("v1-add-workspace-card")
-            .occlude()
-            .w_full()
-            .gap_3()
-            .pt_4()
-            .child(path_input)
-            .children(picker_view)
-            .child(recent_view)
-            .child(
-                h_flex().justify_end().child(
-                    Button::new("v1-add-ws-confirm")
-                        .primary()
-                        .small()
-                        .label(tr("添加"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.add_workspace_from_input(window, cx);
-                        })),
-                ),
-            )
-            .into_any_element()
-    }
-
     fn prompt_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let danger = cx.theme().danger;
         let Some(prompt) = &self.prompt else {
@@ -25856,6 +25307,85 @@ impl DeckApp {
             .into_any_element()
     }
 
+    fn ssh_history_menu(
+        mut menu: PopupMenu,
+        history_sessions: &[cob_connections::SavedSession],
+        history_app: &WeakEntity<DeckApp>,
+    ) -> PopupMenu {
+        menu = menu.item(PopupMenuItem::label(tr("历史主机")));
+        if history_sessions.is_empty() {
+            return menu.item(PopupMenuItem::label(tr(
+                "还没有历史主机；连接成功后会自动出现在这里",
+            )));
+        }
+        for (index, session) in history_sessions.iter().cloned().enumerate() {
+            let label = session.display_label();
+            let delete_label = tr("删除历史主机");
+            let delete_app = history_app.clone();
+            let delete_id = session.id.clone();
+            let delete_host = label.clone();
+            let deleting = Rc::new(std::cell::Cell::new(false));
+            let delete_flag = deleting.clone();
+            let fill_flag = deleting;
+            let fill_app = history_app.clone();
+            menu = menu.item(
+                PopupMenuItem::element(move |_, cx| {
+                    let delete_app = delete_app.clone();
+                    let delete_id = delete_id.clone();
+                    let delete_host = delete_host.clone();
+                    let delete_label = delete_label.clone();
+                    let delete_flag = delete_flag.clone();
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                        .child(
+                            Button::new(("v1-ssh-history-delete", index))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Trash)
+                                .text_color(cx.theme().muted_foreground)
+                                .tooltip(delete_label.clone())
+                                .accessibility_label(delete_label)
+                                .on_click(move |_, window, cx| {
+                                    delete_flag.set(true);
+                                    let app = delete_app.clone();
+                                    let id = delete_id.clone();
+                                    let host = delete_host.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = app.update(cx, |this, cx| {
+                                            this.request_forget_saved_ssh(&id, &host, window, cx);
+                                        });
+                                    });
+                                }),
+                        )
+                })
+                .on_click(move |_, window, cx| {
+                    // The trash button sits inside this row; its
+                    // click fires first and marks the row so the
+                    // fill handler does not run for the same click.
+                    if fill_flag.replace(false) {
+                        return;
+                    }
+                    let app = fill_app.clone();
+                    let session = session.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            if this.ssh_form.is_none() && this.workspace_picker.is_some() {
+                                this.open_ssh_form(window, cx);
+                            }
+                            this.fill_saved_ssh(session, window, cx);
+                        });
+                    });
+                }),
+            );
+        }
+        menu
+    }
+
     fn ssh_form_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
@@ -25874,82 +25404,9 @@ impl DeckApp {
             .dropdown_caret(true)
             .tooltip(tr("从历史主机填入"))
             .disabled(connecting || history_sessions.is_empty())
-            .dropdown_menu_with_anchor(
-                gpui_kit::Anchor::TopRight,
-                move |mut menu, _window, _cx| {
-                    menu = menu.item(PopupMenuItem::label(tr("历史主机")));
-                    if history_sessions.is_empty() {
-                        return menu.item(PopupMenuItem::label(tr(
-                            "还没有历史主机；连接成功后会自动出现在这里",
-                        )));
-                    }
-                    for (index, session) in history_sessions.iter().cloned().enumerate() {
-                        let label = session.display_label();
-                        let delete_label = tr("删除历史主机");
-                        let delete_app = history_app.clone();
-                        let delete_id = session.id.clone();
-                        let delete_host = label.clone();
-                        let deleting = Rc::new(std::cell::Cell::new(false));
-                        let delete_flag = deleting.clone();
-                        let fill_flag = deleting;
-                        let fill_app = history_app.clone();
-                        menu = menu.item(
-                            PopupMenuItem::element(move |_, cx| {
-                                let delete_app = delete_app.clone();
-                                let delete_id = delete_id.clone();
-                                let delete_host = delete_host.clone();
-                                let delete_label = delete_label.clone();
-                                let delete_flag = delete_flag.clone();
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                                    .child(
-                                        Button::new(("v1-ssh-history-delete", index))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Trash)
-                                            .text_color(cx.theme().muted_foreground)
-                                            .tooltip(delete_label.clone())
-                                            .accessibility_label(delete_label)
-                                            .on_click(move |_, window, cx| {
-                                                delete_flag.set(true);
-                                                let app = delete_app.clone();
-                                                let id = delete_id.clone();
-                                                let host = delete_host.clone();
-                                                window.defer(cx, move |window, cx| {
-                                                    let _ = app.update(cx, |this, cx| {
-                                                        this.request_forget_saved_ssh(
-                                                            &id, &host, window, cx,
-                                                        );
-                                                    });
-                                                });
-                                            }),
-                                    )
-                            })
-                            .on_click(move |_, window, cx| {
-                                // The trash button sits inside this row; its
-                                // click fires first and marks the row so the
-                                // fill handler does not run for the same click.
-                                if fill_flag.replace(false) {
-                                    return;
-                                }
-                                let app = fill_app.clone();
-                                let session = session.clone();
-                                window.defer(cx, move |window, cx| {
-                                    let _ = app.update(cx, |this, cx| {
-                                        this.fill_saved_ssh(session, window, cx);
-                                    });
-                                });
-                            }),
-                        );
-                    }
-                    menu
-                },
-            );
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _window, _cx| {
+                Self::ssh_history_menu(menu, &history_sessions, &history_app)
+            });
         // Every field row focuses its own input on mouse down. gpui-kit's
         // Input also focuses itself, but the first click on a freshly created
         // row can land on the frame's auto-focus instead: the field paints, the
@@ -26198,6 +25655,16 @@ impl DeckApp {
                         .text_color(muted),
                     )
                     .child(div().flex_1())
+                    .when(self.workspace_picker.is_some(), |row| {
+                        row.child(
+                            Button::new("v1-ssh-back")
+                                .small()
+                                .label(tr("返回"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.return_to_picker(window, cx)
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("v1-ssh-connect")
                             .primary()
@@ -26991,19 +26458,7 @@ fn settings_view(
                             ),
                         )
                         .description(tr(
-                            "密码以系统加密存储（Windows DPAPI）；启动时用保存的会话恢复远程窗口",
-                        )),
-                        SettingItem::new(
-                            tr("多主机窗口"),
-                            SettingField::switch(
-                                |cx| cx.global::<Prefs>().multi_host_window,
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| prefs.multi_host_window = value);
-                                },
-                            ),
-                        )
-                        .description(tr(
-                            "在远程窗口中连接新主机时加入当前窗口，而不是再开一个窗口",
+                            "使用系统加密存储密码（Windows DPAPI），启动时自动重连上次使用的 SSH 主机",
                         )),
                         SettingItem::new(
                             tr("工作区会话保留"),

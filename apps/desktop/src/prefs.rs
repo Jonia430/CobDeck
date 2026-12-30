@@ -398,9 +398,9 @@ struct PersistedPrefs {
     /// restore the remote window without asking for the password again.
     #[serde(default = "default_true")]
     remember_ssh_sessions: bool,
-    /// Whether a connection made from a remote window joins that window.
-    #[serde(default = "default_true")]
-    multi_host_window: bool,
+    /// Limit recent workspaces to the host selected in the picker.
+    #[serde(default)]
+    recent_current_host_only: bool,
     /// Whether the FILES tree lists dotfiles and dot-directories.
     #[serde(default = "default_true")]
     show_hidden_files: bool,
@@ -552,7 +552,7 @@ impl Default for PersistedPrefs {
             agent_notifications: true,
             default_chat_agent: String::new(),
             remember_ssh_sessions: true,
-            multi_host_window: true,
+            recent_current_host_only: false,
             show_hidden_files: true,
             language: default_language(),
             sidebar_workspaces_ratio: default_sidebar_workspaces_ratio(),
@@ -606,8 +606,7 @@ pub struct Prefs {
     pub default_chat_agent: String,
     /// Whether a successful SSH login is remembered for the next launch.
     pub remember_ssh_sessions: bool,
-    /// Whether a connection made from a remote window joins that window.
-    pub multi_host_window: bool,
+    pub recent_current_host_only: bool,
     /// Whether the FILES tree lists dotfiles and dot-directories.
     pub show_hidden_files: bool,
     /// UI locale: `zh-CN` or `en`.
@@ -652,7 +651,7 @@ impl Default for Prefs {
             agent_notifications: true,
             default_chat_agent: String::new(),
             remember_ssh_sessions: true,
-            multi_host_window: true,
+            recent_current_host_only: false,
             show_hidden_files: true,
             language: default_language(),
             sidebar_workspaces_ratio: default_sidebar_workspaces_ratio(),
@@ -958,7 +957,6 @@ fn migrate_persisted_defaults(persisted: &mut PersistedPrefs) {
     if persisted.terminal_right_click == TerminalRightClickAction::Paste {
         persisted.terminal_right_click = TerminalRightClickAction::CopyOrPaste;
     }
-    persisted.multi_host_window = true;
     persisted.defaults_version = PREFERENCES_DEFAULTS_VERSION;
 }
 
@@ -998,7 +996,7 @@ fn load() -> Prefs {
         agent_notifications: persisted.agent_notifications,
         default_chat_agent: persisted.default_chat_agent,
         remember_ssh_sessions: persisted.remember_ssh_sessions,
-        multi_host_window: persisted.multi_host_window,
+        recent_current_host_only: persisted.recent_current_host_only,
         show_hidden_files: persisted.show_hidden_files,
         language: crate::i18n::normalize(&persisted.language).to_string(),
         sidebar_workspaces_ratio: persisted
@@ -1054,7 +1052,7 @@ fn save(prefs: &Prefs) {
         agent_notifications: prefs.agent_notifications,
         default_chat_agent: prefs.default_chat_agent.clone(),
         remember_ssh_sessions: prefs.remember_ssh_sessions,
-        multi_host_window: prefs.multi_host_window,
+        recent_current_host_only: prefs.recent_current_host_only,
         show_hidden_files: prefs.show_hidden_files,
         language: prefs.language.clone(),
         sidebar_workspaces_ratio: prefs.sidebar_workspaces_ratio,
@@ -1452,7 +1450,7 @@ mod tests {
                 .map(String::as_str),
             Some("Ctrl+Shift+O")
         );
-        assert!(prefs.multi_host_window);
+        assert!(!prefs.recent_current_host_only);
         assert_eq!(
             prefs.terminal_selection,
             TerminalSelectionAction::CopyAndKeep
@@ -1563,7 +1561,6 @@ mod tests {
             defaults_version: 0,
             terminal_selection: Some(TerminalSelectionAction::CopyAndClear),
             terminal_right_click: TerminalRightClickAction::Paste,
-            multi_host_window: false,
             ..Default::default()
         };
         persisted
@@ -1612,7 +1609,6 @@ mod tests {
             persisted.terminal_right_click,
             TerminalRightClickAction::CopyOrPaste
         );
-        assert!(persisted.multi_host_window);
     }
 
     #[test]

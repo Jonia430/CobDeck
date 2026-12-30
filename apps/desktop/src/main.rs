@@ -158,10 +158,7 @@ fn main() {
             );
             let bounds =
                 WindowBounds::Windowed(Bounds::centered(None, size(px(width), px(height)), cx));
-            // Reopen the previous mode. A remote session first shows a loading
-            // window, reconnects with the saved credentials, then replaces
-            // itself with the remote window; a failed restore falls back to
-            // the local window with the SSH form prefilled.
+            // Restore host order and reconnect only the active account.
             let last_session = last_session::load(&prefs::last_session_path());
             // A remote window whose last host was closed removes itself; the
             // process must exit when no window is left.
@@ -186,22 +183,7 @@ fn main() {
                     // window still needs a title for Task Manager, Alt+Tab and
                     // the taskbar hover card.
                     window.set_window_title(cob_brand::NAME);
-                    cx.new(|cx| match &last_session {
-                        Some(last_session::LastSession::Remote {
-                            user,
-                            host,
-                            port,
-                            hosts,
-                        }) => app::DeckApp::new_restoring_remote(
-                            window,
-                            cx,
-                            user.clone(),
-                            host.clone(),
-                            *port,
-                            hosts.clone(),
-                        ),
-                        _ => app::DeckApp::new(window, cx),
-                    })
+                    cx.new(|cx| app::DeckApp::new(window, cx, last_session.clone()))
                 },
             )
             .detach_and_log_err(cx);

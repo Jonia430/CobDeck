@@ -349,18 +349,12 @@ _version: 2
 "再按一次 Enter 重新连接":
   en: "Press Enter again to reconnect"
   zh-CN: "再按一次 Enter 重新连接"
-"打开本地窗口":
-  en: "Open local window"
-  zh-CN: "打开本地窗口"
 "打开或切换到该目录的工作区":
   en: "Open or switch to this directory's workspace"
   zh-CN: "打开或切换到该目录的工作区"
 "该 SSH shell 没有报告绝对路径。":
   en: "The SSH shell did not report an absolute path."
   zh-CN: "该 SSH shell 没有报告绝对路径。"
-"无法打开本地窗口：{error}":
-  en: "Could not open a local window: {error}"
-  zh-CN: "无法打开本地窗口：{error}"
 "无法读取该 SSH 窗格的当前目录。请确认远程 shell 仍在运行后重试。":
   en: "Could not read the current directory of this SSH pane. Confirm the remote shell is still running and retry."
   zh-CN: "无法读取该 SSH 窗格的当前目录。请确认远程 shell 仍在运行后重试。"
@@ -649,9 +643,6 @@ _version: 2
 "取消后可逐个保存；只有明确选择“不保存并退出”才会关闭窗口。":
   en: "Save or close them individually after cancelling; only the explicit “Quit without saving” choice closes the window."
   zh-CN: "取消后可逐个保存；只有明确选择“不保存并退出”才会关闭窗口。"
-"取消并打开本地窗口":
-  en: "Cancel and open a local window"
-  zh-CN: "取消并打开本地窗口"
 "取消暂存全部":
   en: "Unstage all"
   zh-CN: "取消暂存全部"
@@ -727,9 +718,6 @@ _version: 2
 "图片 · {size}":
   en: "Image · {size}"
   zh-CN: "图片 · {size}"
-"在远程窗口中连接新主机时加入当前窗口，而不是再开一个窗口":
-  en: "When connecting to a new host from a remote window, join the current window instead of opening another"
-  zh-CN: "在远程窗口中连接新主机时加入当前窗口，而不是再开一个窗口"
 "复制":
   en: "Copy"
   zh-CN: "复制"
@@ -763,18 +751,12 @@ _version: 2
 "统一控制按钮、输入框、列表、卡片与窗口圆角":
   en: "Controls the corner radius of buttons, fields, lists, cards and the window"
   zh-CN: "统一控制按钮、输入框、列表、卡片与窗口圆角"
-"多主机窗口":
-  en: "Multi-host window"
-  zh-CN: "多主机窗口"
 "完成通知":
   en: "Completion notifications"
   zh-CN: "完成通知"
 "密码":
   en: "Password"
   zh-CN: "密码"
-"密码以系统加密存储（Windows DPAPI）；启动时用保存的会话恢复远程窗口":
-  en: "Passwords are stored with system encryption (Windows DPAPI); a saved session restores the remote window at startup"
-  zh-CN: "密码以系统加密存储（Windows DPAPI）；启动时用保存的会话恢复远程窗口"
 "密码认证；首次连接需信任主机密钥":
   en: "Password authentication; the host key must be trusted on first connect"
   zh-CN: "密码认证；首次连接需信任主机密钥"
@@ -826,9 +808,6 @@ _version: 2
 "已修改":
   en: "Modified"
   zh-CN: "已修改"
-"已取消恢复远程窗口":
-  en: "Remote window restore cancelled"
-  zh-CN: "已取消恢复远程窗口"
 "已完成":
   en: "Finished"
   zh-CN: "已完成"
@@ -1057,9 +1036,6 @@ _version: 2
 "新建失败：{error}":
   en: "Create failed: {error}"
   zh-CN: "新建失败：{error}"
-"新建工作区 / 分组，或连接 SSH":
-  en: "New workspace / group, or connect over SSH"
-  zh-CN: "新建工作区 / 分组，或连接 SSH"
 "新建工作区…":
   en: "New workspace…"
   zh-CN: "新建工作区…"
@@ -1147,9 +1123,6 @@ _version: 2
 "无法打开 Git 仓库：{error}":
   en: "Could not open the Git repository: {error}"
   zh-CN: "无法打开 Git 仓库：{error}"
-"无法打开 SSH 窗口：{error}":
-  en: "Could not open the SSH window: {error}"
-  zh-CN: "无法打开 SSH 窗口：{error}"
 "无法打开 {path}：{error}":
   en: "Could not open {path}: {error}"
   zh-CN: "无法打开 {path}：{error}"
@@ -1219,9 +1192,6 @@ _version: 2
 "正在恢复远程文件…":
   en: "Restoring remote files…"
   zh-CN: "正在恢复远程文件…"
-"正在恢复远程窗口：{target}":
-  en: "Restoring remote window: {target}"
-  zh-CN: "正在恢复远程窗口：{target}"
 "正在读取 diff…":
   en: "Reading diff…"
   zh-CN: "正在读取 diff…"
@@ -1264,12 +1234,6 @@ _version: 2
 "添加":
   en: "Add"
   zh-CN: "添加"
-"添加工作区":
-  en: "Add workspace"
-  zh-CN: "添加工作区"
-"添加工作区…":
-  en: "Add workspace…"
-  zh-CN: "添加工作区…"
 "状态":
   en: "Status"
   zh-CN: "状态"
@@ -1633,9 +1597,6 @@ _version: 2
 "连接 SSH":
   en: "Connect SSH"
   zh-CN: "连接 SSH"
-"连接 SSH…":
-  en: "Connect SSH…"
-  zh-CN: "连接 SSH…"
 "连接中…":
   en: "Connecting…"
   zh-CN: "连接中…"
@@ -2771,3 +2732,42 @@ _version: 2
 "有冲突":
   en: "Conflicts"
   zh-CN: "有冲突"
+"取消并使用本地工作区":
+  en: "Cancel and use local workspaces"
+  zh-CN: "取消并使用本地工作区"
+"使用系统加密存储密码（Windows DPAPI），启动时自动重连上次使用的 SSH 主机":
+  en: "Encrypt passwords with Windows DPAPI and reconnect the last active SSH host on startup"
+  zh-CN: "使用系统加密存储密码（Windows DPAPI），启动时自动重连上次使用的 SSH 主机"
+"已取消恢复 SSH 工作区":
+  en: "SSH workspace restore cancelled"
+  zh-CN: "已取消恢复 SSH 工作区"
+"新建工作区 / 分组":
+  en: "New workspace or group"
+  zh-CN: "新建工作区 / 分组"
+"正在恢复 SSH 工作区：{target}":
+  en: "Restoring SSH workspace on {target}"
+  zh-CN: "正在恢复 SSH 工作区：{target}"
+"新建工作区":
+  en: "New workspace"
+  zh-CN: "新建工作区"
+"添加 SSH 服务器…":
+  en: "Add SSH server…"
+  zh-CN: "添加 SSH 服务器…"
+"搜索项目、路径或主机…":
+  en: "Search projects, paths or hosts…"
+  zh-CN: "搜索项目、路径或主机…"
+"当前主机":
+  en: "Current host"
+  zh-CN: "当前主机"
+"全部主机":
+  en: "All hosts"
+  zh-CN: "全部主机"
+"没有匹配的工作区":
+  en: "No matching workspaces"
+  zh-CN: "没有匹配的工作区"
+"管理 SSH 服务器…":
+  en: "Manage SSH servers…"
+  zh-CN: "管理 SSH 服务器…"
+"返回":
+  en: "Back"
+  zh-CN: "返回"

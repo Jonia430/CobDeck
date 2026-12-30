@@ -25,9 +25,9 @@
   </p>
 </div>
 
-Manage multiple workspaces in one window, with Agent status tracking, terminal splits, file and Git management, and an SSH mode for connecting to multiple remote hosts.
+Manage local and SSH workspaces in one window, with Agent status tracking, terminal splits, file browsing and Git tools.
 
-Local sessions run over PTY and remote sessions connect directly over SSH. Files, Git, search, the editor, and Agent detection behave the same locally and remotely, with no server-side component to deploy. For product positioning and architecture trade-offs see [docs/PRODUCT.md](docs/PRODUCT.md); for the original requirements document see [docs/PRD.md](docs/PRD.md) (historical).
+The desktop client connects to CobDeck Server on each host over local IPC or SSH. For product positioning and architecture trade-offs see [docs/PRODUCT.md](docs/PRODUCT.md). For the original requirements document see [docs/PRD.md](docs/PRD.md) (historical).
 
 <p align="center">
   <a href="docs/overview.png">
@@ -42,7 +42,7 @@ Local sessions run over PTY and remote sessions connect directly over SSH. Files
 - **Stable terminal output** — Each terminal session owns one `Terminal`. The UI renders complete snapshots, and a single queue processes output, input, and resize events in order.
 - **Agent status tracking**: identifies Agents by process tree and combines screen manifests with OSC signals to detect working, waiting with confirmation, idle, and error states, shown as status lights. Built-in support for Claude Code, Codex, Gemini CLI, OpenCode, Cursor Agent, Amp, and more, plus custom Agent registration.
 - **Multiple workspaces and splits**: tabs, recursive splits, pane zoom and swap, sidebar groups, and drag-and-drop reordering; layouts and sessions restore with each workspace. Drag files from FILES / GIT into a terminal to insert their paths into the shell or Agent input.
-- **Multiple SSH connections**: native SSH / SFTP with multi-host windows for several remote Linux hosts at once. Local and remote windows are strictly separated, known_hosts is verified, and credentials are encrypted with DPAPI.
+- **New workspace** lets you choose this computer or an SSH server. Open a recent folder across all hosts or filter by the selected host. SSH checks `known_hosts` and Windows protects saved credentials with DPAPI.
 - **File editing and preview** — The editor supports syntax highlighting, autosave, find and replace, and Markdown preview (`Ctrl+Shift+V`).
 - **Side-by-side Git diffs** — Open a text file under Changes to edit the working copy on the right. Click a fold to reveal unchanged lines. After saving, use `+` to stage a hunk or `−` to discard it with confirmation. In the staged view, `−` unstages the hunk. The Commit dropdown includes fetch, fast-forward pull, push, stashes, and worktrees.
 - **Appearance** — New installations use Tide. Existing installations keep their selected theme. Open Settings → Appearance → Theme to compare the workspace colors of all 14 themes, including the light Sea Salt theme. The interface supports English and Chinese. [View screenshots](design/tide/README.md)
@@ -79,7 +79,7 @@ Tests: `cargo test --workspace`; `scripts/test.ps1` also runs crate boundary che
 
 ## Usage
 
-`Ctrl+B c` opens a new tab, `Ctrl+B %` / `Ctrl+B "` splits a pane, `Ctrl+Shift+P` opens the command palette, and `Ctrl+,` opens settings. SSH entry points are the workspace `+` menu, the blank-area context menu, and the command palette. See [docs/USAGE.md](docs/USAGE.md) for all features and shortcuts.
+`Ctrl+B c` opens a new tab, `Ctrl+B %` / `Ctrl+B "` splits a pane, `Ctrl+Shift+P` opens the command palette, and `Ctrl+,` opens settings. Choose **New workspace** from the workspace `+` menu, the blank-area context menu or the command palette. See [docs/USAGE.md](docs/USAGE.md) for all features and shortcuts.
 
 Repositories: [GitHub](https://github.com/Jonia430/CobDeck) · [Gitee](https://gitee.com/jonia430/cob-deck). Settings can check for updates from either source and switch between them.
 

@@ -25,9 +25,9 @@
   </p>
 </div>
 
-一个窗口管理多个工作区，支持 Agent 状态跟踪、终端分屏、文件与 Git 管理，并可切换到 SSH 模式连接多台远程主机。
+在一个窗口管理本地和多台 SSH 主机上的工作区，支持 Agent 状态跟踪、终端分屏、文件与 Git 管理。
 
-本地通过 PTY 运行，远程通过 SSH 直连；文件、Git、搜索、编辑器和 Agent 检测在远程与本地保持一致，无需部署服务端。产品定位与架构取舍见 [docs/PRODUCT.md](docs/PRODUCT.md)，最初的需求梳理见 [docs/PRD.md](docs/PRD.md)（历史文档）。
+桌面客户端通过本地 IPC 或 SSH 访问对应主机上的 CobDeck Server。产品定位与架构取舍见 [docs/PRODUCT.md](docs/PRODUCT.md)，最初的需求梳理见 [docs/PRD.md](docs/PRD.md)（历史文档）。
 
 <p align="center">
   <a href="docs/overview.png">
@@ -42,7 +42,7 @@
 - **稳定的终端输出**　每个终端会话使用一个 `Terminal`，界面只渲染完整快照帧。输出、输入和窗口缩放事件在同一队列中依次处理。
 - **Agent 状态追踪**：按进程树归属识别 Agent，结合屏幕清单与 OSC 判断工作、等待确认、空闲、出错等状态并显示状态灯；内置适配 Claude Code、Codex、Gemini CLI、OpenCode、Cursor Agent、Amp 等，可注册自定义 Agent。
 - **多工作区与分屏**：tabs、递归分屏、窗格缩放与交换、侧栏分组与拖拽排序；布局与会话可随工作区恢复。FILES / GIT 中的文件可直接拖入终端，将路径插入 shell 或 Agent 输入行。
-- **多 SSH 连接**：原生 SSH / SFTP，支持多主机窗口同时连接多台远程 Linux 主机；本地与远程窗口严格分离，known_hosts 校验，凭据经 DPAPI 加密保存。
+- 通过 **新建工作区** 选择本机或 SSH 服务器。最近打开的目录可按主机筛选，也可以从全部主机中直接打开。SSH 连接校验 `known_hosts`，Windows 使用 DPAPI 保护凭据。
 - **文件编辑与预览**　编辑器支持语法着色、自动保存、查找替换和 Markdown 预览（`Ctrl+Shift+V`）。
 - **Git 分栏对比**　在 GIT 的「更改」中打开文本文件，可直接编辑右栏工作区文件，点击折叠行查看上下文。保存后，中间的 `+` 暂存该块，`−` 确认后丢弃该块。在已暂存视图，`−` 取消暂存。「提交」旁的下拉菜单提供抓取、快进拉取、推送、储藏和工作树操作。
 - **外观**　新安装默认使用深色「潮汐」，已有的主题选择会保留。到「设置 → 外观 → 主题」可预览 14 套工作区配色，也可切换到浅色「海盐」。支持中英双语界面。[查看实机截图](design/tide/README.md)
@@ -79,7 +79,7 @@ C:\msys64\usr\bin\pacman.exe -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-b
 
 ## 使用
 
-`Ctrl+B c` 新建 tab，`Ctrl+B %` / `Ctrl+B "` 分屏，`Ctrl+Shift+P` 命令面板，`Ctrl+,` 设置。SSH 入口位于工作区 `+` 菜单、空白处右键及命令面板。完整功能与快捷键见 [docs/USAGE.md](docs/USAGE.md)。
+`Ctrl+B c` 新建 tab，`Ctrl+B %` / `Ctrl+B "` 分屏，`Ctrl+Shift+P` 命令面板，`Ctrl+,` 设置。工作区 `+` 菜单、空白处右键及命令面板均可打开「新建工作区」。完整功能与快捷键见 [docs/USAGE.md](docs/USAGE.md)。
 
 仓库地址：[GitHub](https://github.com/Jonia430/CobDeck) · [Gitee](https://gitee.com/jonia430/cob-deck)。设置页可从两个更新源检查更新并切换。
 

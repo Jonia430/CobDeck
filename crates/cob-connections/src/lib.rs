@@ -64,12 +64,18 @@ impl<T> Loaded<T> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RecentEntry {
     /// A local workspace root.
-    Local { root: PathBuf },
+    Local {
+        root: PathBuf,
+        #[serde(default)]
+        opened_at_ms: u64,
+    },
     /// An SSH shell and the remote directory it started in.
     Ssh {
         user: String,
         host: String,
         port: u16,
+        #[serde(default)]
+        opened_at_ms: u64,
         /// Remote working directory reported by `pwd`. Empty when unknown.
         #[serde(default)]
         path: String,
@@ -80,13 +86,27 @@ pub enum RecentEntry {
 }
 
 impl RecentEntry {
+    /// Legacy lists have no cross-host ordering; keep their relative order.
+    pub fn opened_at_ms(&self) -> u64 {
+        match self {
+            Self::Local { opened_at_ms, .. } | Self::Ssh { opened_at_ms, .. } => *opened_at_ms,
+        }
+    }
+
+    fn matches_ssh(&self, user: &str, host: &str, port: u16, path: &str) -> bool {
+        matches!(self, Self::Ssh {
+            user: existing_user, host: existing_host, port: existing_port, path: existing_path, ..
+        } if existing_user == user && existing_host.eq_ignore_ascii_case(host)
+            && *existing_port == port && same_remote_path(existing_path, path))
+    }
+
     pub fn is_ssh(&self) -> bool {
         matches!(self, Self::Ssh { .. })
     }
 
     pub fn local_root(&self) -> Option<&Path> {
         match self {
-            Self::Local { root } => Some(root),
+            Self::Local { root, .. } => Some(root),
             Self::Ssh { .. } => None,
         }
     }
@@ -95,13 +115,14 @@ impl RecentEntry {
     /// address is known so two hosts with the same name/path stay distinct.
     pub fn display(&self) -> String {
         match self {
-            Self::Local { root } => root.display().to_string(),
+            Self::Local { root, .. } => root.display().to_string(),
             Self::Ssh {
                 user,
                 host,
                 port,
                 path,
                 ip,
+                ..
             } => format_ssh_target(user, host, *port, path, ip.as_deref()),
         }
     }
@@ -151,13 +172,24 @@ impl RecentStore {
         self.entries.is_empty()
     }
 
+    /// Stamp an explicit visit separately from recording/importing a list.
+    /// A repeat visit to the first entry can change its position globally.
+    pub fn touch_front(&mut self, now_ms: u64) {
+        if let Some(
+            RecentEntry::Local { opened_at_ms, .. } | RecentEntry::Ssh { opened_at_ms, .. },
+        ) = self.entries.first_mut()
+        {
+            *opened_at_ms = now_ms;
+        }
+    }
+
     /// Move `root` to the front, or add it. Returns whether the store changed.
     pub fn record_local(&mut self, root: PathBuf) -> bool {
         if root.as_os_str().is_empty() {
             return false;
         }
         if let Some(index) = self.entries.iter().position(|entry| match entry {
-            RecentEntry::Local { root: existing } => same_path(existing, &root),
+            RecentEntry::Local { root: existing, .. } => same_path(existing, &root),
             RecentEntry::Ssh { .. } => false,
         }) {
             if index == 0 {
@@ -167,7 +199,13 @@ impl RecentStore {
             self.entries.insert(0, entry);
             return true;
         }
-        self.entries.insert(0, RecentEntry::Local { root });
+        self.entries.insert(
+            0,
+            RecentEntry::Local {
+                root,
+                opened_at_ms: 0,
+            },
+        );
         self.entries.truncate(MAX_RECENT);
         true
     }
@@ -175,7 +213,20 @@ impl RecentStore {
     /// Drop one entry (the recent list has no other way to get rid of a
     /// workspace whose folder was deleted or a host that no longer exists).
     pub fn forget(&mut self, entry: &RecentEntry) -> bool {
-        let Some(index) = self.entries.iter().position(|existing| existing == entry) else {
+        // A second window may have updated the timestamp or peer address
+        // while this list was visible. Neither belongs to the target identity.
+        let Some(index) = self.entries.iter().position(|existing| match entry {
+            RecentEntry::Local { root, .. } => existing
+                .local_root()
+                .is_some_and(|path| same_path(root, path)),
+            RecentEntry::Ssh {
+                user,
+                host,
+                port,
+                path,
+                ..
+            } => existing.matches_ssh(user, host, *port, path),
+        }) else {
             return false;
         };
         self.entries.remove(index);
@@ -197,21 +248,11 @@ impl RecentStore {
         if user.is_empty() || host.is_empty() {
             return false;
         }
-        if let Some(index) = self.entries.iter().position(|entry| match entry {
-            RecentEntry::Ssh {
-                user: existing_user,
-                host: existing_host,
-                port: existing_port,
-                path: existing_path,
-                ..
-            } => {
-                existing_user == user
-                    && existing_host.eq_ignore_ascii_case(host)
-                    && *existing_port == port
-                    && same_remote_path(existing_path, path)
-            }
-            RecentEntry::Local { .. } => false,
-        }) {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.matches_ssh(user, host, port, path))
+        {
             let mut entry = self.entries.remove(index);
             let mut changed = index != 0;
             if let RecentEntry::Ssh {
@@ -240,6 +281,7 @@ impl RecentStore {
         self.entries.insert(
             0,
             RecentEntry::Ssh {
+                opened_at_ms: 0,
                 user: user.to_string(),
                 host: host.to_string(),
                 port,
@@ -1045,11 +1087,31 @@ mod tests {
     }
 
     #[test]
+    fn visits_are_stamped_even_when_the_host_order_does_not_change() {
+        let mut store: RecentStore =
+            serde_json::from_str(r#"{"entries":[{"kind":"local","root":"one"}]}"#).unwrap();
+        assert_eq!(store.entries()[0].opened_at_ms(), 0);
+        store.touch_front(41);
+        store.record_ssh("dev", "example.com", 22, "/srv", None);
+        store.touch_front(42);
+        let previous = store.entries()[0].clone();
+        assert!(!store.record_ssh("dev", "example.com", 22, "/srv", None));
+        store.touch_front(43);
+        let reloaded: RecentStore =
+            serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        assert_eq!(reloaded.entries()[0].opened_at_ms(), 43);
+        assert_eq!(reloaded.entries()[1].opened_at_ms(), 41);
+        assert!(store.forget(&previous));
+        assert_eq!(store.entries().len(), 1);
+    }
+
+    #[test]
     fn a_recent_entry_can_be_forgotten() {
         let mut store = RecentStore::default();
         store.record_local(PathBuf::from("/work/one"));
         store.record_local(PathBuf::from("/work/two"));
         let dead = RecentEntry::Local {
+            opened_at_ms: 0,
             root: PathBuf::from("/work/one"),
         };
         assert!(store.forget(&dead));
@@ -1082,6 +1144,7 @@ mod tests {
     #[test]
     fn ssh_display_keeps_same_host_apart() {
         let entry = RecentEntry::Ssh {
+            opened_at_ms: 0,
             user: "root".into(),
             host: "build".into(),
             port: 22,
@@ -1091,6 +1154,7 @@ mod tests {
         assert_eq!(entry.display(), "root@build:/data (192.168.1.20)");
 
         let direct = RecentEntry::Ssh {
+            opened_at_ms: 0,
             user: "root".into(),
             host: "192.168.1.20".into(),
             port: 22,

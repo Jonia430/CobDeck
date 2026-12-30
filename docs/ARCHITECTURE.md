@@ -166,28 +166,14 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
 
 SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令，没有终端状态复制。
 
-### 远程窗口模型
+### 同一窗口中的本地和 SSH 工作区
 
-连接成功后不把 SSH pane 插入当前工作区，而是由 `app/remote.rs` 用 `App::open_window` 打开一个新窗口。窗口持有 `RemoteWindow { user, host, port, home, control, config }`：
+`HostIdentity` 区分本机与 SSH 账号。SSH 身份包含用户名、主机名和端口。每台主机通过独立的 Server 客户端维护默认会话树，本机走 IPC，远端走 SSH。离线时保留主机身份，远程目录始终由对应主机解析。
 
-- 工作区根是远程绝对路径，列表和布局存到 `state.json` 同级的 `remote/<user>@<host>-<port>/`；
-- 窗口打开时优先复用该主机上次 active 的 workspace；主机还没有工作区时才用登录 shell 的 `pwd`（`~`）作为第一个 workspace，不自动弹选择器，只有该目录无法通过 SFTP 规范化时才回退到远程文件夹选择器。连接本身放进 `pending_remote_session`，填入该 workspace 保存布局的 active pane（新 workspace 则是第一个 tab），不额外建一条连接；workspace 根与登录目录不同时，这条 shell 会收到一行 `cd` 进入启动目录；
-- 远程 workspace 重放与按需恢复规则：启动或主机重连时立即安装保存的 layout、tab 标题、分屏比例和 active tab/pane，但已保存的终端 pane 只显示“点击连接”占位，不创建 shell。用户点击窗格、按 Enter/Space 或选择该 tab 时，才消费初始连接或通过 `RemoteWindow.control.open_shell` 为这一个 pane 创建 shell，因此重连 100 个历史终端不会瞬间启动 100 个远端进程。
-- 远程窗格启动目录规则：pane 从保存的 cwd 启动，没有有效 cwd 时回退到 workspace 根；cwd 由该 pane 的 `ShellAnchor` 进程子树探测顺带读取并写回布局。
-- 后台 workspace 与离线主机规则：后台 workspace 同样只恢复结构和占位，切回后仍按 pane 激活。宿主和占位符按 `SshControl` 的真实链路健康状态（`Healthy` / `Degraded` / `Down`）判断在线；控制链路全部失效时保留 deferred 记录并触发宿主重连，重连成功后激活等待中的 pane；
-- tab、分屏和 workspace 共享窗口级已认证 transport pool，但每条 transport 固定只承载 1 个 shell；每个 shell 先以普通 shell 快速打开，watcher 首次快照异步提升独立 PID anchor；探针优先扫描 anchor 子树，尚未提升时在该 shell 自己的 transport 上按唯一交互终端分支兜底追踪，多分支快照绝不猜测；
-- 新 tab 在新 transport 上打开 shell 后进入 workspace 根；分屏先通过源 pane 的 anchor 探测其交互 shell 的当前目录（`PS_COMMAND` 先取 `pgid,sid,tpgid,tty`，按终端的**前台进程组**向上找到用户正在输入的交互 shell——兼容 `csh -c csh` 这类登录包装壳和前台命令/管道；`ps` 不支持这些列时回退到树形规则；再 `readlink /proc/<pid>/cwd`，或 `lsof`/`pwdx`），探测与新 shell channel 并行，新 shell 随后进入探测目录；探测失败时回退到 workspace 根并提示。窗格标题栏的 **以此目录打开工作区** 复用同一探测和超时预算，并支持 sshd 与非 shell 登录包装进程之间的嵌套 shell；快速打开在探测失败时不回退到 workspace 根，而是显示错误，避免在 pane 已 `cd` 后误开 `~`；
-- `ensure_remote_workspace` 为活动 pane 建立 `RemoteFs` 并同步 FILES/GIT/Agent；窗口级 `control`、FILES/GIT/搜索和远程目录选择器共享连接池。每条 transport 按 OpenSSH 默认 `MaxSessions=10` 规划：固定一个 shell、一个共享 SFTP，并为 exec/探针保留控制通道；shell 名额被占用、link 被标记为不健康或服务端以更小的 `MaxSessions` 拒绝新 session 时，自动建立下一条 transport 或 fail-fast 该 link 的既有 channel，因此终端数量不受单连接上限约束；每条 transport 的 shell 槽只用一次，shell 结束后永不复用于另一个 shell；控制通道与 SFTP 仍在连接池内共享；shell 输出由独立 reader 持续排空，单 channel 的消费背压达到上限时只关闭该终端，不会阻塞该 transport 的控制探针；空闲 transport 自动收缩到至少一条，池总量受 `max_transports` 限制（默认 512，保留一终端一连接时的总容量），认证失败按指数退避；溢出认证受调用方 deadline 约束，空闲回收关闭 transport 受固定超时约束；
-- 本地窗口恢复旧 `layouts.json` 时拒绝 `ssh` pane，防止重新出现本地/远程混用。
-
-**多主机窗口**（2026-11-18，`app/hosts.rs`）：
-
-- 一个远程窗口持有 `active_host: HostIdentity` 和 `hosts: HashMap<HostId, HostSlot>`；`HostId` 是 `user@host:port`（同一地址的不同端口/用户是不同主机）。`remote` 只表示当前主机的连接，`remote_window` 由构造决定：所有主机离线时窗口仍是远程窗口，不会退化成本地 shell/文件规则。
-- 非活动主机的 `RemoteWindow`、工作区列表、布局、`spaces`、`workspace-state`、shell 历史与远端 Agent 缓存都在 `HostState` 里。切换主机时整体 `take_active` / `install`，所以既有代码仍读写 `self.workspaces` / `self.spaces` / `self.state_path`。不变量：活动主机的活动工作区在扁平字段（`layout`/`panes`/`editors`/`nav`）里，其他主机的活动工作区在该主机 `spaces` 里；活动主机永远不在 `hosts` 里，`host_order` 列出全部主机。
-- 每个主机的工作区/布局仍存到各自的 `remote/<user>@<host>-<port>/`，没有数据迁移。`last-session.json` 的 remote 记录新增 `hosts` 列表（v1 文件缺省为空），启动只重连 active 主机，其余注册为「未连接」行。`multi_host_window` 只决定从远程窗口再连一台新主机时并入还是新开窗口；从本地窗口连接始终新开远程窗口。
-- 异步连接、分屏探测、SFTP 初始化与 `~` 工作区探测都带主机身份（`finish_remote_connection` 的 `host_id`、`ensure_remote_workspace` 的入口检查、`remote_home_generation`），切换主机后迟到的结果被丢弃；切换还会 kill `pending_remote_session`，避免 A 主机的 pane/文件后端装进 B 主机。
-- 「移到新窗口」不重连：`pop_out_host` 把整个 `HostSlot`（含 `SpaceRuntime`、`Entity<TerminalView>`、`SessionHandle`、编辑器缓冲和 undo）交给 `CobDeckApp::new_handover`。`PaneRuntime.subscription` 保存根实体对视图的订阅；交接时先 drop 旧订阅，新窗口对活动与后台工作区的每个 pane 重新 `subscribe_terminal_events`，再 `sync_pane_visibility` 并把 `next_id` 推到已搬走的 pane/tab/split id 之后。
-- 后台主机在窗口关闭时由 `write_stashed_host_backups` / `flush_stashed_hosts` 各自落盘，主题/字体变化通过 `apply_terminal_style` 同样推到后台主机的 pane。
+- [workspace_picker.rs](../apps/desktop/src/app/workspace_picker.rs) 保存弹窗中的临时主机、输入路径和待认证请求。目标路径通过校验或匹配已打开的工作区后，才激活主机。认证返回的账号必须与请求一致才会继续打开原目录。
+- 各主机分别保存 `recents.json`。弹窗按 `opened_at_ms` 合并最近目录，使用弹窗所选主机进行筛选。旧记录没有时间戳，按各文件原来的相对顺序排在带时间的记录之后。
+- `DeckApp` 的 `host_order` 维护主机显示顺序，`active_host` 标识活动主机。其余主机的 `HostSlot` 保存连接状态和 `HostState`。主机切换时保留原来的工作区、终端和编辑器。后台会话树暂存收到的快照，激活后再同步到界面。
+- 从主机行选择「移动到新窗口」时，`new_host_handover` 接收该主机的运行状态并重建订阅。工作区也可单独移出。
 
 > 2026-12-14 已落地共享 transport、shell PID anchor、分池通道预算、链路健康状态（`Healthy` / `Degraded` / `Down`）与按需宿主重连入口；自动断线恢复状态机仍未完整实现，见 [SSH-CONNECTION-REUSE.md](SSH-CONNECTION-REUSE.md) 与 [SSH 重连评审](CODE-REVIEW-2026-12-14-SSH-RECONNECT.md)。
 
@@ -208,14 +194,9 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 
 ### 启动恢复
 
-`last-session.json` 记录最后激活的窗口模式（`local` 或 `remote{user,host,port,hosts}`）。窗口在构造时、切换主机和工作区时写入；`Drop` 之外的激活事件保证多窗口时以最后聚焦的窗口为准。`hosts` 是这个窗口的全部主机（含 active）；v1 文件没有该字段时按单主机恢复。
+`last-session.json` 的 `window` 记录保存活动主机 `active` 和有序主机列表 `hosts`。旧版 `local` 和 `remote` 由 `LastSession::into_hosts` 转换。旧版远程记录会加入本机入口，缺失主机列表时使用记录中的账号。凭据由独立的 SSH 会话存储管理。
 
-启动时 `main` 读取该文件。remote 模式先打开一个本地加载窗口（不初始化本地 session），从 `ssh-sessions.json` 取回该主机的 profile 并解密 `cob-secret` 凭据，在 Tokio runtime 中连接并读取 `pwd`：
-
-- 成功：打开远程窗口，跳过文件夹选择器，用 `remote/<user>@<host>-<port>/state.json` 的 active workspace 作为目标；重放该 workspace 保存的 tab/分屏布局，但终端 pane 保持按需恢复占位，只有用户点击/激活时才建立 shell。随后移除本地加载窗口。保存的 `hosts` 里其余主机只注册为「未连接」行，不发起连接；
-- 取消或失败：加载窗口转为普通本地窗口（恢复本地布局/编辑器），SSH 表单预填主机信息；没有保存密码时直接要求补密码。
-
-加载窗口的 `Drop` 在恢复未完成时跳过本地状态写入，避免空 editor 列表覆盖真实的本地状态。
+`DeckApp::new` 在原窗口登记各主机。活动主机是本机时直接初始化本地会话。活动主机是 SSH 时尝试用已保存的凭据重连，其他 SSH 主机按需连接。取消或认证失败时保留可用的本地工作区和已登记的主机。
 
 ## 测试策略
 

@@ -41,6 +41,10 @@ pub(super) struct Tree {
     initializing: bool,
     finishing: bool,
     pending: Option<String>,
+    /// An explicit click/open wins over the default first attached workspace.
+    explicit: bool,
+    /// Snapshots are complete. While hidden, retain just the newest one.
+    background: Option<(SessionSnapshot, bool)>,
     rows: HashMap<String, WorkspaceSnapshot>,
     days: u32,
     chains: HashMap<String, SaveChain>,
@@ -269,6 +273,23 @@ impl DeckApp {
         .detach();
     }
 
+    pub(super) fn request_tree_workspace(&mut self, id: &str) {
+        if let Some(tree) = &mut self.tree
+            && tree.initializing
+            && tree.pending.as_deref() == Some(id)
+        {
+            tree.explicit = true;
+        }
+    }
+
+    pub(super) fn resume_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = &mut self.tree else { return };
+        if let Some((snapshot, force)) = tree.background.take() {
+            let initial = tree.initializing;
+            self.project_tree(snapshot, initial, force, window, cx);
+        }
+    }
+
     pub(super) fn await_tree(
         &mut self,
         id: &str,
@@ -328,6 +349,8 @@ impl DeckApp {
             initializing: true,
             finishing: false,
             pending: Some(id.to_owned()),
+            explicit: false,
+            background: None,
             rows: HashMap::new(),
             days: 0,
             chains: HashMap::new(),
@@ -342,11 +365,47 @@ impl DeckApp {
                 let _ = out.send(TreeEvent::Failed(e)).await;
             }
         });
+        let host = self.active_host_id();
         cx.spawn_in(window, async move |this, cx| {
             let mut initial = true;
             while let Ok(message) = inbox.recv().await {
                 if this
                     .update_in(cx, |app, window, cx| {
+                        if app.active_host_id() != host {
+                            let Some(slot) = host.as_ref().and_then(|id| app.hosts.get_mut(id))
+                            else {
+                                return false;
+                            };
+                            let Some(tree) = slot
+                                .state
+                                .tree
+                                .as_mut()
+                                .filter(|t| Arc::ptr_eq(&t.client, &client))
+                            else {
+                                return false;
+                            };
+                            match message {
+                                TreeEvent::Snapshot(snapshot, force) => {
+                                    let force =
+                                        force || tree.background.as_ref().is_some_and(|(_, f)| *f);
+                                    tree.background = Some((snapshot, force));
+                                    initial = false;
+                                }
+                                TreeEvent::Disconnected => {
+                                    slot.state.tree = None;
+                                    return false;
+                                }
+                                TreeEvent::Failed(error) | TreeEvent::OpenFailed { error, .. } => {
+                                    tree.pending = None;
+                                    log::warn!("background workspace: {error}");
+                                    if initial {
+                                        slot.state.tree = None;
+                                        return false;
+                                    }
+                                }
+                            }
+                            return true;
+                        }
                         if !app
                             .tree
                             .as_ref()
@@ -478,12 +537,13 @@ impl DeckApp {
             // A pop-out transferred the live entities. Keep them when the
             // session was just adopted, including an in-flight editor read.
             if initial
-                && tree.client.is_local()
                 && row.attached
-                && self
-                    .spaces
-                    .get(&id)
-                    .is_some_and(|s| s.backend().is_some_and(|b| !b.client().is_closed()))
+                && self.spaces.get(&id).is_some_and(|s| {
+                    s.backend().is_some_and(|b| {
+                        !b.client().is_closed()
+                            && (tree.client.is_local() || Arc::ptr_eq(&tree.client, &b.client()))
+                    })
+                })
             {
                 tree.rows.insert(id, row);
                 continue;
@@ -505,6 +565,13 @@ impl DeckApp {
                         loop {
                             cx.background_executor().timer(Duration::from_secs(1)).await;
                             let pending = this.update(cx, |app, cx| {
+                                if app.hosts.values().any(|slot| {
+                                    slot.state.tree.as_ref().is_some_and(|t| {
+                                        Arc::ptr_eq(&t.client, &client) && t.deferred.contains(&id)
+                                    })
+                                }) {
+                                    return true;
+                                }
                                 let Some(tree) = app.tree.as_ref().filter(|t| {
                                     Arc::ptr_eq(&t.client, &client) && t.deferred.contains(&id)
                                 }) else {
@@ -564,6 +631,7 @@ impl DeckApp {
             tree.pending = target.take();
         }
         if initial
+            && !std::mem::take(&mut tree.explicit)
             && !empty
             && !target
                 .as_ref()
