@@ -1,6 +1,7 @@
 //! Host-side operations on the exact content displayed by the diff viewer.
+use super::read::RawSide;
 use super::{
-    FileDiff, GitError, GitHunk, GitRepo, RawSide, check_rel_bytes, decode_status_path, os_path,
+    FileDiff, GitError, GitHunk, GitRepo, check_rel_bytes, decode_status_path, os_path,
     status_path_string,
 };
 use std::fs;
