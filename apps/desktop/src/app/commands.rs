@@ -417,7 +417,7 @@ pub(super) fn register_actions(root: Div, cx: &mut Context<DeckApp>) -> Div {
         this.paste_selected_file(window, cx);
     }))
     .on_action(cx.listener(|this, _: &UndoSelectedFile, window, cx| {
-        let ws_id = this.active_ws.clone();
+        let ws_id = this.host.active_ws.clone();
         this.undo_file_op(&ws_id, window, cx);
     }))
     .on_action(cx.listener(|this, _: &DeleteSelectedFile, window, cx| {

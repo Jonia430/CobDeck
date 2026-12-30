@@ -292,7 +292,7 @@ fn connection_card(app: WeakEntity<DeckApp>, rows: Vec<(String, String)>) -> Set
     SettingItem::render(move |_, _, cx| {
         let repair = app.upgrade().and_then(|entity| {
             let this = entity.read(cx);
-            let remote = this.remote.as_ref()?;
+            let remote = this.host.remote.as_ref()?;
             let generation = this.host_generation;
             let app = app.clone();
             Some(

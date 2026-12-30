@@ -19,7 +19,7 @@ impl DeckApp {
         let Some(space) = self.current_space() else { return; };
         let Some(backend) = space.backend.clone() else { return; };
         let owner = cx.entity().downgrade();
-        let ws = self.active_ws.clone();
+        let ws = self.host.active_ws.clone();
         let generation = self.host_generation;
         let branch = space.git.branch.to_string();
         let manager = cx.new(|cx: &mut Context<Manager>| {

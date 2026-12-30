@@ -89,7 +89,7 @@ impl DeckApp {
                 continue;
             };
             let (workspaces, path) = if self.active_host.as_ref() == Some(&identity) {
-                (&self.workspaces, self.recent_workspaces_path())
+                (&self.host.workspaces, self.recent_workspaces_path())
             } else if let Some(slot) = self.hosts.get(id) {
                 (
                     &slot.state.workspaces,
@@ -263,7 +263,7 @@ impl DeckApp {
 
     fn remote_for_picker(&self, host: &HostIdentity) -> Option<RemoteWindow> {
         let remote = if self.active_host_id().as_deref() == Some(&host.id()) {
-            self.remote.as_ref()
+            self.host.remote.as_ref()
         } else {
             self.hosts
                 .get(&host.id())
@@ -464,7 +464,7 @@ impl DeckApp {
 
     fn live_workspace(&self, host: &str, path: &str) -> Option<Workspace> {
         let (set, spaces) = if self.active_host_id().as_deref() == Some(host) {
-            (&self.workspaces, &self.spaces)
+            (&self.host.workspaces, &self.host.spaces)
         } else {
             let state = &self.hosts.get(host)?.state;
             (&state.workspaces, &state.spaces)
@@ -501,7 +501,7 @@ impl DeckApp {
             let Some(host) = self.active_host.clone() else {
                 return;
             };
-            (host, self.remote.clone(), None)
+            (host, self.host.remote.clone(), None)
         };
         let generation = self.host_generation;
         let local_client = self.local_client.clone().filter(|c| !c.is_closed());
@@ -569,10 +569,10 @@ impl DeckApp {
                 };
                 let workspace = if let Some(remote) = remote {
                     this.install_remote(remote, window, cx);
-                    this.workspaces.add_remote(root).map_err(|e| e.to_string())
+                    this.host.workspaces.add_remote(root).map_err(|e| e.to_string())
                 } else {
                     this.install_local(client, window, cx);
-                    Ok(this.workspaces.project_local(root.into()))
+                    Ok(this.host.workspaces.project_local(root.into()))
                 };
                 match workspace {
                     Ok(workspace) => this.finish_add_workspace(workspace, window, cx),

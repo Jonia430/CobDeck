@@ -20,7 +20,7 @@ impl DeckApp {
                 return None;
             }
         }
-        let ws=self.active_ws.clone();
+        let ws=self.host.active_ws.clone();
         let pane=self.fresh_id('p');
         let id=self.fresh_id(if split.is_some(){'s'}else{'t'});
         let space=self.current_space_mut()?;
@@ -76,7 +76,7 @@ impl DeckApp {
             chat,
             window,
             |this, chat, event: &ChatPaneEvent, window, cx| {
-                let Some((ws, tab, pane)) = this.spaces.iter().find_map(|(id, space)| {
+                let Some((ws, tab, pane)) = this.host.spaces.iter().find_map(|(id, space)| {
                     let pane = space
                         .panes
                         .iter()
@@ -93,13 +93,13 @@ impl DeckApp {
                 match event {
                     ChatPaneEvent::Changed | ChatPaneEvent::Finished => {
                         this.persist_layouts(cx);
-                        if matches!(event, ChatPaneEvent::Finished) && ws == this.active_ws {
+                        if matches!(event, ChatPaneEvent::Finished) && ws == this.host.active_ws {
                             this.refresh_git(cx);
                             this.check_open_editors(window, cx);
                         }
                         cx.notify();
                     }
-                    _ if ws != this.active_ws => {}
+                    _ if ws != this.host.active_ws => {}
                     ChatPaneEvent::Switch(record) => {
                         let existing=this.current_space().and_then(|space|space.panes.iter().find_map(|(id,pane)|{
                             let open=pane.chat()?.read(cx).record();
@@ -118,10 +118,10 @@ impl DeckApp {
                         } else if record.session.is_some() || chat.read(cx).record().agent == record.agent {
                             // /resume and /clear replace only this leaf. A new
                             // history writer keeps the previous session intact.
-                            let Some(backend)=this.spaces.get(&ws).and_then(|space|space.backend.clone()) else {
+                            let Some(backend)=this.host.spaces.get(&ws).and_then(|space|space.backend.clone()) else {
                                 return;
                             };
-                            let Some(space)=this.spaces.get_mut(&ws) else { return; };
+                            let Some(space)=this.host.spaces.get_mut(&ws) else { return; };
                             let pane=Self::install_chat(space,&ws,pane.clone(),backend,Some(record.clone()),window,cx);
                             this.focus_active_tab(window,cx);
                             this.reconcile_marks(cx);

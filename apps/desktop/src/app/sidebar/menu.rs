@@ -61,24 +61,24 @@ impl Target {
                 }
             }
             Some(SidebarRowTarget::Group { host, id })
-                if *host == app.active_host_id() && app.workspaces.group(id).is_some() =>
+                if *host == app.active_host_id() && app.host.workspaces.group(id).is_some() =>
             {
                 Self::Group(id.clone())
             }
             Some(SidebarRowTarget::Workspace { host, id }) if *host == app.active_host_id() => {
-                let Some(workspace) = app
+                let Some(workspace) = app.host
                     .workspaces
                     .get(id)
-                    .filter(|ws| !ws.is_closed() && !app.hidden_workspaces.contains(id))
+                    .filter(|ws| !ws.is_closed() && !app.host.hidden_workspaces.contains(id))
                 else {
                     return Self::Unavailable;
                 };
-                let has_other = app.workspaces.workspaces().iter().any(|ws| {
-                    ws.id != *id && !ws.is_closed() && !app.hidden_workspaces.contains(&ws.id)
+                let has_other = app.host.workspaces.workspaces().iter().any(|ws| {
+                    ws.id != *id && !ws.is_closed() && !app.host.hidden_workspaces.contains(&ws.id)
                 });
                 Self::Workspace {
                     id: id.clone(),
-                    group: app.workspaces.group_of(id).map(str::to_string),
+                    group: app.host.workspaces.group_of(id).map(str::to_string),
                     show_terminals: workspace.show_terminals,
                     can_pop_out: has_other && (!app.is_remote() || app.remote_connected()),
                     can_delete: !app.is_remote() || app.server_client().is_some(),
@@ -170,7 +170,7 @@ impl Target {
                 Terminals => app.toggle_workspace_terminals(&id, cx),
                 RenameWorkspace => app.begin_rename_workspace(&id, window, cx),
                 GroupWorkspace => app.begin_new_group(Some(id), window, cx),
-                MoveTo(group) if app.workspaces.group(&group).is_some() => {
+                MoveTo(group) if app.host.workspaces.group(&group).is_some() => {
                     app.move_workspace_to_group(&id, &group, cx);
                 }
                 Ungroup => app.move_workspace_out_of_group(&id, cx),
@@ -232,7 +232,7 @@ pub(super) fn workspace(
         .item(item(tr("重命名分组…"), RenameGroup))
         .item(item(tr("新建分组并移入…"), GroupWorkspace));
     // The active host's complete group list, including the current group.
-    for group in app.workspaces.groups() {
+    for group in app.host.workspaces.groups() {
         let label = tr_args(
             "移入分组「{group_name}」",
             &[("group_name", group.name.clone())],
@@ -262,8 +262,8 @@ pub(super) fn session(
         return menu;
     };
     let app = entity.read(cx);
-    let active = app.active_ws.clone();
-    let workspace = app.workspaces.get(&active);
+    let active = app.host.active_ws.clone();
+    let workspace = app.host.workspaces.get(&active);
     let show_terminals = workspace.is_some_and(|workspace| workspace.show_terminals);
     let show_all = app.sessions_show_all;
     let generation = app.host_generation;
@@ -278,7 +278,7 @@ pub(super) fn session(
             workspace.is_some(),
             move |_window, cx| {
                 let _ = terminal_weak.update(cx, |app, cx| {
-                    if app.host_generation == generation && app.active_ws == terminal_workspace {
+                    if app.host_generation == generation && app.host.active_ws == terminal_workspace {
                         app.toggle_workspace_terminals(&terminal_workspace, cx);
                     }
                 });
@@ -306,7 +306,7 @@ pub(super) fn session(
             let active = active.clone();
             window.defer(cx, move |window, cx| {
                 let _ = weak.update(cx, |app, cx| {
-                    if app.host_generation == generation && app.active_ws == active {
+                    if app.host_generation == generation && app.host.active_ws == active {
                         app.close_session_pane(&pane, window, cx);
                     }
                 });

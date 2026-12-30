@@ -11,7 +11,7 @@ impl DeckApp {
         cx: &App,
     ) -> Option<Result<ControlResult, ControlError>> {
         let mut found = None;
-        for (workspace, space) in self
+        for (workspace, space) in self.host
             .spaces
             .iter()
             .chain(self.hosts.values().flat_map(|h| h.state.spaces.iter()))

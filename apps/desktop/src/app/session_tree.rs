@@ -207,7 +207,7 @@ fn has_unrestorable_panes(space: &Space, cx: &App) -> bool {
 impl DeckApp {
     pub(super) fn server_client(&self) -> Option<Arc<Client>> {
         let client = if self.is_remote() {
-            self.remote.as_ref()?.client.clone()
+            self.host.remote.as_ref()?.client.clone()
         } else {
             self.local_client.clone()
         };
@@ -223,17 +223,17 @@ impl DeckApp {
         let Some(host) = self.local_host.clone().filter(|_| !self.is_remote()) else {
             return;
         };
-        self.active_ws = id.to_owned();
+        self.host.active_ws = id.to_owned();
         if self.local_connecting {
             return;
         }
         self.local_connecting = true;
         let reconnect = self.local_client.take().is_some();
-        self.tree = None;
+        self.host.tree = None;
         self.stop_file_updates();
         if reconnect {
             self.host_generation = self.host_generation.wrapping_add(1);
-            for space in self.spaces.values_mut() {
+            for space in self.host.spaces.values_mut() {
                 space.backend_connecting = false;
                 space.backend = None;
             }
@@ -263,7 +263,7 @@ impl DeckApp {
                 match result {
                     Ok(client) => {
                         app.local_client = Some(client);
-                        let active = app.active_ws.clone();
+                        let active = app.host.active_ws.clone();
                         app.await_tree(&active, window, cx);
                     }
                     Err(error) => {
@@ -284,7 +284,7 @@ impl DeckApp {
     }
 
     pub(super) fn request_tree_workspace(&mut self, id: &str) {
-        if let Some(tree) = &mut self.tree
+        if let Some(tree) = &mut self.host.tree
             && tree.initializing
             && tree.pending.as_deref() == Some(id)
         {
@@ -293,7 +293,7 @@ impl DeckApp {
     }
 
     pub(super) fn resume_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tree) = &mut self.tree else { return };
+        let Some(tree) = &mut self.host.tree else { return };
         if let Some((snapshot, force)) = tree.background.take() {
             let initial = tree.initializing;
             self.project_tree(snapshot, initial, force, window, cx);
@@ -309,11 +309,11 @@ impl DeckApp {
         // A Server becoming available must not replay its layout over shells
         // the user opened after a deployment failure. Adopt its tree once the
         // temporary SSH panes have been closed.
-        if self
+        if self.host
             .tree
             .as_ref()
             .is_none_or(|tree| tree.client.is_closed())
-            && self.spaces.values().any(|space| {
+            && self.host.spaces.values().any(|space| {
                 space
                     .panes
                     .values()
@@ -330,7 +330,7 @@ impl DeckApp {
             }
             return false;
         };
-        if let Some(tree) = self
+        if let Some(tree) = self.host
             .tree
             .as_mut()
             .filter(|t| Arc::ptr_eq(&client, &t.client))
@@ -342,7 +342,7 @@ impl DeckApp {
                 tree.pending = Some(id.to_owned());
                 return true;
             }
-            if let Some(root) = self.workspaces.get(id).map(Workspace::root_display) {
+            if let Some(root) = self.host.workspaces.get(id).map(Workspace::root_display) {
                 tree.pending = Some(id.to_owned());
                 let _ = tree.tx.try_send(Command::Open {
                     id: id.to_owned(),
@@ -353,7 +353,7 @@ impl DeckApp {
         }
         let (tx, rx) = async_channel::unbounded();
         let (out, inbox) = async_channel::unbounded();
-        self.tree = Some(Tree {
+        self.host.tree = Some(Tree {
             client: client.clone(),
             tx,
             initializing: true,
@@ -416,19 +416,19 @@ impl DeckApp {
                             }
                             return true;
                         }
-                        if !app
+                        if !app.host
                             .tree
                             .as_ref()
                             .is_some_and(|t| Arc::ptr_eq(&t.client, &client))
                         {
                             return false;
                         }
-                        if app.tree.as_ref().is_some_and(|tree| tree.finishing) {
+                        if app.host.tree.as_ref().is_some_and(|tree| tree.finishing) {
                             return true;
                         }
                         match message {
                             TreeEvent::Disconnected => {
-                                let id = app.active_ws.clone();
+                                let id = app.host.active_ws.clone();
                                 app.connect_local_server(&id, window, cx);
                                 return false;
                             }
@@ -437,7 +437,7 @@ impl DeckApp {
                                 initial = false;
                             }
                             TreeEvent::OpenFailed { id, error } => {
-                                if let Some(tree) = app.tree.as_mut()
+                                if let Some(tree) = app.host.tree.as_mut()
                                     && tree.pending.as_deref() == Some(&id)
                                 {
                                     tree.pending = None;
@@ -451,16 +451,16 @@ impl DeckApp {
                             }
                             TreeEvent::Failed(error) => {
                                 if initial {
-                                    app.tree = None;
+                                    app.host.tree = None;
                                     // A server without tree support can still serve
                                     // files and terminals for the active workspace.
-                                    let id = app.active_ws.clone();
+                                    let id = app.host.active_ws.clone();
                                     if let Some(root) =
-                                        app.spaces.get(&id).and_then(|s| s.remote_root.clone())
+                                        app.host.spaces.get(&id).and_then(|s| s.remote_root.clone())
                                     {
                                         app.connect_server_backend(id, root, window, cx);
                                     }
-                                } else if let Some(tree) = app.tree.as_mut() {
+                                } else if let Some(tree) = app.host.tree.as_mut() {
                                     tree.pending = None;
                                 }
                                 window.push_notification(Notification::error(error), cx);
@@ -487,10 +487,10 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tree) = self.tree.as_mut() else {
+        let Some(tree) = self.host.tree.as_mut() else {
             return;
         };
-        let previous = self.active_ws.clone();
+        let previous = self.host.active_ws.clone();
         let mut invalidate = Vec::new();
         let mut refresh = false;
         let mut first = None;
@@ -506,23 +506,23 @@ impl DeckApp {
         }
         for row in snapshot.workspaces {
             let existing = if tree.client.is_local() {
-                self.workspaces.find_projected_local(Path::new(&row.root))
+                self.host.workspaces.find_projected_local(Path::new(&row.root))
             } else {
-                self.workspaces.find_remote(&row.root)
+                self.host.workspaces.find_remote(&row.root)
             };
             let id = match existing {
                 Some(ws) => ws.id.clone(),
                 None if !row.attached => continue,
                 None if tree.client.is_local() => {
-                    self.workspaces.project_local(row.root.clone().into()).id
+                    self.host.workspaces.project_local(row.root.clone().into()).id
                 }
-                None => match self.workspaces.add_remote(row.root.clone()) {
+                None => match self.host.workspaces.add_remote(row.root.clone()) {
                     Ok(ws) => ws.id,
                     Err(_) => continue,
                 },
             };
-            self.workspaces.rename(&id, row.name.clone());
-            if row.attached && first.is_none() && !self.hidden_workspaces.contains(&id) {
+            self.host.workspaces.rename(&id, row.name.clone());
+            if row.attached && first.is_none() && !self.host.hidden_workspaces.contains(&id) {
                 first = Some(id.clone());
             }
             // A recovery snapshot must roll back the rejected chain only.
@@ -548,7 +548,7 @@ impl DeckApp {
             // session was just adopted, including an in-flight editor read.
             if initial
                 && row.attached
-                && self.spaces.get(&id).is_some_and(|s| {
+                && self.host.spaces.get(&id).is_some_and(|s| {
                     s.backend().is_some_and(|b| {
                         !b.client().is_closed()
                             && (tree.client.is_local() || Arc::ptr_eq(&tree.client, &b.client()))
@@ -558,7 +558,7 @@ impl DeckApp {
                 tree.rows.insert(id, row);
                 continue;
             }
-            if self
+            if self.host
                 .spaces
                 .get(&id)
                 .is_some_and(|s| has_unrestorable_panes(s, cx))
@@ -582,12 +582,12 @@ impl DeckApp {
                                 }) {
                                     return true;
                                 }
-                                let Some(tree) = app.tree.as_ref().filter(|t| {
+                                let Some(tree) = app.host.tree.as_ref().filter(|t| {
                                     Arc::ptr_eq(&t.client, &client) && t.deferred.contains(&id)
                                 }) else {
                                     return false;
                                 };
-                                if app
+                                if app.host
                                     .spaces
                                     .get(&id)
                                     .is_some_and(|s| has_unrestorable_panes(s, cx))
@@ -608,8 +608,8 @@ impl DeckApp {
                     // Rebind retained editors immediately, but defer terminals
                     // until the authoritative layout can be replayed safely.
                     if tree.client.is_local() {
-                        self.server_sessions.remove_workspace(&workspace_key);
-                        if let Some(space) = self.spaces.get(&workspace_key) {
+                        self.host.server_sessions.remove_workspace(&workspace_key);
+                        if let Some(space) = self.host.spaces.get(&workspace_key) {
                             for terminal in pending_remote_terminals(space) {
                                 terminal
                                     .update(cx, |pane, cx| pane.invalidate_local_projection(cx));
@@ -621,13 +621,13 @@ impl DeckApp {
                 continue;
             }
             tree.deferred.remove(&id);
-            self.workspaces.set_closed(&id, !row.attached);
+            self.host.workspaces.set_closed(&id, !row.attached);
             invalidate.push(id.clone());
-            self.spaces.remove(&id);
-            self.server_sessions.remove_workspace(&id);
-            self.layouts.workspaces.remove(&id);
+            self.host.spaces.remove(&id);
+            self.host.server_sessions.remove_workspace(&id);
+            self.host.layouts.workspaces.remove(&id);
             if let Some(layout) = &row.layout {
-                self.layouts.workspaces.insert(id.clone(), layout.clone());
+                self.host.layouts.workspaces.insert(id.clone(), layout.clone());
             }
             refresh |= previous == id;
             tree.rows.insert(id, row);
@@ -662,11 +662,11 @@ impl DeckApp {
         }
         if let Some(id) = target {
             self.activate_workspace(&id, window, cx);
-        } else if (initial || refresh) && !self.spaces.contains_key(&previous) {
-            self.active_ws.clear();
+        } else if (initial || refresh) && !self.host.spaces.contains_key(&previous) {
+            self.host.active_ws.clear();
             self.stop_file_updates();
         } else {
-            self.workspaces.activate(&previous);
+            self.host.workspaces.activate(&previous);
         }
         self.save_workspaces();
         cx.notify();

@@ -227,9 +227,9 @@ impl DeckApp {
         host_id: Option<&str>,
     ) -> Option<&WorkspaceSet> {
         match host_id {
-            None => Some(&self.workspaces),
+            None => Some(&self.host.workspaces),
             Some(host_id) if self.active_host_id().as_deref() == Some(host_id) => {
-                Some(&self.workspaces)
+                Some(&self.host.workspaces)
             }
             Some(host_id) => self.hosts.get(host_id).map(|slot| &slot.state.workspaces),
         }
@@ -243,7 +243,7 @@ impl DeckApp {
     ) -> bool {
         let active = host_id.is_none() || self.active_host_id().as_deref() == host_id;
         if active {
-            if !update(&mut self.workspaces) {
+            if !update(&mut self.host.workspaces) {
                 return false;
             }
             self.save_workspaces();
@@ -326,7 +326,7 @@ impl DeckApp {
     /// Keep each workspace's persisted relative order in step with a manual
     /// drag across the combined host-wide list.
     fn sync_workspace_session_orders(&mut self, keys: &[SessionKey]) -> bool {
-        let workspace_ids: Vec<String> = self
+        let workspace_ids: Vec<String> = self.host
             .workspaces
             .workspaces()
             .iter()
@@ -334,7 +334,7 @@ impl DeckApp {
             .collect();
         let mut changed = false;
         for workspace_id in workspace_ids {
-            let Some(old_order) = self
+            let Some(old_order) = self.host
                 .workspaces
                 .get(&workspace_id)
                 .map(|workspace| workspace.session_order().to_vec())
@@ -352,7 +352,7 @@ impl DeckApp {
                 }
             }
             if next != old_order {
-                self.workspaces.set_session_order(&workspace_id, next);
+                self.host.workspaces.set_session_order(&workspace_id, next);
                 changed = true;
             }
         }
@@ -385,13 +385,13 @@ impl DeckApp {
 
         if self.sessions_show_all {
             let mut manual = keys.clone();
-            for previous in &self.session_manual_order {
+            for previous in &self.host.session_manual_order {
                 if !manual.contains(previous) {
                     manual.push(previous.clone());
                 }
             }
             let changed = self.sync_workspace_session_orders(&keys);
-            self.session_manual_order = manual;
+            self.host.session_manual_order = manual;
             if changed {
                 self.save_workspaces();
             }
@@ -399,7 +399,7 @@ impl DeckApp {
             return true;
         }
 
-        let Some(old_order) = self
+        let Some(old_order) = self.host
             .workspaces
             .get(workspace_id)
             .map(|workspace| workspace.session_order().to_vec())
@@ -422,8 +422,8 @@ impl DeckApp {
             |workspaces| workspaces.set_session_order(workspace_id, next_for_workspace),
             cx,
         );
-        if changed && !self.session_manual_order.is_empty() {
-            replace_workspace_session_order(&mut self.session_manual_order, workspace_id, &next);
+        if changed && !self.host.session_manual_order.is_empty() {
+            replace_workspace_session_order(&mut self.host.session_manual_order, workspace_id, &next);
             cx.notify();
         }
         changed

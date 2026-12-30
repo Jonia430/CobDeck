@@ -183,7 +183,7 @@ impl DeckApp {
     }
 
     fn window_close_risk(&self, cx: &App) -> CloseRisk {
-        self.spaces
+        self.host.spaces
             .values()
             .chain(
                 self.hosts
@@ -197,7 +197,7 @@ impl DeckApp {
 
     fn dirty_editor_titles(&self, cx: &App) -> Vec<SharedString> {
         let mut titles = Vec::new();
-        for space in self.spaces.values() {
+        for space in self.host.spaces.values() {
             titles.extend(
                 space
                     .panes
@@ -612,8 +612,8 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
-        let workspace_id = self.active_ws.clone();
-        let registry = self.server_sessions.clone();
+        let workspace_id = self.host.active_ws.clone();
+        let registry = self.host.server_sessions.clone();
         let Some(space) = self.current_space_mut() else {
             return;
         };
@@ -788,8 +788,8 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
-        let workspace_id = self.active_ws.clone();
-        let registry = self.server_sessions.clone();
+        let workspace_id = self.host.active_ws.clone();
+        let registry = self.host.server_sessions.clone();
         let mut deferred_ids = Vec::new();
         let Some(space) = self.current_space_mut() else {
             return;
@@ -914,7 +914,7 @@ impl DeckApp {
 
     fn close_all_files_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
-        let workspace_id = self.active_ws.clone();
+        let workspace_id = self.host.active_ws.clone();
         let affected_tabs = {
             let Some(space) = self.current_space_mut() else {
                 return;

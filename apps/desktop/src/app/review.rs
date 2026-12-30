@@ -30,7 +30,7 @@ impl DeckApp {
         let Some(tab) = space.layout.pane_tab(id).map(|tab| tab.id.clone()) else {
             return;
         };
-        let ws = self.active_ws.clone();
+        let ws = self.host.active_ws.clone();
         let path = diff.read(cx).path().to_string();
         let Some(backend) = space.backend.clone() else {
             return;
@@ -69,7 +69,7 @@ impl DeckApp {
                             Ok(()) => pane.finish_hunk(cx),
                             Err(err) => pane.fail_review(err.to_string(), cx),
                         });
-                        if this.host_generation == generation && this.active_ws == ws {
+                        if this.host_generation == generation && this.host.active_ws == ws {
                             this.refresh_git(cx);
                             this.check_open_editors(window, cx);
                         }

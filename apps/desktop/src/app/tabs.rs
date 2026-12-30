@@ -384,9 +384,9 @@ impl DeckApp {
     ) {
         let pane_id = self.fresh_id('p');
         let tab_id = self.fresh_id('t');
-        let remote = self.remote.clone();
-        let registry = self.server_sessions.clone();
-        let workspace_id = self.active_ws.clone();
+        let remote = self.host.remote.clone();
+        let registry = self.host.server_sessions.clone();
+        let workspace_id = self.host.active_ws.clone();
         let Some(space) = self.current_space_mut() else {
             return;
         };
@@ -429,13 +429,13 @@ impl DeckApp {
     ) -> bool {
         let preview_kind = PreviewKind::for_tag(kind);
         let preview_enabled = cx.global::<Prefs>().preview_tabs && preview_kind.is_some();
-        let preview_tab_id = self.spaces.get(ws_id).and_then(|space| {
+        let preview_tab_id = self.host.spaces.get(ws_id).and_then(|space| {
             preview_kind
                 .filter(|_| preview_enabled)
                 .and_then(|preview_kind| space.reusable_preview_tab_id(preview_kind, cx))
         });
         if let Some(tab_id) = preview_tab_id {
-            let replaced = self
+            let replaced = self.host
                 .spaces
                 .get_mut(ws_id)
                 .is_some_and(|space| space.replace_preview_file_pane(&tab_id, &pane_id, &title));
@@ -449,7 +449,7 @@ impl DeckApp {
         }
 
         let tab_id = self.fresh_id('t');
-        let Some(space) = self.spaces.get_mut(ws_id) else {
+        let Some(space) = self.host.spaces.get_mut(ws_id) else {
             return false;
         };
         if let Some(preview_kind) = preview_kind {
@@ -579,7 +579,7 @@ impl DeckApp {
         };
         let split_id = self.fresh_id('s');
         let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
-        let workspace_id = self.active_ws.clone();
+        let workspace_id = self.host.active_ws.clone();
         let merged = {
             let Some(space) = self.current_space_mut() else {
                 return;
@@ -680,7 +680,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
-        let workspace_id = self.active_ws.clone();
+        let workspace_id = self.host.active_ws.clone();
         let new_tab_id = self.fresh_id('t');
         let Some(space) = self.current_space_mut() else {
             cx.notify();
@@ -809,8 +809,8 @@ impl DeckApp {
         if let Some((tab_id, pane_id)) = target {
             let host_id = self.active_host_id();
             self.restore_deferred_remote_terminal(&pane_id, window, cx);
-            let workspace_id = self.active_ws.clone();
-            let still_deferred = self
+            let workspace_id = self.host.active_ws.clone();
+            let still_deferred = self.host
                 .spaces
                 .get(&workspace_id)
                 .is_some_and(|space| space.deferred_remote_terminals.contains_key(&pane_id));

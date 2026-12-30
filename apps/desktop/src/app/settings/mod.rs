@@ -737,7 +737,7 @@ impl DeckApp {
             ),
             (tr("当前终端"), terminal),
         ];
-        let Some(remote) = &self.remote else {
+        let Some(remote) = &self.host.remote else {
             rows.push((
                 tr("工作区服务"),
                 if self.is_remote() {
@@ -829,7 +829,7 @@ impl DeckApp {
         self.settings
             .connection_rows
             .push(("Server RPC".into(), tr("连接中")));
-        let ws = self.active_ws.clone();
+        let ws = self.host.active_ws.clone();
         let probe = crate::runtime::runtime().spawn(async move {
             let started = std::time::Instant::now();
             // Only limit the UI wait. Let the client clean up its pending RPC on timeout.
@@ -841,7 +841,7 @@ impl DeckApp {
             let result = probe.await;
             let _ = this.update(cx, |app, cx| {
                 if app.host_generation != generation
-                    || app.active_ws != ws
+                    || app.host.active_ws != ws
                     || app.settings.status_request != request
                     || !app.settings.open
                 {
@@ -897,7 +897,7 @@ impl DeckApp {
                 cx.entity().downgrade(),
                 {
                     let mut rows = self.settings.connection_rows.clone();
-                    if self
+                    if self.host
                         .remote
                         .as_ref()
                         .is_some_and(|r| r.control.is_connected_now())

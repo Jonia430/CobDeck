@@ -267,11 +267,11 @@ impl DeckApp {
                     self.prompt_error(tr("名称不能为空"));
                     return;
                 }
-                if !self.workspaces.rename(&id, raw.clone()) {
+                if !self.host.workspaces.rename(&id, raw.clone()) {
                     self.prompt_error(tr("重命名失败"));
                     return;
                 }
-                if let Some(tree) = self.tree.as_mut() {
+                if let Some(tree) = self.host.tree.as_mut() {
                     tree.rename(&id, raw);
                 }
                 self.save_workspaces();
@@ -284,9 +284,9 @@ impl DeckApp {
                 } else {
                     raw.clone()
                 };
-                let group = self.workspaces.create_group(name);
+                let group = self.host.workspaces.create_group(name);
                 if let Some(member) = member {
-                    self.workspaces
+                    self.host.workspaces
                         .move_workspace_into_group(&member, &group.id);
                 }
                 self.save_workspaces();
@@ -298,7 +298,7 @@ impl DeckApp {
                     self.prompt_error(tr("名称不能为空"));
                     return;
                 }
-                if !self.workspaces.rename_group(&id, raw) {
+                if !self.host.workspaces.rename_group(&id, raw) {
                     self.prompt_error(tr("重命名失败"));
                     return;
                 }
@@ -337,7 +337,7 @@ impl DeckApp {
                         }
                         match result {
                             Ok(()) => {
-                                if let Some(space) = this.spaces.get_mut(&ws) {
+                                if let Some(space) = this.host.spaces.get_mut(&ws) {
                                     space.files.rename_prefix(&from, &to);
                                 }
                                 this.retarget_editors(&ws, &from, &to, cx);

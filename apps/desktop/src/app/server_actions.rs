@@ -23,12 +23,12 @@ impl DeckApp {
         if self.settings.reinstalling_server || self.host_generation != generation {
             return;
         }
-        let Some(remote) = self.remote.clone().filter(|r| r.control.is_connected_now()) else {
+        let Some(remote) = self.host.remote.clone().filter(|r| r.control.is_connected_now()) else {
             self.refresh_connection_status(cx);
             return;
         };
         if fallback.is_some()
-            && self
+            && self.host
                 .spaces
                 .values()
                 .any(|s| s.panes.values().any(|p| p.is_dirty(cx)))
@@ -64,7 +64,7 @@ impl DeckApp {
                     Ok(UpdateResult::Uploaded) => {
                         if let Some(root) = this.current_space().and_then(|s| s.remote_root.clone())
                         {
-                            this.connect_server_backend(this.active_ws.clone(), root, window, cx);
+                            this.connect_server_backend(this.host.active_ws.clone(), root, window, cx);
                         }
                         Notification::success(tr_args(
                             "已重新上传 Server 到 {host}",
@@ -103,7 +103,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(remote) = &self.remote else {
+        let Some(remote) = &self.host.remote else {
             return;
         };
         let weak = cx.entity().downgrade();
@@ -151,7 +151,7 @@ impl DeckApp {
     }
 
     fn service_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self
+        let Some(client) = self.host
             .remote
             .as_ref()
             .and_then(|r| r.client.clone())
@@ -162,7 +162,7 @@ impl DeckApp {
         if client.is_closed() {
             self.stop_file_updates();
             if let Some(root) = self.current_space().and_then(|s| s.remote_root.clone()) {
-                self.connect_server_backend(self.active_ws.clone(), root, window, cx);
+                self.connect_server_backend(self.host.active_ws.clone(), root, window, cx);
             }
         } else if client.workspace_channel().is_some() {
             self.restart_file_updates(window, cx);

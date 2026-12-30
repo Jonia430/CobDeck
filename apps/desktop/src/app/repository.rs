@@ -62,7 +62,7 @@ fn changes_worktree(command: &RepoCommand) -> bool {
 
 impl DeckApp {
     pub(crate) fn git_intent(&mut self, ws: &str, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
-        if ws != self.active_ws { return; }
+        if ws != self.host.active_ws { return; }
         match intent {
             Intent::Commit { push } => self.commit_git(push, window, cx),
             Intent::Manage(section) => self.open_repository(section,window,cx),
@@ -83,7 +83,7 @@ impl DeckApp {
         let Some(space) = self.current_space() else { return; };
         let title = command_title(&command);
         let branch = space.git.branch.clone();
-        let ws = self.active_ws.clone();
+        let ws = self.host.active_ws.clone();
         let generation = self.host_generation;
         let root = space.root.display().to_string();
         let description = match &command {
@@ -114,7 +114,7 @@ impl DeckApp {
                     .child(Button::new("git-continue").primary().label(tr("确认")).on_click(move |_,window,cx| {
                         window.close_dialog(cx);
                         let _ = weak.update(cx, |this,cx| {
-                            if this.host_generation == generation && this.active_ws == ws
+                            if this.host_generation == generation && this.host.active_ws == ws
                                 && this.current_space().is_some_and(|space|space.git.branch == branch) {
                                 this.run_repo_command(command.clone(),window,cx);
                             }
@@ -124,7 +124,7 @@ impl DeckApp {
     }
 
     fn run_repo_command(&mut self, command: RepoCommand, window: &mut Window, cx: &mut Context<Self>) {
-        let ws = self.active_ws.clone();
+        let ws = self.host.active_ws.clone();
         let generation = self.host_generation;
         let Some(space) = self.current_space_mut() else { return; };
         if space.git_operation.is_some() || space.git_committing {
@@ -145,14 +145,14 @@ impl DeckApp {
             let result = reply.resolve().await;
             let _ = this.update_in(cx, |this,window,cx| {
                 if this.host_generation != generation { return; }
-                if let Some(space) = this.spaces.get_mut(&ws) { space.git_operation = None; }
+                if let Some(space) = this.host.spaces.get_mut(&ws) { space.git_operation = None; }
                 let ok = result.is_ok();
                 let notification = match result {
                     Ok(_) => Notification::success(format!("{title} · {}",tr("完成"))),
                     Err(error) => Notification::error(format!("{title} · {error}")),
                 };
                 window.push_notification(notification,cx);
-                if this.active_ws == ws {
+                if this.host.active_ws == ws {
                     this.refresh_git(cx);
                     this.check_open_editors(window,cx);
                     this.refresh_tool_panels(cx);

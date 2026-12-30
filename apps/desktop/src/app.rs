@@ -3216,12 +3216,11 @@ mod recent_workspace_tests {
     }
 }
 
-/// Everything a window remembers for one host that is not the active host.
-/// The active host's copies live in the flat `DeckApp` fields, exactly as in a
-/// single-host window; switching takes this struct out and installs the next
-/// host's, so every existing code path keeps reading `self.workspaces`,
-/// `self.spaces`, `self.remote`, … unchanged.
+/// All runtime and persisted UI state scoped to one host. Active and parked
+/// hosts share this representation so a switch cannot miss a new field.
+#[derive(Default)]
 struct HostState {
+    /// Files copied or cut in the FILES panel.
     file_clipboard: Option<FileClipboard>,
     tree: Option<session_tree::Tree>,
     /// `None` while the host is disconnected: its panes and control channel
@@ -3231,13 +3230,20 @@ struct HostState {
     active_ws: String,
     spaces: HashMap<String, Space>,
     layouts: LayoutStore,
+    /// UI metadata for the active host.
     workspaces_path: PathBuf,
     layouts_path: PathBuf,
+    /// The workspace set as this window last loaded or wrote, used by
+    /// `save_merging` so another window's edits survive.
     workspaces_baseline: WorkspaceSet,
+    /// Workspaces moved out of this window; they stay in the shared registry
+    /// for the window that received them but are not listed here.
     hidden_workspaces: HashSet<String>,
     /// Combined default-view order after a manual drag in the host-wide
     /// session list. Runtime-only, but follows the host across host switches.
     session_manual_order: Vec<SessionKey>,
+    /// Workspace ids whose saved layout this window deleted. Applied on the
+    /// next layout write and then cleared.
     removed_layouts: Vec<String>,
     /// Runtime-only server-session resume records for this host's panes.
     server_sessions: ServerSessionRegistry,
@@ -3303,46 +3309,6 @@ impl HostState {
         }
     }
 
-    /// Move the active host's state out of the shell. The active workspace's
-    /// live `Space` is already in `spaces`; nothing has to be stashed.
-    fn take_active(app: &mut DeckApp) -> Self {
-        Self {
-            file_clipboard: app.file_clipboard.take(),
-            tree: app.tree.take(),
-            remote: app.remote.take(),
-            workspaces: std::mem::take(&mut app.workspaces),
-            active_ws: std::mem::take(&mut app.active_ws),
-            spaces: std::mem::take(&mut app.spaces),
-            layouts: std::mem::take(&mut app.layouts),
-            workspaces_path: std::mem::take(&mut app.workspaces_path),
-            layouts_path: std::mem::take(&mut app.layouts_path),
-            workspaces_baseline: std::mem::take(&mut app.workspaces_baseline),
-            hidden_workspaces: std::mem::take(&mut app.hidden_workspaces),
-            session_manual_order: std::mem::take(&mut app.session_manual_order),
-            removed_layouts: std::mem::take(&mut app.removed_layouts),
-            server_sessions: std::mem::take(&mut app.server_sessions),
-        }
-    }
-
-    /// Put this host's state back into the flat fields. The caller activates
-    /// its workspace and opens the workspace backend.
-    fn install(self, app: &mut DeckApp) {
-        app.file_clipboard = self.file_clipboard;
-        app.tree = self.tree;
-        app.remote = self.remote;
-        app.workspaces = self.workspaces;
-        app.active_ws = self.active_ws;
-        app.spaces = self.spaces;
-        app.layouts = self.layouts;
-        app.workspaces_path = self.workspaces_path;
-        app.layouts_path = self.layouts_path;
-        app.workspaces_baseline = self.workspaces_baseline;
-        app.hidden_workspaces = self.hidden_workspaces;
-        app.session_manual_order = self.session_manual_order;
-        app.removed_layouts = self.removed_layouts;
-        app.server_sessions = self.server_sessions;
-    }
-
     /// Drop every live pane and the control channel, keeping the saved
     /// workspaces and layouts. Background work in flight is discarded by the
     /// host generation check.
@@ -3357,7 +3323,7 @@ impl DeckApp {
     /// Snapshot every live terminal pane's latest server resume state into
     /// the runtime registry before spaces are rebuilt or dropped.
     fn capture_server_session_states(&mut self, cx: &mut Context<Self>) {
-        let terminals: Vec<Entity<TerminalPane>> = self
+        let terminals: Vec<Entity<TerminalPane>> = self.host
             .spaces
             .values()
             .chain(
@@ -3381,7 +3347,7 @@ impl DeckApp {
     /// The process can otherwise remain alive without a window and keep every
     /// Codex/OpenConsole tree running.
     fn finish_local_writes(&mut self) -> impl std::future::Future<Output = ()> + use<> {
-        let barrier = self
+        let barrier = self.host
             .tree
             .as_mut()
             .and_then(session_tree::Tree::finish_local)
@@ -3405,8 +3371,8 @@ impl DeckApp {
     fn kill_all_sessions(&mut self, cx: &mut Context<Self>) {
         // The active workspace was in use until the window closed, so its idle
         // retention clock starts now; closed/background workspaces keep theirs.
-        let active_ws = self.active_ws.clone();
-        if !active_ws.is_empty() && self.workspaces.touch_opened(&active_ws, unix_now_secs()) {
+        let active_ws = self.host.active_ws.clone();
+        if !active_ws.is_empty() && self.host.workspaces.touch_opened(&active_ws, unix_now_secs()) {
             self.save_workspaces();
         }
         // Every close and quit path passes here; a debounced workspace switch
@@ -3419,7 +3385,7 @@ impl DeckApp {
         self.persist_layouts(cx);
         self.cancel_search();
         self.stop_server_events();
-        let terminals: Vec<Entity<TerminalPane>> = self
+        let terminals: Vec<Entity<TerminalPane>> = self.host
             .spaces
             .values()
             .chain(
@@ -3435,8 +3401,8 @@ impl DeckApp {
             terminal.update(cx, |terminal, cx| terminal.kill(cx));
         }
 
-        self.spaces.clear();
-        self.remote = None;
+        self.host.spaces.clear();
+        self.host.remote = None;
         for slot in self.hosts.values_mut() {
             slot.state.kill_sessions();
         }
@@ -3520,17 +3486,11 @@ mod ssh_acceptance;
 
 pub struct DeckApp {
     collaboration: collaboration::Collaboration,
-    tree: Option<session_tree::Tree>,
+    /// The active host. Other hosts retain the same state in their slots.
+    host: HostState,
     local_host: Option<crate::local_server::LocalHost>,
     local_client: Option<Arc<Client>>,
     local_connecting: bool,
-    workspaces: WorkspaceSet,
-    active_ws: String,
-    spaces: HashMap<String, Space>,
-    layouts: LayoutStore,
-    /// UI metadata for the active host.
-    workspaces_path: PathBuf,
-    layouts_path: PathBuf,
     /// Where this window records its mode for the next launch. Empty disables
     /// the write.
     last_session_path: PathBuf,
@@ -3538,8 +3498,6 @@ pub struct DeckApp {
     /// as the window.
     #[cfg(test)]
     test_state_dir: Option<tempfile::TempDir>,
-    /// SSH transport, absent on the local host and on disconnected accounts.
-    remote: Option<RemoteWindow>,
     /// Present even for an offline host. Only empty during removal or handover.
     active_host: Option<HostIdentity>,
     /// Every host that is not the active one, keyed by `HostIdentity::id`.
@@ -3559,8 +3517,6 @@ pub struct DeckApp {
     #[cfg(test)]
     transport_fixture_home: Option<String>,
     host_generation: u64,
-    /// Runtime-only server-session resume records for the active host.
-    server_sessions: ServerSessionRegistry,
     root_focus: FocusHandle,
     tool_panels: Vec<Entity<ToolPanel>>,
     /// Experimental Dock-backed pane areas, keyed by host/workspace/tab.
@@ -3593,9 +3549,6 @@ pub struct DeckApp {
     /// Current session-section ordering. Default keeps a stable, manually
     /// adjustable order; Priority sorts by indicator precedence.
     session_sort_mode: SessionSortMode,
-    /// Combined manual order for this host, populated only after a drag in the
-    /// host-wide session list.
-    session_manual_order: Vec<SessionKey>,
     sidebar_collapsed: bool,
     sidebar_drop_target: Option<SidebarDropTarget>,
     tabs: tabs::State,
@@ -3603,22 +3556,11 @@ pub struct DeckApp {
     search_generation: u64,
     /// Cooperative cancellation for the running local walk.
     search_cancel: Option<Cancellation>,
-    /// Files copied or cut in the FILES panel.
-    file_clipboard: Option<FileClipboard>,
     /// An open name/path prompt.
     prompt: Option<PromptState>,
     _prompt_sub: Option<Subscription>,
     /// The GIT panel's commit-message input; Enter commits.
     commit_message: Entity<InputState>,
-    /// The workspace set as this window last loaded or wrote, used by
-    /// `save_merging` so another window's edits survive.
-    workspaces_baseline: WorkspaceSet,
-    /// Workspaces moved out of this window; they stay in the shared registry
-    /// for the window that received them but are not listed here.
-    hidden_workspaces: HashSet<String>,
-    /// Workspace ids whose saved layout this window deleted. Applied on the
-    /// next layout write and then cleared.
-    removed_layouts: Vec<String>,
     palette: command_palette::State,
     settings: settings::State,
     _shortcut_interceptor: Subscription,
@@ -3707,27 +3649,12 @@ impl DeckApp {
     }
 
     fn new_local_shell(window: &mut Window, cx: &mut Context<Self>, initialize: bool) -> Self {
-        let HostState {
-            workspaces,
-            layouts,
-            workspaces_path,
-            layouts_path,
-            ..
-        } = HostState::load_local();
-        let mut app = Self::assemble(
-            window,
-            cx,
-            workspaces,
-            layouts,
-            workspaces_path,
-            layouts_path,
-            None,
-        );
+        let mut app = Self::assemble(window, cx, HostState::load_local());
         app.local_host = Some(crate::local_server::LocalHost::for_app(cx));
         app.reconcile_marks(cx);
         if initialize {
             app.init_tool_dock(window, cx);
-            let active = app.active_ws.clone();
+            let active = app.host.active_ws.clone();
             app.activate_workspace(&active, window, cx);
         }
         app
@@ -3741,7 +3668,7 @@ impl DeckApp {
         }
         self.reconcile_marks(cx);
         self.init_tool_dock(window, cx);
-        let active = self.active_ws.clone();
+        let active = self.host.active_ws.clone();
         self.activate_workspace(&active, window, cx);
     }
 
@@ -3776,7 +3703,7 @@ impl DeckApp {
             return Some(HostConnection::Connecting);
         }
         if self.active_host_id().as_deref() == Some(host_id) {
-            return Some(match self.remote.as_ref() {
+            return Some(match self.host.remote.as_ref() {
                 Some(remote) => host_connection_from_state(remote.control.connection_state_now()),
                 None => HostConnection::Disconnected,
             });
@@ -3799,7 +3726,7 @@ impl DeckApp {
 
     /// Whether the active remote host's transport pool still has a live link.
     fn remote_connected(&self) -> bool {
-        self.remote
+        self.host.remote
             .as_ref()
             .is_some_and(|remote| remote.control.is_connected_now())
     }
@@ -3825,7 +3752,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let mut terminals: Vec<Entity<TerminalPane>> = Vec::new();
-        for space in self.spaces.values().chain(
+        for space in self.host.spaces.values().chain(
             self.hosts
                 .values()
                 .flat_map(|slot| slot.state.spaces.values()),
@@ -3863,9 +3790,9 @@ impl DeckApp {
         if !self.install_host(host_id, window, cx) {
             return;
         }
-        let active = self.active_ws.clone();
+        let active = self.host.active_ws.clone();
         self.activate_workspace(&active, window, cx);
-        if let Some(workspace) = self.workspaces.get(&active).cloned()
+        if let Some(workspace) = self.host.workspaces.get(&active).cloned()
             && (!self.is_remote() || self.remote_connected())
         {
             self.remember_recent_workspace(&workspace);
@@ -3901,7 +3828,7 @@ impl DeckApp {
         }
         // Background hosts keep their sessions alive but stop painting; the
         // next `sync_pane_visibility` only sees the host that is installed.
-        for space in self.spaces.values() {
+        for space in self.host.spaces.values() {
             for pane in space.panes.values() {
                 if let Some(terminal) = pane.terminal() {
                     terminal.update(cx, |pane, cx| pane.set_visible(false, cx));
@@ -3910,7 +3837,7 @@ impl DeckApp {
         }
         let was_connected = !self.is_remote() || self.remote_connected();
         if let Some(identity) = self.active_host.take() {
-            let mut state = HostState::take_active(self);
+            let mut state = std::mem::take(&mut self.host);
             // A Server handshake still in flight is dropped by the generation
             // check; clear its flag so switching back retries immediately.
             for space in state.spaces.values_mut() {
@@ -3941,7 +3868,7 @@ impl DeckApp {
         };
         self.active_host = Some(target.identity.clone());
         self.active_host_error = target.error.take();
-        target.state.install(self);
+        self.host = target.state;
         // The host's panes were hidden while the theme may have changed; give
         // them the current palette and font size before they paint again.
         self.apply_prefs(cx);
@@ -3987,7 +3914,7 @@ impl DeckApp {
             self.switch_host(host_id, window, cx);
         }
         let HostIdentity::Ssh(identity) = identity else {
-            self.connect_local_server(&self.active_ws.clone(), window, cx);
+            self.connect_local_server(&self.host.active_ws.clone(), window, cx);
             return;
         };
         let saved = crate::connections::saved_login(&identity.user, &identity.host, identity.port);
@@ -4116,12 +4043,12 @@ impl DeckApp {
         }
         self.install_host(host_id, window, cx);
         if self.is_remote() && !self.remote_connected() {
-            self.workspaces.activate(workspace_id);
-            self.active_ws = workspace_id.to_owned();
+            self.host.workspaces.activate(workspace_id);
+            self.host.active_ws = workspace_id.to_owned();
             self.open_host(host_id, window, cx);
         } else {
-            if self.active_ws == workspace_id
-                && let Some(workspace) = self.workspaces.get(workspace_id).cloned()
+            if self.host.active_ws == workspace_id
+                && let Some(workspace) = self.host.workspaces.get(workspace_id).cloned()
             {
                 self.remember_recent_workspace(&workspace);
             }
@@ -4133,15 +4060,15 @@ impl DeckApp {
     /// Make room for a host that has no workspace yet and return the id of the
     /// workspace to open.
     fn ensure_host_workspace(&mut self, home: &str) -> Option<String> {
-        if let Some(id) = self.workspaces.active_id().map(str::to_string) {
+        if let Some(id) = self.host.workspaces.active_id().map(str::to_string) {
             return Some(id);
         }
-        if let Some(first) = self.workspaces.workspaces().first() {
+        if let Some(first) = self.host.workspaces.workspaces().first() {
             let id = first.id.clone();
-            self.workspaces.activate(&id);
+            self.host.workspaces.activate(&id);
             return Some(id);
         }
-        match self.workspaces.add_remote(home.to_string()) {
+        match self.host.workspaces.add_remote(home.to_string()) {
             Ok(workspace) => {
                 let id = workspace.id.clone();
                 self.save_workspaces();
@@ -4168,8 +4095,8 @@ impl DeckApp {
         let active = self
             .ensure_host_workspace(&home)
             .ok_or_else(|| tr("无法打开远程工作区"))?;
-        if self.active_ws == active
-            && let Some(workspace) = self.workspaces.get(&active).cloned()
+        if self.host.active_ws == active
+            && let Some(workspace) = self.host.workspaces.get(&active).cloned()
         {
             self.remember_recent_workspace(&workspace);
         }
@@ -4221,7 +4148,7 @@ impl DeckApp {
         self.collapsed_hosts.remove(&host_id);
         if self.host_is_connected(&host_id) {
             self.install_host(&host_id, window, cx);
-            if let Some(current) = &mut self.remote
+            if let Some(current) = &mut self.host.remote
                 && current.client.as_ref().is_none_or(|c| c.is_closed())
                 && Arc::ptr_eq(&current.server_connect, &remote.server_connect)
             {
@@ -4231,11 +4158,11 @@ impl DeckApp {
         }
         self.capture_server_session_states(cx);
         if self.active_host_id().as_deref() == Some(host_id.as_str()) {
-            let previous_dead = self
+            let previous_dead = self.host
                 .remote
                 .as_ref()
                 .is_some_and(|remote| !remote.control.is_connected_now());
-            self.remote = Some(remote);
+            self.host.remote = Some(remote);
             self.active_host_error = None;
             if previous_dead {
                 // The old control died silently. Persist the layouts and
@@ -4247,8 +4174,8 @@ impl DeckApp {
                 }
                 self.persist_layouts(cx);
                 self.cancel_search();
-                Self::prepare_ssh_reconnect(&mut self.spaces, &self.layouts, cx);
-                self.tree = None;
+                Self::prepare_ssh_reconnect(&mut self.host.spaces, &self.host.layouts, cx);
+                self.host.tree = None;
                 // Drop cached Docks so they cannot pin stale terminal views.
                 self.drop_host_pane_docks(&host_id);
                 self.host_generation = self.host_generation.wrapping_add(1);
@@ -4306,14 +4233,14 @@ impl DeckApp {
         if !self.remote_connected() {
             return;
         }
-        if !self.spaces.contains_key(&pending.workspace_id) {
-            if self.workspaces.get(&pending.workspace_id).is_none() {
+        if !self.host.spaces.contains_key(&pending.workspace_id) {
+            if self.host.workspaces.get(&pending.workspace_id).is_none() {
                 self.pending_deferred_activation = None;
                 return;
             }
             self.activate_workspace(&pending.workspace_id, window, cx);
         }
-        let pending_deferred = self.spaces.get(&pending.workspace_id).is_some_and(|space| {
+        let pending_deferred = self.host.spaces.get(&pending.workspace_id).is_some_and(|space| {
             space
                 .deferred_remote_terminals
                 .contains_key(&pending.pane_id)
@@ -4322,7 +4249,7 @@ impl DeckApp {
         if !pending_deferred {
             return;
         }
-        if self.active_ws != pending.workspace_id {
+        if self.host.active_ws != pending.workspace_id {
             self.activate_workspace(&pending.workspace_id, window, cx);
         }
         self.activate_pane(&pending.tab_id, &pending.pane_id, window, cx);
@@ -4377,21 +4304,21 @@ impl DeckApp {
             self.cancel_search();
             self.stop_file_updates();
             self.persist_layouts(cx);
-            for space in self.spaces.values() {
+            for space in self.host.spaces.values() {
                 for pane in space.panes.values() {
                     if let Some(terminal) = pane.terminal() {
                         terminal.update(cx, |pane, cx| pane.kill(cx));
                     }
                 }
             }
-            self.spaces.clear();
-            self.tree = None;
-            self.remote = None;
+            self.host.spaces.clear();
+            self.host.tree = None;
+            self.host.remote = None;
             self.active_host_error = None;
             if self.workspace_save_pending {
                 self.save_workspaces();
             }
-            drop(HostState::take_active(self));
+            drop(std::mem::take(&mut self.host));
             self.active_host = None;
         } else if let Some(slot) = self.hosts.get_mut(host_id) {
             for space in slot.state.spaces.values() {
@@ -4409,7 +4336,7 @@ impl DeckApp {
     /// host must not block this one.
     fn host_has_dirty_editors(&self, host_id: &str, cx: &App) -> bool {
         if self.active_host_id().as_deref() == Some(host_id) {
-            return self
+            return self.host
                 .spaces
                 .values()
                 .any(|space| space.panes.values().any(|pane| pane.is_dirty(cx)));
@@ -4474,7 +4401,7 @@ impl DeckApp {
             return;
         };
         let state = if is_active {
-            Some(HostState::take_active(self))
+            Some(std::mem::take(&mut self.host))
         } else {
             self.hosts.remove(host_id).map(|slot| slot.state)
         };
@@ -4561,8 +4488,8 @@ impl DeckApp {
                                 this.host_order.insert(0, id);
                             }
                             this.active_host = Some(identity);
-                            state.install(this);
-                            let active = this.active_ws.clone();
+                            this.host = state;
+                            let active = this.host.active_ws.clone();
                             this.activate_workspace(&active, window, cx);
                         } else {
                             let id = identity.id();
@@ -4683,27 +4610,21 @@ impl DeckApp {
         space_id: String,
         server_sessions: ServerSessionRegistry,
     ) -> Self {
-        let mut app = Self::assemble(
-            window,
-            cx,
-            workspaces,
-            layouts,
-            workspaces_path,
-            layouts_path,
-            remote,
-        );
-        app.server_sessions = server_sessions;
+        let mut host = HostState::from_disk(workspaces, layouts, workspaces_path, layouts_path);
+        host.remote = remote;
+        let mut app = Self::assemble(window, cx, host);
+        app.host.server_sessions = server_sessions;
         // This window lists only the workspace it received; the rest of the
         // shared registry is hidden from its sidebar but stays in its set so
         // the merge never deletes them.
-        app.hidden_workspaces = hidden;
-        app.active_ws = space_id.clone();
-        app.spaces.insert(space_id.clone(), space);
+        app.host.hidden_workspaces = hidden;
+        app.host.active_ws = space_id.clone();
+        app.host.spaces.insert(space_id.clone(), space);
         if !app.is_remote() {
             app.local_host = Some(crate::local_server::LocalHost::for_app(cx));
             app.connect_local_server(&space_id, window, cx);
         }
-        if let Some(space) = app.spaces.get_mut(&space_id) {
+        if let Some(space) = app.host.spaces.get_mut(&space_id) {
             // An in-flight workspace.open callback belongs to the old window.
             space.backend_connecting = false;
             Self::resubscribe_space(space, &space_id, window, cx);
@@ -4739,46 +4660,20 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
         identity: HostIdentity,
-        state: HostState,
+        mut state: HostState,
     ) -> Self {
-        let HostState {
-            file_clipboard,
-            tree: _, // The event subscription belongs to the original window.
-            remote,
-            workspaces,
-            active_ws,
-            spaces,
-            layouts,
-            workspaces_path,
-            layouts_path,
-            workspaces_baseline: _,
-            hidden_workspaces,
-            session_manual_order,
-            removed_layouts,
-            server_sessions,
-        } = state;
-        let mut app = Self::assemble(
-            window,
-            cx,
-            workspaces,
-            layouts,
-            workspaces_path,
-            layouts_path,
-            remote,
-        );
-        app.server_sessions = server_sessions;
-        app.file_clipboard = file_clipboard;
+        // The old window owns the subscription. As before, start the new
+        // window's merge baseline at the workspace set it received.
+        state.tree = None;
+        state.workspaces_baseline = state.workspaces.clone();
+        let active_ws = state.active_ws.clone();
+        let mut app = Self::assemble(window, cx, state);
         if identity == HostIdentity::Local {
             app.local_host = Some(crate::local_server::LocalHost::for_app(cx));
         }
         app.active_host = Some(identity.clone());
         app.host_order = vec![identity.id()];
-        app.active_ws = active_ws.clone();
-        app.spaces = spaces;
-        app.hidden_workspaces = hidden_workspaces;
-        app.session_manual_order = session_manual_order;
-        app.removed_layouts = removed_layouts;
-        for (id, space) in app.spaces.iter_mut() {
+        for (id, space) in app.host.spaces.iter_mut() {
             Self::resubscribe_space(space, id, window, cx);
         }
         app.reconcile_marks(cx);
@@ -4791,16 +4686,7 @@ impl DeckApp {
         app
     }
 
-    fn assemble(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        workspaces: WorkspaceSet,
-        layouts: LayoutStore,
-        workspaces_path: PathBuf,
-        layouts_path: PathBuf,
-        remote: Option<RemoteWindow>,
-    ) -> Self {
-        let active_ws = workspaces.active_id().unwrap_or_default().to_string();
+    fn assemble(window: &mut Window, cx: &mut Context<Self>, host: HostState) -> Self {
         let commit_message =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("提交信息（Enter 提交）")));
         let commit_sub = cx.subscribe_in(
@@ -4836,9 +4722,8 @@ impl DeckApp {
             this.kill_all_sessions(cx);
             this.finish_local_writes()
         });
-        let workspaces_baseline = workspaces.clone();
         let active_host = Some(
-            remote
+            host.remote
                 .as_ref()
                 .map(HostIdentity::from_remote)
                 .unwrap_or(HostIdentity::Local),
@@ -4850,16 +4735,9 @@ impl DeckApp {
 
         crate::control::register(window.window_handle(), cx);
         let mut app = Self {
-            workspaces,
-            active_ws,
-            spaces: HashMap::new(),
-            layouts: layouts.clone(),
-            workspaces_path,
-            layouts_path,
             last_session_path: prefs::last_session_path(),
             #[cfg(test)]
             test_state_dir: None,
-            remote,
             active_host,
             hosts: HashMap::new(),
             host_reconnecting: HashSet::new(),
@@ -4868,12 +4746,10 @@ impl DeckApp {
             active_host_error: None,
             #[cfg(test)]
             transport_fixture_home: None,
-            tree: None,
             local_host: None,
             local_client: None,
             local_connecting: false,
             host_generation: 0,
-            server_sessions: ServerSessionRegistry::new(),
             root_focus: cx.focus_handle(),
             collaboration: Default::default(),
             tool_panels: Vec::new(),
@@ -4881,8 +4757,8 @@ impl DeckApp {
             pty_resize_hold: false,
             pty_resize_hold_refreshed: Instant::now(),
             tool_tab: ToolKind::Files,
-            tool_width: layouts.tool.width,
-            tool_visible: layouts.tool.visible,
+            tool_width: host.layouts.tool.width,
+            tool_visible: host.layouts.tool.visible,
 
             server_events_stop: None,
             server_events_generation: 0,
@@ -4892,20 +4768,16 @@ impl DeckApp {
             session_marks: HashMap::new(),
             sessions_show_all: false,
             session_sort_mode: SessionSortMode::Default,
-            session_manual_order: Vec::new(),
             sidebar_collapsed: false,
             sidebar_drop_target: None,
             tabs: tabs::State::new(),
-            sidebar_width: layouts.sidebar.width,
+            sidebar_width: host.layouts.sidebar.width,
+            host,
             search_generation: 0,
             search_cancel: None,
-            file_clipboard: None,
             prompt: None,
             _prompt_sub: None,
             commit_message,
-            workspaces_baseline,
-            hidden_workspaces: HashSet::new(),
-            removed_layouts: Vec::new(),
             palette: command_palette::State::default(),
             settings,
             _shortcut_interceptor: shortcuts::subscribe(window, cx),
@@ -4979,14 +4851,14 @@ impl DeckApp {
     /// `workspaces_baseline` is applied.
     fn save_workspaces(&mut self) {
         self.workspace_save_pending = false;
-        if self.workspaces_path.as_os_str().is_empty() {
+        if self.host.workspaces_path.as_os_str().is_empty() {
             return;
         }
-        match self
+        match self.host
             .workspaces
-            .save_merging(&self.workspaces_path, &self.workspaces_baseline)
+            .save_merging(&self.host.workspaces_path, &self.host.workspaces_baseline)
         {
-            Ok(()) => self.workspaces_baseline = self.workspaces.clone(),
+            Ok(()) => self.host.workspaces_baseline = self.host.workspaces.clone(),
             Err(error) => log::warn!("1.0 workspaces: save failed: {error}"),
         }
     }
@@ -4995,14 +4867,14 @@ impl DeckApp {
     /// Agent sessions remain visible; the choice is persisted in
     /// `workspaces.json`.
     fn toggle_workspace_terminals(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(show) = self
+        let Some(show) = self.host
             .workspaces
             .get(id)
             .map(|workspace| workspace.show_terminals)
         else {
             return;
         };
-        if !self.workspaces.set_show_terminals(id, !show) {
+        if !self.host.workspaces.set_show_terminals(id, !show) {
             return;
         }
         self.save_workspaces();
@@ -5017,32 +4889,32 @@ impl DeckApp {
         if self.await_tree(id, window, cx) {
             return;
         }
-        if !self.workspaces.activate(id) {
+        if !self.host.workspaces.activate(id) {
             return;
         }
-        let previous_ws = self.active_ws.clone();
+        let previous_ws = self.host.active_ws.clone();
         let now = unix_now_secs();
         // The workspace that was active until now was in use, so switching away
         // must not make it look idle since its original opening.
         if !previous_ws.is_empty() && previous_ws != id {
-            self.workspaces.touch_opened(&previous_ws, now);
+            self.host.workspaces.touch_opened(&previous_ws, now);
         }
-        self.workspaces.mark_opened(id, now);
+        self.host.workspaces.mark_opened(id, now);
         if previous_ws != id
-            && let Some(workspace) = self.workspaces.get(id).cloned()
+            && let Some(workspace) = self.host.workspaces.get(id).cloned()
         {
             self.remember_recent_workspace(&workspace);
         }
         self.stop_file_updates();
-        self.active_ws = id.to_string();
-        if previous_ws != self.active_ws {
+        self.host.active_ws = id.to_string();
+        if previous_ws != self.host.active_ws {
             self.cancel_search();
         }
         // Clicking through workspaces must not fsync `workspaces.json` per
         // click; only the workspace the user settles on is written.
         self.schedule_workspace_save(cx);
         self.ensure_space(id, window, cx);
-        if self.tree.is_some() {
+        if self.host.tree.is_some() {
             for pane_id in self.visible_pane_ids() {
                 self.restore_deferred_remote_terminal(&pane_id, window, cx);
             }
@@ -5070,7 +4942,7 @@ impl DeckApp {
             })
             .map(Space::root_display)
         {
-            let ws_id = self.active_ws.clone();
+            let ws_id = self.host.active_ws.clone();
             self.connect_server_backend(ws_id, root, window, cx);
         }
         // The dock owns all file-system loading. Start listening before the
@@ -5084,7 +4956,7 @@ impl DeckApp {
         // from the time it was inactive. Re-list the root and loaded expansions
         // after registering the watcher so changes during the switch are still
         // observed.
-        if self.tool_visible && (files_unloaded || previous_ws != self.active_ws) {
+        if self.tool_visible && (files_unloaded || previous_ws != self.host.active_ws) {
             self.reload_files(window, cx);
         }
         // Visiting a workspace acknowledges every finished turn in it, the way
@@ -5102,7 +4974,7 @@ impl DeckApp {
         self.focus_active_tab(window, cx);
         // Each workspace keeps its own SEARCH box, mode, toggles and rows.
         self.refresh_tool_panels(cx);
-        if previous_ws != self.active_ws {
+        if previous_ws != self.host.active_ws {
             self.start_search(SearchTrigger::Immediate, cx);
         }
         cx.notify();
@@ -5114,7 +4986,7 @@ impl DeckApp {
         if let Some(client) = self.server_client() {
             Self::close_client_sessions(Some(client), ids);
         } else {
-            self.close_server_sessions_on(self.remote.as_ref(), ids);
+            self.close_server_sessions_on(self.host.remote.as_ref(), ids);
         }
     }
 
@@ -5166,11 +5038,11 @@ impl DeckApp {
 
     /// Refresh the active workspace's idle-retention timestamp.
     fn touch_active_workspace(&mut self) -> bool {
-        if self.active_ws.is_empty() {
+        if self.host.active_ws.is_empty() {
             return false;
         }
-        self.workspaces
-            .touch_opened(&self.active_ws, unix_now_secs())
+        self.host.workspaces
+            .touch_opened(&self.host.active_ws, unix_now_secs())
     }
 
     /// Persist the active workspace once switching has settled. Any other
@@ -5224,13 +5096,13 @@ impl DeckApp {
     }
 
     fn ensure_space(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.spaces.contains_key(id) {
+        if self.host.spaces.contains_key(id) {
             return;
         }
         if self.is_remote() && !self.remote_connected() {
             return;
         }
-        let Some(workspace) = self.workspaces.get(id) else {
+        let Some(workspace) = self.host.workspaces.get(id) else {
             return;
         };
         if workspace.is_remote() != self.is_remote() {
@@ -5241,14 +5113,14 @@ impl DeckApp {
             window,
             cx,
             id.to_owned(),
-            self.server_sessions.clone(),
+            self.host.server_sessions.clone(),
             root.clone(),
             self.is_remote(),
         );
-        if let Some(stored) = self.layouts.workspaces.get(id).cloned() {
+        if let Some(stored) = self.host.layouts.workspaces.get(id).cloned() {
             self.restore_space_layout(&mut space, id, stored, window, cx);
         }
-        self.spaces.insert(id.to_string(), space);
+        self.host.spaces.insert(id.to_string(), space);
         self.connect_server_backend(id.to_string(), root, window, cx);
     }
 
@@ -5258,7 +5130,7 @@ impl DeckApp {
         failure: RemoteBackendError,
         cx: &mut Context<Self>,
     ) {
-        if let Some(space) = self.spaces.get_mut(id) {
+        if let Some(space) = self.host.spaces.get_mut(id) {
             space.backend_connecting = false;
             for pane in pending_remote_terminals(space) {
                 pane.update(cx, |pane, cx| failure.show(pane, cx));
@@ -5276,7 +5148,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let remote = self.remote.clone();
+        let remote = self.host.remote.clone();
         if self.is_remote() && !self.remote_connected() {
             return;
         }
@@ -5285,10 +5157,10 @@ impl DeckApp {
             self.connect_local_server(&ws_id, window, cx);
             return;
         }
-        if client.is_some() && self.tree.as_ref().is_some_and(|tree| tree.awaiting(&ws_id)) {
+        if client.is_some() && self.host.tree.as_ref().is_some_and(|tree| tree.awaiting(&ws_id)) {
             return;
         }
-        let Some(space) = self.spaces.get_mut(&ws_id) else {
+        let Some(space) = self.host.spaces.get_mut(&ws_id) else {
             return;
         };
         if space.backend_connecting {
@@ -5333,7 +5205,7 @@ impl DeckApp {
                 Err(error) => {
                     log::warn!("workspace {root}: Server backend unavailable: {error}");
                     let _ = this.update_in(cx, |this, window, cx| {
-                        if this.host_generation != host_generation || !this.spaces.contains_key(&ws_id) {
+                        if this.host_generation != host_generation || !this.host.spaces.contains_key(&ws_id) {
                             return;
                         }
                         let pane_error: SharedString =
@@ -5359,17 +5231,17 @@ impl DeckApp {
                 if this.host_generation != host_generation {
                     return;
                 }
-                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                let Some(space) = this.host.spaces.get_mut(&ws_id) else {
                     return;
                 };
                 space.backend_connecting = false;
                 let backend = match connected {
                     RemoteConnection::Opened(fs) => fs,
                     RemoteConnection::Deployed(client) => {
-                        if let Some(remote) = this.remote.as_mut() {
+                        if let Some(remote) = this.host.remote.as_mut() {
                             remote.client = Some(client);
                         }
-                        let active = this.active_ws.clone();
+                        let active = this.host.active_ws.clone();
                         if active.is_empty() || !this.await_tree(&active, window, cx) {
                             this.connect_server_backend(ws_id, root, window, cx);
                         }
@@ -5393,17 +5265,17 @@ impl DeckApp {
                     }
                 }
                 space.backend = Some(backend);
-                if !this.tree.as_ref().is_some_and(|tree| tree.deferred(&ws_id)) {
+                if !this.host.tree.as_ref().is_some_and(|tree| tree.deferred(&ws_id)) {
                     for pane in pending_remote_terminals(space) {
                         pane.update(cx, |pane, cx| pane.attach_server_backend(client.clone(), cx));
                     }
                 }
                 this.restore_pending_remote_panes(&ws_id, window, cx);
-                if this.active_ws != ws_id {
+                if this.host.active_ws != ws_id {
                     cx.notify();
                     return;
                 }
-                if this.settings.open && this.active_ws == ws_id {
+                if this.settings.open && this.host.active_ws == ws_id {
                     this.refresh_connection_status(cx);
                 }
                 this.restart_file_updates(window, cx);
@@ -5427,7 +5299,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let host_generation = self.host_generation;
-        let Some(space) = self.spaces.get_mut(ws_id) else {
+        let Some(space) = self.host.spaces.get_mut(ws_id) else {
             return;
         };
         let Some(backend) = space.backend.clone() else {
@@ -5512,9 +5384,9 @@ impl DeckApp {
                             if this.host_generation != host_generation {
                                 return;
                             }
-                            let remote = this.remote.clone();
-                            let registry = this.server_sessions.clone();
-                            let Some(space) = this.spaces.get_mut(&ws_id) else {
+                            let remote = this.host.remote.clone();
+                            let registry = this.host.server_sessions.clone();
+                            let Some(space) = this.host.spaces.get_mut(&ws_id) else {
                                 return;
                             };
                             if space.layout.pane_tab(&pane_id_for_task).is_none() {
@@ -5610,11 +5482,11 @@ impl DeckApp {
     }
 
     fn current_space(&self) -> Option<&Space> {
-        self.spaces.get(&self.active_ws)
+        self.host.spaces.get(&self.host.active_ws)
     }
 
     fn current_space_mut(&mut self) -> Option<&mut Space> {
-        self.spaces.get_mut(&self.active_ws)
+        self.host.spaces.get_mut(&self.host.active_ws)
     }
 
     // -- workspace management --------------------------------------------
@@ -5644,7 +5516,7 @@ impl DeckApp {
     }
 
     fn begin_rename_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self
+        let Some(name) = self.host
             .workspaces
             .get(id)
             .map(|workspace| workspace.name.clone())
@@ -5678,7 +5550,7 @@ impl DeckApp {
     }
 
     fn begin_rename_group(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.workspaces.group(id).map(|group| group.name.clone()) else {
+        let Some(name) = self.host.workspaces.group(id).map(|group| group.name.clone()) else {
             return;
         };
         self.open_prompt(
@@ -5692,7 +5564,7 @@ impl DeckApp {
     }
 
     fn dissolve_group(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.workspaces.dissolve_group(id) {
+        if !self.host.workspaces.dissolve_group(id) {
             return;
         }
         self.save_workspaces();
@@ -5701,7 +5573,7 @@ impl DeckApp {
     }
 
     fn move_workspace_to_group(&mut self, id: &str, group_id: &str, cx: &mut Context<Self>) {
-        if !self.workspaces.move_workspace_into_group(id, group_id) {
+        if !self.host.workspaces.move_workspace_into_group(id, group_id) {
             return;
         }
         self.save_workspaces();
@@ -5710,7 +5582,7 @@ impl DeckApp {
     }
 
     fn move_workspace_out_of_group(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.workspaces.move_workspace_to_top_level(id) {
+        if !self.host.workspaces.move_workspace_to_top_level(id) {
             return;
         }
         self.save_workspaces();
@@ -5733,7 +5605,7 @@ impl DeckApp {
     }
 
     fn request_remove_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self
+        let Some(name) = self.host
             .workspaces
             .get(id)
             .map(|workspace| workspace.name.clone())
@@ -5742,7 +5614,7 @@ impl DeckApp {
         };
         // A background workspace keeps its live buffers in `spaces`, so the
         // guard covers every open editor, not only the visible tab.
-        if self
+        if self.host
             .spaces
             .get(id)
             .is_some_and(|space| space.panes.values().any(|pane| pane.is_dirty(cx)))
@@ -5801,10 +5673,10 @@ impl DeckApp {
 
     /// Detach the workspace while preserving its server layout and sessions.
     fn close_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspaces.get(id).is_none() {
+        if self.host.workspaces.get(id).is_none() {
             return;
         }
-        if self
+        if self.host
             .spaces
             .get(id)
             .is_some_and(|space| space.panes.values().any(|pane| pane.is_dirty(cx)))
@@ -5816,13 +5688,13 @@ impl DeckApp {
             return;
         }
         let now = unix_now_secs();
-        let was_active = self.active_ws == id;
+        let was_active = self.host.active_ws == id;
         if was_active {
             // The workspace was in use until the moment it was closed.
-            self.workspaces.mark_opened(id, now);
+            self.host.workspaces.mark_opened(id, now);
         }
         self.persist_layouts(cx);
-        if let Some(space) = self.spaces.remove(id) {
+        if let Some(space) = self.host.spaces.remove(id) {
             let terminals: Vec<Entity<TerminalPane>> = space
                 .panes
                 .values()
@@ -5833,7 +5705,7 @@ impl DeckApp {
                 terminal.update(cx, |pane, cx| pane.kill(cx));
             }
         }
-        if let Some(tree) = self.tree.as_mut() {
+        if let Some(tree) = self.host.tree.as_mut() {
             tree.detach(id);
         }
         if let Some(host) = self.active_host_id() {
@@ -5842,19 +5714,19 @@ impl DeckApp {
         if was_active {
             self.cancel_search();
             self.stop_file_updates();
-            self.active_ws.clear();
+            self.host.active_ws.clear();
         }
-        self.workspaces.set_closed(id, true);
+        self.host.workspaces.set_closed(id, true);
         self.save_workspaces();
         if was_active {
-            let next = self
+            let next = self.host
                 .workspaces
                 .workspaces()
                 .iter()
                 .find(|workspace| {
                     workspace.id != id
                         && !workspace.is_closed()
-                        && !self.hidden_workspaces.contains(&workspace.id)
+                        && !self.host.hidden_workspaces.contains(&workspace.id)
                 })
                 .map(|workspace| workspace.id.clone());
             if let Some(next) = next {
@@ -5870,17 +5742,17 @@ impl DeckApp {
 
     fn remove_workspace_now(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
-        let was_active = self.active_ws == id;
-        if self.workspaces.remove(id).is_none() {
+        let was_active = self.host.active_ws == id;
+        if self.host.workspaces.remove(id).is_none() {
             return;
         }
         if was_active {
             self.cancel_search();
             self.stop_file_updates();
-            self.active_ws.clear();
+            self.host.active_ws.clear();
         }
         let mut deferred_ids = Vec::new();
-        if let Some(space) = self.spaces.remove(id) {
+        if let Some(space) = self.host.spaces.remove(id) {
             for record in space.deferred_remote_terminals.values() {
                 if let Some(identity) = record.server_session.as_ref() {
                     deferred_ids.push(identity.session_id.clone());
@@ -5906,22 +5778,22 @@ impl DeckApp {
                 });
             }
         }
-        self.server_sessions.remove_workspace(id);
-        if let Some(tree) = self.tree.as_mut() {
+        self.host.server_sessions.remove_workspace(id);
+        if let Some(tree) = self.host.tree.as_mut() {
             tree.delete(id);
         }
         self.close_server_sessions_by_id(deferred_ids);
         self.drop_workspace_pane_docks(&host_id, id);
-        self.layouts.workspaces.remove(id);
-        self.removed_layouts.push(id.to_string());
+        self.host.layouts.workspaces.remove(id);
+        self.host.removed_layouts.push(id.to_string());
         self.save_workspaces();
         if was_active {
-            let next = self
+            let next = self.host
                 .workspaces
                 .workspaces()
                 .iter()
                 .find(|workspace| {
-                    !workspace.is_closed() && !self.hidden_workspaces.contains(&workspace.id)
+                    !workspace.is_closed() && !self.host.hidden_workspaces.contains(&workspace.id)
                 })
                 .map(|workspace| workspace.id.clone());
             if let Some(next) = next {
@@ -5937,10 +5809,10 @@ impl DeckApp {
     /// that belonged to it before its state leaves this app context.
     fn detach_space_for_handover(&mut self, id: &str) -> Option<Space> {
         let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
-        if self.active_ws == id {
+        if self.host.active_ws == id {
             self.cancel_search();
         }
-        let space = self.spaces.remove(id)?;
+        let space = self.host.spaces.remove(id)?;
         // The destination window builds its own Dock panels. Keeping this
         // window's cached Dock would pin the transferred pane entities.
         self.drop_workspace_pane_docks(&host_id, id);
@@ -5954,11 +5826,11 @@ impl DeckApp {
         if self.is_remote() && !self.remote_connected() {
             return;
         }
-        let visible = self
+        let visible = self.host
             .workspaces
             .workspaces()
             .iter()
-            .filter(|workspace| !workspace.is_closed() && !self.hidden_workspaces.contains(&workspace.id))
+            .filter(|workspace| !workspace.is_closed() && !self.host.hidden_workspaces.contains(&workspace.id))
             .count();
         if visible <= 1 {
             window.push_notification(Notification::error(tr("至少保留一个工作区")), cx);
@@ -5970,9 +5842,9 @@ impl DeckApp {
         let Some(space) = self.detach_space_for_handover(id) else {
             return;
         };
-        let mut handed = self.workspaces.clone();
+        let mut handed = self.host.workspaces.clone();
         if !handed.activate(id) {
-            self.spaces.insert(id.to_string(), space);
+            self.host.spaces.insert(id.to_string(), space);
             return;
         }
         // One shared workspace file: the old window only hides the row and
@@ -5984,12 +5856,12 @@ impl DeckApp {
             .filter(|workspace| workspace.id != id)
             .map(|workspace| workspace.id.clone())
             .collect();
-        let layouts = self.layouts.clone();
-        let remote = self.remote.clone();
-        let workspaces_path = self.workspaces_path.clone();
-        let layouts_path = self.layouts_path.clone();
+        let layouts = self.host.layouts.clone();
+        let remote = self.host.remote.clone();
+        let workspaces_path = self.host.workspaces_path.clone();
+        let layouts_path = self.host.layouts_path.clone();
         let space_id = id.to_string();
-        let registry = self.server_sessions.clone();
+        let registry = self.host.server_sessions.clone();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -6034,13 +5906,13 @@ impl DeckApp {
             Ok((handle, _)) => {
                 let _ = this.update_in(cx, |this, window, cx| {
                     let _ = handle.update(cx, |_, window, _| window.activate_window());
-                    this.hidden_workspaces.insert(workspace_id.clone());
-                    if this.active_ws == workspace_id {
-                        let next = this
+                    this.host.hidden_workspaces.insert(workspace_id.clone());
+                    if this.host.active_ws == workspace_id {
+                        let next = this.host
                             .workspaces
                             .workspaces()
                             .iter()
-                            .find(|workspace| !this.hidden_workspaces.contains(&workspace.id))
+                            .find(|workspace| !this.host.hidden_workspaces.contains(&workspace.id))
                             .map(|workspace| workspace.id.clone());
                         if let Some(next) = next {
                             this.activate_workspace(&next, window, cx);
@@ -6054,7 +5926,7 @@ impl DeckApp {
             Err(_error) => {
                 let _ = this.update_in(cx, |this, window, cx| {
                     if let Some(space) = slot.borrow_mut().take() {
-                        this.spaces.insert(workspace_id, space);
+                        this.host.spaces.insert(workspace_id, space);
                     }
                     window.push_notification(
                         Notification::error(tr("无法打开新窗口，工作区保留在当前窗口")),
@@ -6122,7 +5994,7 @@ impl DeckApp {
             .as_millis();
         loop {
             let id = format!("{prefix}{now:x}_{serial:x}");
-            let occupied = self.spaces.values().any(|space| {
+            let occupied = self.host.spaces.values().any(|space| {
                 space.layout.tabs.iter().any(|tab| {
                     tab.id == id
                         || tab.contains(&id)
@@ -6342,7 +6214,7 @@ impl DeckApp {
                         if let (Some(host_id), Some(tab_id)) = (this.active_host_id(), tab_id) {
                             this.request_deferred_activation(
                                 host_id,
-                                this.active_ws.clone(),
+                                this.host.active_ws.clone(),
                                 &tab_id,
                                 pane_id,
                                 window,
@@ -6357,7 +6229,7 @@ impl DeckApp {
                     window,
                     cx,
                     |this, pane_id, window, cx| {
-                        let workspace_id = this.active_ws.clone();
+                        let workspace_id = this.host.active_ws.clone();
                         let Some(root) = this
                             .current_space()
                             .filter(|space| space.layout.pane_tab(pane_id).is_some())
@@ -6365,7 +6237,7 @@ impl DeckApp {
                         else {
                             return;
                         };
-                        if let Some(space) = this.spaces.get_mut(&workspace_id) {
+                        if let Some(space) = this.host.spaces.get_mut(&workspace_id) {
                             space.backend_connecting = false;
                             space.remote_backend_error = None;
                         }
@@ -6497,8 +6369,8 @@ impl DeckApp {
             .iter()
             .flat_map(|tab| tab.leaves().into_iter().map(str::to_string))
             .collect();
-        let remote = self.remote.as_ref().map(|remote| {
-            remote_pane_context_from(space, remote, &self.server_sessions, workspace_id)
+        let remote = self.host.remote.as_ref().map(|remote| {
+            remote_pane_context_from(space, remote, &self.host.server_sessions, workspace_id)
         });
         for pane_id in leaf_ids {
             let record = stored
@@ -6573,11 +6445,11 @@ impl DeckApp {
     fn persist_layouts(&mut self, cx: &App) {
         // A window that just handed its host to another window has no paths
         // until the next host is installed.
-        if self.layouts_path.as_os_str().is_empty() {
+        if self.host.layouts_path.as_os_str().is_empty() {
             return;
         }
         let mut workspaces = std::collections::BTreeMap::new();
-        for (id, space) in &self.spaces {
+        for (id, space) in &self.host.spaces {
             let layout = persisted_layout_without_preview_tabs(&space.layout, |tab_id| {
                 space.is_preview_tab(tab_id)
             });
@@ -6646,32 +6518,32 @@ impl DeckApp {
             }
             workspaces.insert(id.clone(), WorkspaceLayout { layout, panes });
         }
-        if let Some(tree) = self.tree.as_mut() {
+        if let Some(tree) = self.host.tree.as_mut() {
             for (id, layout) in &workspaces {
                 tree.save(id, layout);
             }
         }
-        self.layouts.update_open_workspaces(workspaces.clone());
-        self.layouts.sidebar.width = self.sidebar_width;
-        self.layouts.tool.width = self.tool_width;
-        self.layouts.tool.visible = self.tool_visible;
+        self.host.layouts.update_open_workspaces(workspaces.clone());
+        self.host.layouts.sidebar.width = self.sidebar_width;
+        self.host.layouts.tool.width = self.tool_width;
+        self.host.layouts.tool.visible = self.tool_visible;
         if !self.is_remote() {
             let ui = LayoutStore {
-                sidebar: self.layouts.sidebar.clone(),
-                tool: self.layouts.tool.clone(),
+                sidebar: self.host.layouts.sidebar.clone(),
+                tool: self.host.layouts.tool.clone(),
                 ..Default::default()
             };
-            if let Err(error) = ui.save(&self.layouts_path) {
+            if let Err(error) = ui.save(&self.host.layouts_path) {
                 log::warn!("saving local dock preferences: {error}");
             }
-            self.removed_layouts.clear();
+            self.host.removed_layouts.clear();
             return;
         }
-        match self
+        match self.host
             .layouts
-            .save_merged(&self.layouts_path, &workspaces, &self.removed_layouts)
+            .save_merged(&self.host.layouts_path, &workspaces, &self.host.removed_layouts)
         {
-            Ok(()) => self.removed_layouts.clear(),
+            Ok(()) => self.host.removed_layouts.clear(),
             Err(error) => log::warn!("1.0 layouts: save failed: {error}"),
         }
     }
@@ -6711,9 +6583,9 @@ impl DeckApp {
         else {
             return;
         };
-        let remote = self.remote.clone();
-        let registry = self.server_sessions.clone();
-        let workspace_id = self.active_ws.clone();
+        let remote = self.host.remote.clone();
+        let registry = self.host.server_sessions.clone();
+        let workspace_id = self.host.active_ws.clone();
         let pane = self.fresh_id('p');
         let split = self.fresh_id('s');
         let Some(space) = self.current_space_mut() else {
@@ -6806,7 +6678,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         self.clear_pane_dock_zoom(workspace_id, tab_id, pane_id, window, cx);
-        if self.active_ws != workspace_id {
+        if self.host.active_ws != workspace_id {
             self.activate_workspace(workspace_id, window, cx);
         }
         self.activate_pane(tab_id, pane_id, window, cx);
@@ -6820,9 +6692,9 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let host_id = self.active_host_id();
-        let workspace_id = self.active_ws.clone();
+        let workspace_id = self.host.active_ws.clone();
         self.restore_deferred_remote_terminal(pane_id, window, cx);
-        let still_deferred = self
+        let still_deferred = self.host
             .spaces
             .get(&workspace_id)
             .is_some_and(|space| space.deferred_remote_terminals.contains_key(pane_id));
@@ -6853,7 +6725,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(remote) = self
+        let Some(remote) = self.host
             .remote
             .as_ref()
             .filter(|remote| remote.control.is_connected_now())
@@ -6863,9 +6735,9 @@ impl DeckApp {
             // reconnect can still activate it; never bind it to a dead pool.
             return false;
         };
-        let registry = self.server_sessions.clone();
-        let workspace_id = self.active_ws.clone();
-        let Some(space) = self.spaces.get_mut(&workspace_id) else {
+        let registry = self.host.server_sessions.clone();
+        let workspace_id = self.host.active_ws.clone();
+        let Some(space) = self.host.spaces.get_mut(&workspace_id) else {
             return false;
         };
         if space.panes.contains_key(pane_id) {
@@ -6917,7 +6789,7 @@ impl DeckApp {
             );
             return;
         }
-        let Some(root) = self
+        let Some(root) = self.host
             .workspaces
             .get(&drag.ws)
             .map(|workspace| workspace.root_display())
@@ -7058,7 +6930,7 @@ impl DeckApp {
     }
 
     fn autosave_all_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let editors: Vec<Entity<EditorPane>> = self
+        let editors: Vec<Entity<EditorPane>> = self.host
             .spaces
             .values()
             .flat_map(|space| space.panes.values())
@@ -7105,7 +6977,7 @@ impl DeckApp {
         guard_is_current(
             self.tool_visible,
             self.host_generation,
-            &self.active_ws,
+            &self.host.active_ws,
             self.server_events_generation,
             guard,
         )
@@ -7121,7 +6993,7 @@ impl DeckApp {
         };
         self.server_events_generation = self.server_events_generation.wrapping_add(1);
         let guard = ServerEventGuard {
-            workspace_id: self.active_ws.clone(),
+            workspace_id: self.host.active_ws.clone(),
             host_generation: self.host_generation,
             task_generation: self.server_events_generation,
         };
@@ -7378,7 +7250,7 @@ impl DeckApp {
         };
         let changed = dirs;
 
-        let ws_id = self.active_ws.clone();
+        let ws_id = self.host.active_ws.clone();
         let host_generation = self.host_generation;
         self.files_generation = self.files_generation.wrapping_add(1);
         let files_generation = self.files_generation;
@@ -7396,12 +7268,12 @@ impl DeckApp {
             let _ = this.update_in(cx, |this, _window, cx| {
                 if this.host_generation != host_generation
                     || !this.tool_visible
-                    || this.active_ws != ws_id
+                    || this.host.active_ws != ws_id
                     || this.files_generation != files_generation
                 {
                     return;
                 }
-                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                let Some(space) = this.host.spaces.get_mut(&ws_id) else {
                     return;
                 };
                 if loaded.is_empty() && missing.is_empty() {
@@ -7429,13 +7301,13 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_ws != ws_id {
+        if self.host.active_ws != ws_id {
             return;
         }
         prefs::update(cx, |prefs| {
             prefs.show_hidden_files = !prefs.show_hidden_files;
         });
-        for space in self.spaces.values_mut() {
+        for space in self.host.spaces.values_mut() {
             space.files.children.clear();
             space.files.dirs.clear();
             space.files.rebuild(cx);
@@ -7466,12 +7338,12 @@ impl DeckApp {
             // A failed Server handshake leaves the workspace without a backend;
             // Refresh retries it instead of leaving FILES empty forever.
             if let Some(root) = self.current_space().map(Space::root_display) {
-                let ws_id = self.active_ws.clone();
+                let ws_id = self.host.active_ws.clone();
                 self.connect_server_backend(ws_id, root, window, cx);
             }
             return;
         };
-        let ws_id = self.active_ws.clone();
+        let ws_id = self.host.active_ws.clone();
         let host_generation = self.host_generation;
         self.files_generation = self.files_generation.wrapping_add(1);
         let files_generation = self.files_generation;
@@ -7490,12 +7362,12 @@ impl DeckApp {
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.host_generation != host_generation
                     || !this.tool_visible
-                    || this.active_ws != ws_id
+                    || this.host.active_ws != ws_id
                     || this.files_generation != files_generation
                 {
                     return;
                 }
-                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                let Some(space) = this.host.spaces.get_mut(&ws_id) else {
                     return;
                 };
                 match root {
@@ -7534,7 +7406,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(backend) = self.spaces.get(&ws_id).and_then(Space::backend).cloned() else {
+        let Some(backend) = self.host.spaces.get(&ws_id).and_then(Space::backend).cloned() else {
             return;
         };
         let host_generation = self.host_generation;
@@ -7547,7 +7419,7 @@ impl DeckApp {
                 }
                 match result {
                     Ok(listing) => {
-                        if let Some(space) = this.spaces.get_mut(&ws_id) {
+                        if let Some(space) = this.host.spaces.get_mut(&ws_id) {
                             space.files.insert_children(&path, listing.entries);
                             space.files.rebuild(cx);
                         }
@@ -7570,7 +7442,7 @@ impl DeckApp {
     }
 
     fn load_dir(&mut self, ws_id: &str, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let loaded = self
+        let loaded = self.host
             .spaces
             .get(ws_id)
             .is_some_and(|space| space.files.children.contains_key(path));
@@ -7599,12 +7471,12 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(space) = self.spaces.get_mut(ws_id) else {
+        let Some(space) = self.host.spaces.get_mut(ws_id) else {
             return;
         };
         space.preview_open_generation = space.preview_open_generation.wrapping_add(1);
         let preview_generation = space.preview_open_generation;
-        let existing = self.spaces.get(ws_id).and_then(|space| {
+        let existing = self.host.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
                 if pane.diff().is_some() && !pane.is_dirty(cx) {
                     return None;
@@ -7615,15 +7487,15 @@ impl DeckApp {
             })
         });
         if let Some((pane_id, editor)) = existing {
-            let tab_id = self
+            let tab_id = self.host
                 .spaces
                 .get(ws_id)
                 .and_then(|space| space.layout.pane_tab(&pane_id))
                 .map(|tab| tab.id.clone());
             if let Some(tab_id) = tab_id {
-                if self.active_ws == ws_id {
+                if self.host.active_ws == ws_id {
                     self.activate_pane(&tab_id, &pane_id, window, cx);
-                } else if let Some(space) = self.spaces.get_mut(ws_id) {
+                } else if let Some(space) = self.host.spaces.get_mut(ws_id) {
                     space.layout.activate_tab(&tab_id);
                     space.layout.set_active_pane(&tab_id, &pane_id);
                     self.persist_layouts(cx);
@@ -7639,7 +7511,7 @@ impl DeckApp {
             return;
         }
 
-        let Some(backend) = self.spaces.get(ws_id).and_then(Space::backend).cloned() else {
+        let Some(backend) = self.host.spaces.get(ws_id).and_then(Space::backend).cloned() else {
             window.push_notification(
                 Notification::info(tr("工作区正在连接远程文件系统，请稍候…")),
                 cx,
@@ -7658,7 +7530,7 @@ impl DeckApp {
                 if this.host_generation != host_generation {
                     return;
                 }
-                if this
+                if this.host
                     .spaces
                     .get(&ws_id)
                     .is_none_or(|space| space.preview_open_generation != preview_generation)
@@ -7679,7 +7551,7 @@ impl DeckApp {
                         });
                         let title = editor.read(cx).title().to_string();
                         let pane_id = this.fresh_id('p');
-                        let Some(space) = this.spaces.get_mut(&ws_id) else {
+                        let Some(space) = this.host.spaces.get_mut(&ws_id) else {
                             return;
                         };
                         Self::install_editor(space, pane_id.clone(), editor, window, cx);
@@ -7690,12 +7562,12 @@ impl DeckApp {
                             PaneKindTag::Editor,
                             cx,
                         ) {
-                            if let Some(space) = this.spaces.get_mut(&ws_id) {
+                            if let Some(space) = this.host.spaces.get_mut(&ws_id) {
                                 space.panes.remove(&pane_id);
                             }
                             return;
                         }
-                        if this.active_ws == ws_id {
+                        if this.host.active_ws == ws_id {
                             this.focus_active_tab(window, cx);
                         }
                         this.persist_layouts(cx);
@@ -7726,7 +7598,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let path_label = absolute.to_string();
-        let existing = self.spaces.get(ws_id).and_then(|space| {
+        let existing = self.host.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
                 let editor = pane.editor(cx)?;
                 let is_match = {
@@ -7737,15 +7609,15 @@ impl DeckApp {
             })
         });
         if let Some((pane_id, editor)) = existing {
-            if let Some(tab_id) = self
+            if let Some(tab_id) = self.host
                 .spaces
                 .get(ws_id)
                 .and_then(|space| space.layout.pane_tab(&pane_id))
                 .map(|tab| tab.id.clone())
             {
-                if self.active_ws == ws_id {
+                if self.host.active_ws == ws_id {
                     self.activate_pane(&tab_id, &pane_id, window, cx);
-                } else if let Some(space) = self.spaces.get_mut(ws_id) {
+                } else if let Some(space) = self.host.spaces.get_mut(ws_id) {
                     space.layout.activate_tab(&tab_id);
                     space.layout.set_active_pane(&tab_id, &pane_id);
                     self.persist_layouts(cx);
@@ -7755,7 +7627,7 @@ impl DeckApp {
             return;
         }
 
-        let backend = self.spaces.get(ws_id).and_then(Space::backend);
+        let backend = self.host.spaces.get(ws_id).and_then(Space::backend);
         let control = backend.map(ServerFs::client);
         let Some(control) = control else {
             window.push_notification(Notification::info(tr("请先连接工作区")), cx);
@@ -7788,7 +7660,7 @@ impl DeckApp {
                 if this.host_generation != host_generation {
                     return;
                 }
-                if !this.spaces.contains_key(&ws_id) {
+                if !this.host.spaces.contains_key(&ws_id) {
                     return;
                 }
                 match result {
@@ -7801,7 +7673,7 @@ impl DeckApp {
                         });
                         let title = editor.read(cx).title().to_string();
                         let pane_id = this.fresh_id('p');
-                        let Some(space) = this.spaces.get_mut(&ws_id) else {
+                        let Some(space) = this.host.spaces.get_mut(&ws_id) else {
                             return;
                         };
                         Self::install_editor(space, pane_id.clone(), editor, window, cx);
@@ -7812,12 +7684,12 @@ impl DeckApp {
                             PaneKindTag::Editor,
                             cx,
                         ) {
-                            if let Some(space) = this.spaces.get_mut(&ws_id) {
+                            if let Some(space) = this.host.spaces.get_mut(&ws_id) {
                                 space.panes.remove(&pane_id);
                             }
                             return;
                         }
-                        if this.active_ws == ws_id {
+                        if this.host.active_ws == ws_id {
                             this.focus_active_tab(window, cx);
                         }
                         this.persist_layouts(cx);
@@ -7853,7 +7725,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let activation = {
-            let Some(space) = self.spaces.get_mut(ws_id) else {
+            let Some(space) = self.host.spaces.get_mut(ws_id) else {
                 return;
             };
             space
@@ -7887,7 +7759,7 @@ impl DeckApp {
             return;
         }
         let changed = {
-            let Some(space) = self.spaces.get_mut(ws_id) else {
+            let Some(space) = self.host.spaces.get_mut(ws_id) else {
                 return;
             };
             if space.files.selection.paths.contains(path) {
@@ -7911,7 +7783,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let had_selection = {
-            let Some(space) = self.spaces.get_mut(ws_id) else {
+            let Some(space) = self.host.spaces.get_mut(ws_id) else {
                 return;
             };
             let had_selection = !space.files.selection.paths.is_empty();
@@ -7926,7 +7798,7 @@ impl DeckApp {
     }
 
     fn focus_file_tree(&mut self, ws_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(space) = self.spaces.get(ws_id) {
+        if let Some(space) = self.host.spaces.get(ws_id) {
             space.files.focus_handle.focus(window, cx);
         }
     }
@@ -7939,7 +7811,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let expanded = {
-            let Some(space) = self.spaces.get_mut(ws_id) else {
+            let Some(space) = self.host.spaces.get_mut(ws_id) else {
                 return;
             };
             let Some(expanded) = space.files.toggle_directory(path) else {
@@ -7956,7 +7828,7 @@ impl DeckApp {
 
     /// Enter on the active FILES row: files open, directories toggle.
     fn activate_selected_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ws_id = self.active_ws.clone();
+        let ws_id = self.host.active_ws.clone();
         let Some((path, is_dir)) = self.current_space().and_then(|space| {
             let path = space.files.active_path()?.to_string();
             let is_dir = space.files.dirs.contains(path.as_str());
@@ -7973,8 +7845,8 @@ impl DeckApp {
     }
 
     fn move_file_selection(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let ws_id = self.active_ws.clone();
-        let Some(space) = self.spaces.get_mut(&ws_id) else {
+        let ws_id = self.host.active_ws.clone();
+        let Some(space) = self.host.spaces.get_mut(&ws_id) else {
             return;
         };
         let len = space.files.rows.len();
@@ -8000,7 +7872,7 @@ impl DeckApp {
     }
 
     fn expand_file_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ws_id = self.active_ws.clone();
+        let ws_id = self.host.active_ws.clone();
         let Some((path, expanded)) = self.current_space().and_then(|space| {
             let path = space.files.active_path()?.to_string();
             if !space.files.dirs.contains(path.as_str()) {
@@ -8018,7 +7890,7 @@ impl DeckApp {
     }
 
     fn collapse_file_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ws_id = self.active_ws.clone();
+        let ws_id = self.host.active_ws.clone();
         let Some((path, is_dir, expanded)) = self.current_space().and_then(|space| {
             let path = space.files.active_path()?.to_string();
             let is_dir = space.files.dirs.contains(path.as_str());
@@ -8033,7 +7905,7 @@ impl DeckApp {
             return;
         }
         let parent = parent_of(&path).to_string();
-        let Some(space) = self.spaces.get_mut(&ws_id) else {
+        let Some(space) = self.host.spaces.get_mut(&ws_id) else {
             return;
         };
         if let Some(ix) = space.files.row_index(&parent) {
@@ -8046,8 +7918,8 @@ impl DeckApp {
     }
 
     fn select_all_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ws_id = self.active_ws.clone();
-        let Some(space) = self.spaces.get_mut(&ws_id) else {
+        let ws_id = self.host.active_ws.clone();
+        let Some(space) = self.host.spaces.get_mut(&ws_id) else {
             return;
         };
         let rows = space.files.rows.clone();
@@ -8069,10 +7941,10 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.spaces.contains_key(ws_id) {
+        if !self.host.spaces.contains_key(ws_id) {
             return;
         }
-        let existing = self.spaces.get(ws_id).and_then(|space| {
+        let existing = self.host.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
                 pane.diff()
                     .filter(|diff| {
@@ -8086,15 +7958,15 @@ impl DeckApp {
             })
         });
         if let Some((pane_id, diff)) = existing {
-            let tab_id = self
+            let tab_id = self.host
                 .spaces
                 .get(ws_id)
                 .and_then(|space| space.layout.pane_tab(&pane_id))
                 .map(|tab| tab.id.clone());
             if let Some(tab_id) = tab_id {
-                if self.active_ws == ws_id {
+                if self.host.active_ws == ws_id {
                     self.activate_pane(&tab_id, &pane_id, window, cx);
-                } else if let Some(space) = self.spaces.get_mut(ws_id) {
+                } else if let Some(space) = self.host.spaces.get_mut(ws_id) {
                     space.layout.activate_tab(&tab_id);
                     space.layout.set_active_pane(&tab_id, &pane_id);
                     self.persist_layouts(cx);
@@ -8104,7 +7976,7 @@ impl DeckApp {
             return;
         }
 
-        let Some(space) = self.spaces.get(ws_id) else {
+        let Some(space) = self.host.spaces.get(ws_id) else {
             return;
         };
         let Some(backend) = space.backend.clone() else {
@@ -8126,17 +7998,17 @@ impl DeckApp {
         });
         let title = diff.read(cx).title().to_string();
         let pane_id = self.fresh_id('p');
-        let Some(space) = self.spaces.get_mut(ws_id) else {
+        let Some(space) = self.host.spaces.get_mut(ws_id) else {
             return;
         };
         Self::install_diff(space, pane_id.clone(), diff, window, cx);
         if !self.place_file_tab(&ws_id, title, pane_id.clone(), PaneKindTag::Diff, cx) {
-            if let Some(space) = self.spaces.get_mut(ws_id) {
+            if let Some(space) = self.host.spaces.get_mut(ws_id) {
                 space.panes.remove(&pane_id);
             }
             return;
         }
-        if self.active_ws == ws_id {
+        if self.host.active_ws == ws_id {
             self.focus_active_tab(window, cx);
         }
         self.persist_layouts(cx);
@@ -8152,10 +8024,10 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.spaces.contains_key(ws_id) {
+        if !self.host.spaces.contains_key(ws_id) {
             return;
         }
-        let existing = self.spaces.get(ws_id).and_then(|space| {
+        let existing = self.host.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
                 pane.diff()
                     .filter(|diff| diff.read(cx).commit_hash() == Some(revision))
@@ -8163,15 +8035,15 @@ impl DeckApp {
             })
         });
         if let Some((pane_id, diff)) = existing {
-            let tab_id = self
+            let tab_id = self.host
                 .spaces
                 .get(ws_id)
                 .and_then(|space| space.layout.pane_tab(&pane_id))
                 .map(|tab| tab.id.clone());
             if let Some(tab_id) = tab_id {
-                if self.active_ws == ws_id {
+                if self.host.active_ws == ws_id {
                     self.activate_pane(&tab_id, &pane_id, window, cx);
-                } else if let Some(space) = self.spaces.get_mut(ws_id) {
+                } else if let Some(space) = self.host.spaces.get_mut(ws_id) {
                     space.layout.activate_tab(&tab_id);
                     space.layout.set_active_pane(&tab_id, &pane_id);
                     self.persist_layouts(cx);
@@ -8181,7 +8053,7 @@ impl DeckApp {
             return;
         }
 
-        let Some(space) = self.spaces.get(ws_id) else {
+        let Some(space) = self.host.spaces.get(ws_id) else {
             return;
         };
         let Some(backend) = space.backend.clone() else {
@@ -8194,17 +8066,17 @@ impl DeckApp {
         let diff = cx.new(|cx| DiffPane::new_commit(backend, revision.to_string(), window, cx));
         let title = diff.read(cx).title().to_string();
         let pane_id = self.fresh_id('p');
-        let Some(space) = self.spaces.get_mut(ws_id) else {
+        let Some(space) = self.host.spaces.get_mut(ws_id) else {
             return;
         };
         Self::install_diff(space, pane_id.clone(), diff, window, cx);
         if !self.place_file_tab(&ws_id, title, pane_id.clone(), PaneKindTag::Diff, cx) {
-            if let Some(space) = self.spaces.get_mut(ws_id) {
+            if let Some(space) = self.host.spaces.get_mut(ws_id) {
                 space.panes.remove(&pane_id);
             }
             return;
         }
-        if self.active_ws == ws_id {
+        if self.host.active_ws == ws_id {
             self.focus_active_tab(window, cx);
         }
         self.persist_layouts(cx);
@@ -8222,10 +8094,10 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.spaces.contains_key(ws_id) {
+        if !self.host.spaces.contains_key(ws_id) {
             return;
         }
-        let existing = self.spaces.get(ws_id).and_then(|space| {
+        let existing = self.host.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
                 pane.diff()
                     .filter(|diff| diff.read(cx).comparison() == Some((left_path, right_path)))
@@ -8233,15 +8105,15 @@ impl DeckApp {
             })
         });
         if let Some((pane_id, diff)) = existing {
-            let tab_id = self
+            let tab_id = self.host
                 .spaces
                 .get(ws_id)
                 .and_then(|space| space.layout.pane_tab(&pane_id))
                 .map(|tab| tab.id.clone());
             if let Some(tab_id) = tab_id {
-                if self.active_ws == ws_id {
+                if self.host.active_ws == ws_id {
                     self.activate_pane(&tab_id, &pane_id, window, cx);
-                } else if let Some(space) = self.spaces.get_mut(ws_id) {
+                } else if let Some(space) = self.host.spaces.get_mut(ws_id) {
                     space.layout.activate_tab(&tab_id);
                     space.layout.set_active_pane(&tab_id, &pane_id);
                     self.persist_layouts(cx);
@@ -8251,7 +8123,7 @@ impl DeckApp {
             return;
         }
 
-        let Some(space) = self.spaces.get(ws_id) else {
+        let Some(space) = self.host.spaces.get(ws_id) else {
             return;
         };
         let Some(backend) = space.backend.clone() else {
@@ -8272,17 +8144,17 @@ impl DeckApp {
         });
         let title = diff.read(cx).title().to_string();
         let pane_id = self.fresh_id('p');
-        let Some(space) = self.spaces.get_mut(ws_id) else {
+        let Some(space) = self.host.spaces.get_mut(ws_id) else {
             return;
         };
         Self::install_diff(space, pane_id.clone(), diff, window, cx);
         if !self.place_file_tab(&ws_id, title, pane_id.clone(), PaneKindTag::Diff, cx) {
-            if let Some(space) = self.spaces.get_mut(ws_id) {
+            if let Some(space) = self.host.spaces.get_mut(ws_id) {
                 space.panes.remove(&pane_id);
             }
             return;
         }
-        if self.active_ws == ws_id {
+        if self.host.active_ws == ws_id {
             self.focus_active_tab(window, cx);
         }
         self.persist_layouts(cx);
@@ -8299,14 +8171,14 @@ impl DeckApp {
             cancel.cancel();
         }
         self.search_generation = self.search_generation.wrapping_add(1);
-        for space in self.spaces.values_mut() {
+        for space in self.host.spaces.values_mut() {
             space.search.searching = false;
         }
     }
 
     pub(crate) fn cancel_search_now(&mut self, cx: &mut Context<Self>) {
         self.cancel_search();
-        if let Some(space) = self.spaces.get_mut(&self.active_ws) {
+        if let Some(space) = self.host.spaces.get_mut(&self.host.active_ws) {
             space.search.cancel();
         }
         self.refresh_search_panel(cx);
@@ -8324,7 +8196,7 @@ impl DeckApp {
             && let Some(panel) = self.tool_panels.get(ToolKind::Search.index())
             && let Some((path, location)) = panel.read(cx).selected_search_target()
         {
-            self.open_file_at(&self.active_ws.clone(), &path, location, window, cx);
+            self.open_file_at(&self.host.active_ws.clone(), &path, location, window, cx);
         } else if self.search_cancel.is_none() {
             // Enter during the debounce starts immediately. It never restarts
             // an already dispatched remote request.
@@ -8373,7 +8245,7 @@ impl DeckApp {
         if !self.tool_visible || self.tool_tab != ToolKind::Search {
             return;
         }
-        let ws_id = self.active_ws.clone();
+        let ws_id = self.host.active_ws.clone();
         let Some(space) = self.current_space() else {
             return;
         };
@@ -8390,7 +8262,7 @@ impl DeckApp {
         let toggles = space.search_options;
         self.cancel_search();
         let generation = self.search_generation;
-        let Some(space) = self.spaces.get_mut(&ws_id) else {
+        let Some(space) = self.host.spaces.get_mut(&ws_id) else {
             return;
         };
         if query.is_empty() {
@@ -8426,7 +8298,7 @@ impl DeckApp {
                     .timer(Duration::from_millis(delay))
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.search_generation == generation && this.active_ws == ws_id {
+                    if this.search_generation == generation && this.host.active_ws == ws_id {
                         this.start_search(SearchTrigger::Immediate, cx);
                     }
                 });
@@ -8500,11 +8372,11 @@ impl DeckApp {
         elapsed: Duration,
         cx: &mut Context<Self>,
     ) {
-        if self.search_generation != generation || self.active_ws != ws_id {
+        if self.search_generation != generation || self.host.active_ws != ws_id {
             return;
         }
         self.search_cancel = None;
-        let Some(space) = self.spaces.get_mut(ws_id) else {
+        let Some(space) = self.host.spaces.get_mut(ws_id) else {
             return;
         };
         space.search.searching = false;
@@ -8534,8 +8406,8 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ws_id = self.active_ws.clone();
-        let Some(space) = self.spaces.get_mut(&ws_id) else {
+        let ws_id = self.host.active_ws.clone();
+        let Some(space) = self.host.spaces.get_mut(&ws_id) else {
             return;
         };
         if space.search_mode == mode {
@@ -8561,8 +8433,8 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ws_id = self.active_ws.clone();
-        let Some(space) = self.spaces.get_mut(&ws_id) else {
+        let ws_id = self.host.active_ws.clone();
+        let Some(space) = self.host.spaces.get_mut(&ws_id) else {
             return;
         };
         space.search_options.toggle(option);
@@ -8584,7 +8456,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(space) = self.spaces.get_mut(ws_id) {
+        if let Some(space) = self.host.spaces.get_mut(ws_id) {
             space.files.clear_children(dir);
         }
         self.load_children(ws_id.to_string(), dir.to_string(), window, cx);
@@ -8604,7 +8476,7 @@ impl DeckApp {
             window.push_notification(Notification::info(tr("当前没有可定位的工作区文件")), cx);
             return;
         };
-        let ws = self.active_ws.clone();
+        let ws = self.host.active_ws.clone();
         let Some(backend) = self.workspace_backend(&ws) else { return };
         let Some(space) = self.current_space() else { return };
         // Only fetch missing links in the path, especially on SSH.
@@ -8629,7 +8501,7 @@ impl DeckApp {
                 }
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.host_generation != generation || this.active_ws != ws
+                if this.host_generation != generation || this.host.active_ws != ws
                     || !this.tool_visible || this.tool_tab != ToolKind::Files
                     || this.current_file_path(cx).as_ref() != Some(&path)
                     || cx.global::<Prefs>().show_hidden_files != hidden
@@ -8671,7 +8543,7 @@ impl DeckApp {
         let Some(backend) = self.workspace_backend(ws_id) else {
             return;
         };
-        if let Some(space) = self.spaces.get_mut(ws_id) {
+        if let Some(space) = self.host.spaces.get_mut(ws_id) {
             space.files.clear_children(dir);
             space.files.expand_ancestors(file_path);
         }
@@ -8696,7 +8568,7 @@ impl DeckApp {
                 if this.host_generation != host_generation {
                     return;
                 }
-                if let Some(space) = this.spaces.get_mut(&ws_id) {
+                if let Some(space) = this.host.spaces.get_mut(&ws_id) {
                     for (directory, entries) in listings {
                         space.files.insert_children(&directory, entries);
                     }
@@ -8720,17 +8592,17 @@ impl DeckApp {
     }
 
     fn workspace_backend(&self, ws_id: &str) -> Option<Backend> {
-        self.spaces.get(ws_id).and_then(Space::backend).cloned()
+        self.host.spaces.get(ws_id).and_then(Space::backend).cloned()
     }
 
     fn workspace_is_remote(&self, ws_id: &str) -> bool {
-        self.spaces.get(ws_id).is_some_and(Space::is_remote)
+        self.host.spaces.get(ws_id).is_some_and(Space::is_remote)
     }
 
     /// Dirty editor buffers at or below `path`; a delete/rename guard uses
     /// this so an edit is never dropped silently.
     fn dirty_paths_under(&self, ws_id: &str, path: &str, cx: &App) -> Vec<String> {
-        self.spaces
+        self.host.spaces
             .get(ws_id)
             .map(|space| {
                 space
@@ -8748,7 +8620,7 @@ impl DeckApp {
     }
 
     fn push_undo(&mut self, ws_id: &str, undo: FileUndo) {
-        if let Some(space) = self.spaces.get_mut(ws_id) {
+        if let Some(space) = self.host.spaces.get_mut(ws_id) {
             space.undo.push(undo);
             if space.undo.len() > 20 {
                 space.undo.remove(0);
@@ -8767,12 +8639,12 @@ impl DeckApp {
         if paths.is_empty() {
             return;
         }
-        let ws_id = self.active_ws.clone();
+        let ws_id = self.host.active_ws.clone();
         self.set_file_clipboard(&ws_id, paths, cut, cx);
     }
 
     fn paste_selected_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ws_id = self.active_ws.clone();
+        let ws_id = self.host.active_ws.clone();
         let dir = self
             .current_space()
             .map(|space| {
@@ -8793,12 +8665,12 @@ impl DeckApp {
         if paths.is_empty() {
             return;
         }
-        let ws_id = self.active_ws.clone();
+        let ws_id = self.host.active_ws.clone();
         self.request_delete_paths(&ws_id, paths, window, cx);
     }
 
     pub(crate) fn open_file_location(&mut self, ws_id: &str, path: &str, is_dir: bool) {
-        let Some(space) = self.spaces.get(ws_id) else {
+        let Some(space) = self.host.spaces.get(ws_id) else {
             return;
         };
         if space.is_remote() {
@@ -8822,7 +8694,7 @@ impl DeckApp {
             return;
         }
         let remote = self.workspace_is_remote(ws_id);
-        self.file_clipboard = Some(FileClipboard {
+        self.host.file_clipboard = Some(FileClipboard {
             ws: ws_id.to_string(),
             paths,
             cut,
@@ -9051,7 +8923,7 @@ impl DeckApp {
                 let mut reloads = Vec::new();
                 let mut permanently_deleted = Vec::new();
                 for (path, outcome) in deleted {
-                    if let Some(space) = this.spaces.get_mut(&ws) {
+                    if let Some(space) = this.host.spaces.get_mut(&ws) {
                         space.files.forget_subtree(&path);
                     }
                     if matches!(outcome, DeleteOutcome::Recycled) {
@@ -9115,7 +8987,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(clipboard) = self.file_clipboard.clone() else {
+        let Some(clipboard) = self.host.file_clipboard.clone() else {
             window.push_notification(Notification::info(tr("剪贴板是空的")), cx);
             return;
         };
@@ -9133,7 +9005,7 @@ impl DeckApp {
             );
             return;
         }
-        if self.spaces.get(ws_id).is_some_and(|space| {
+        if self.host.spaces.get(ws_id).is_some_and(|space| {
             clipboard.paths.iter().any(|source| {
                 (source.is_empty() || space.files.dirs.contains(source)) && is_within(dir, source)
             })
@@ -9164,7 +9036,7 @@ impl DeckApp {
             );
             return;
         }
-        let moving_into_self = self.spaces.get(ws_id).is_some_and(|space| {
+        let moving_into_self = self.host.spaces.get(ws_id).is_some_and(|space| {
             drag.paths.iter().any(|source| {
                 (source.is_empty() || space.files.dirs.contains(source))
                     && is_within(target_dir, source)
@@ -9245,7 +9117,7 @@ impl DeckApp {
                 if this.host_generation != host_generation {
                     return;
                 }
-                if let Some(space) = this.spaces.get_mut(&ws) {
+                if let Some(space) = this.host.spaces.get_mut(&ws) {
                     for (from, to) in &moves {
                         space.files.rename_prefix(from, to);
                     }
@@ -9273,7 +9145,7 @@ impl DeckApp {
                     );
                 }
                 if cut {
-                    this.file_clipboard = None;
+                    this.host.file_clipboard = None;
                 }
                 reloads.sort();
                 reloads.dedup();
@@ -9299,7 +9171,7 @@ impl DeckApp {
     /// Point every editor whose path is inside `from` at `to` and update the
     /// tab titles that follow.
     fn retarget_editors(&mut self, ws_id: &str, from: &str, to: &str, cx: &mut Context<Self>) {
-        let Some(space) = self.spaces.get_mut(ws_id) else {
+        let Some(space) = self.host.spaces.get_mut(ws_id) else {
             return;
         };
         let editors: Vec<(String, Entity<EditorPane>)> = space
@@ -9330,7 +9202,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(undo) = self
+        let Some(undo) = self.host
             .spaces
             .get_mut(ws_id)
             .and_then(|space| space.undo.pop())
@@ -9348,7 +9220,7 @@ impl DeckApp {
         if let Some(target) = target {
             let dirty = self.dirty_paths_under(ws_id, &target, cx);
             if !dirty.is_empty() {
-                if let Some(space) = self.spaces.get_mut(ws_id) {
+                if let Some(space) = self.host.spaces.get_mut(ws_id) {
                     space.undo.push(undo);
                 }
                 window.push_notification(
@@ -9383,7 +9255,7 @@ impl DeckApp {
                     Ok(()) => {
                         match &kind {
                             FileUndoKind::Rename { from, to } => {
-                                if let Some(space) = this.spaces.get_mut(&ws) {
+                                if let Some(space) = this.host.spaces.get_mut(&ws) {
                                     space.files.rename_prefix(to, from);
                                 }
                                 this.retarget_editors(&ws, to, from, cx);
@@ -9393,13 +9265,13 @@ impl DeckApp {
                                 }
                             }
                             FileUndoKind::Copied { to } | FileUndoKind::Created { path: to } => {
-                                if let Some(space) = this.spaces.get_mut(&ws) {
+                                if let Some(space) = this.host.spaces.get_mut(&ws) {
                                     space.files.forget_subtree(to);
                                 }
                                 this.reload_dir(&ws, parent_of(to), window, cx);
                             }
                             FileUndoKind::Trashed { path } => {
-                                if let Some(space) = this.spaces.get_mut(&ws) {
+                                if let Some(space) = this.host.spaces.get_mut(&ws) {
                                     space.files.forget_subtree(path);
                                 }
                                 this.reload_dir(&ws, parent_of(path), window, cx);
@@ -9444,8 +9316,8 @@ impl DeckApp {
     }
 
     pub(crate) fn load_more_history(&mut self, cx: &mut Context<Self>) {
-        let ws_id = self.active_ws.clone();
-        let Some(space) = self.spaces.get_mut(&ws_id) else { return };
+        let ws_id = self.host.active_ws.clone();
+        let Some(space) = self.host.spaces.get_mut(&ws_id) else { return };
         let Some(backend) = space.backend().cloned() else { return };
         let git = &mut space.git;
         if !git.more_history || git.loading_history { return }
@@ -9457,7 +9329,7 @@ impl DeckApp {
         cx.spawn(async move |this, cx| {
             let result = log.resolve().await;
             let _ = this.update(cx, |this, cx| {
-                let Some(space) = this.spaces.get_mut(&ws_id) else { return };
+                let Some(space) = this.host.spaces.get_mut(&ws_id) else { return };
                 let git = &mut space.git;
                 if !git.loading_history || git.commits.len() != count { return }
                 git.loading_history = false;
@@ -9484,7 +9356,7 @@ impl DeckApp {
         let Some(backend) = self.current_space().and_then(Space::backend).cloned() else {
             return;
         };
-        let ws_id = self.active_ws.clone();
+        let ws_id = self.host.active_ws.clone();
         let host_generation = self.host_generation;
         self.git_generation = self.git_generation.wrapping_add(1);
         let generation = self.git_generation;
@@ -9496,12 +9368,12 @@ impl DeckApp {
             let _ = this.update(cx, |this, cx| {
                 if (require_visible && !this.tool_visible)
                     || this.host_generation != host_generation
-                    || this.active_ws != ws_id
+                    || this.host.active_ws != ws_id
                     || this.git_generation != generation
                 {
                     return;
                 }
-                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                let Some(space) = this.host.spaces.get_mut(&ws_id) else {
                     return;
                 };
                 let mut git = server_git_info(status, log);
@@ -9570,10 +9442,10 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_ws != ws {
+        if self.host.active_ws != ws {
             return;
         }
-        let Some(space) = self.spaces.get(ws) else {
+        let Some(space) = self.host.spaces.get(ws) else {
             return;
         };
         let paths = expand_git_section_paths(&space.git.files, &paths, staged);
@@ -9606,7 +9478,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_ws != ws || paths.is_empty() {
+        if self.host.active_ws != ws || paths.is_empty() {
             return;
         }
         if window.has_active_dialog(cx) {
@@ -9672,10 +9544,10 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_ws != ws {
+        if self.host.active_ws != ws {
             return;
         }
-        let Some(space) = self.spaces.get(ws) else {
+        let Some(space) = self.host.spaces.get(ws) else {
             return;
         };
         let requested: HashSet<&str> = paths.iter().map(String::as_str).collect();
@@ -9758,28 +9630,28 @@ impl DeckApp {
     pub(crate) fn commit_git(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
         let message = self.commit_message.read(cx).value().trim().to_string();
         if message.is_empty() {
-            if let Some(space) = self.spaces.get_mut(&self.active_ws) {
+            if let Some(space) = self.host.spaces.get_mut(&self.host.active_ws) {
                 space.git_message_error = Some(tr("提交信息为空").into());
             }
             self.refresh_tool_panels(cx);
             cx.notify();
             return;
         }
-        let ws = self.active_ws.clone();
-        if self
+        let ws = self.host.active_ws.clone();
+        if self.host
             .spaces
             .get(&ws)
             .is_some_and(|space| space.git_committing || space.git_operation.is_some())
         {
             return;
         }
-        if let Some(space) = self.spaces.get_mut(&ws) {
+        if let Some(space) = self.host.spaces.get_mut(&ws) {
             space.git_committing = true;
             space.git_message_error = None;
         }
         self.refresh_tool_panels(cx);
         cx.notify();
-        if let Some(backend) = self.spaces.get(&ws).and_then(Space::backend).cloned() {
+        if let Some(backend) = self.host.spaces.get(&ws).and_then(Space::backend).cloned() {
             self.commit_backend_git(backend, ws, message, push, window, cx);
         } else {
             let error = if self.is_remote() {
@@ -9802,7 +9674,7 @@ impl DeckApp {
             Ok(()) => {
                 self.commit_message
                     .update(cx, |state, cx| state.set_value("", window, cx));
-                if let Some(space) = self.spaces.get_mut(ws) {
+                if let Some(space) = self.host.spaces.get_mut(ws) {
                     space.git_committing = false;
                     space.git_message_error = None;
                 }
@@ -9816,7 +9688,7 @@ impl DeckApp {
                 );
             }
             Err(error) => {
-                if let Some(space) = self.spaces.get_mut(ws) {
+                if let Some(space) = self.host.spaces.get_mut(ws) {
                     space.git_committing = false;
                     space.git_message_error = Some(error.clone().into());
                 }
@@ -9880,7 +9752,7 @@ impl DeckApp {
 
     fn apply_prefs(&mut self, cx: &mut Context<Self>) {
         let retention = cx.global::<Prefs>().workspace_session_idle_days.max(1);
-        if let Some(tree) = self.tree.as_mut() {
+        if let Some(tree) = self.host.tree.as_mut() {
             tree.retention(retention);
         }
         let palette = terminal_palette(cx);
@@ -9888,7 +9760,7 @@ impl DeckApp {
         let preview_tabs = cx.global::<Prefs>().preview_tabs;
         let diff_mode = cx.global::<Prefs>().diff_mode;
         let mut unpinned_preview = false;
-        for space in self.spaces.values_mut() {
+        for space in self.host.spaces.values_mut() {
             if !preview_tabs {
                 unpinned_preview |= space.preview_file_tab_id.take().is_some();
                 unpinned_preview |= space.preview_diff_tab_id.take().is_some();
@@ -9932,7 +9804,7 @@ impl DeckApp {
         if self.local_host.is_some() && !self.is_remote() {
             return recent_workspaces_path(&prefs::workspaces_path());
         }
-        recent_workspaces_path(&self.workspaces_path)
+        recent_workspaces_path(&self.host.workspaces_path)
     }
 
     /// Record a workspace that was just opened or added. The store is re-read
@@ -9941,7 +9813,7 @@ impl DeckApp {
         let path = self.recent_workspaces_path();
         let mut store = load_recent_workspaces_for_scope(
             &path,
-            self.workspaces.workspaces(),
+            self.host.workspaces.workspaces(),
             self.is_remote(),
             self.active_host.as_ref(),
         );
@@ -10653,15 +10525,15 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let id = workspace.id.clone();
-        if self.active_ws == id {
+        if self.host.active_ws == id {
             self.remember_recent_workspace(&workspace);
         }
         // A workspace created from a group's row joins it only on its original host.
-        self.hidden_workspaces.remove(&id);
+        self.host.hidden_workspaces.remove(&id);
         if let Some((host, group)) = self.workspace_picker.as_mut().and_then(|p| p.group.take())
             && self.active_host_id().as_deref() == Some(&host)
         {
-            self.workspaces.move_workspace_into_group(&id, &group);
+            self.host.workspaces.move_workspace_into_group(&id, &group);
         }
         self.save_workspaces();
         self.close_overlays(window, cx);
@@ -10716,20 +10588,20 @@ impl DeckApp {
         }
 
         let existing = match remote_root.as_deref() {
-            Some(root) => self
+            Some(root) => self.host
                 .workspaces
                 .find_remote(root)
                 .map(|workspace| workspace.id.clone()),
-            None => self
+            None => self.host
                 .workspaces
                 .find_projected_local(&cwd)
                 .map(|workspace| workspace.id.clone()),
         };
-        match workspace_action(existing.clone(), self.workspaces.active_id()) {
+        match workspace_action(existing.clone(), self.host.workspaces.active_id()) {
             WorkspaceAction::Noop => {
                 if let Some(workspace) = existing
                     .as_deref()
-                    .and_then(|id| self.workspaces.get(id))
+                    .and_then(|id| self.host.workspaces.get(id))
                     .cloned()
                 {
                     self.remember_recent_workspace(&workspace);
@@ -10753,7 +10625,7 @@ impl DeckApp {
             motion: StatusMotion::Steady,
             diameter: STATUS_MARK_DIAMETER,
         };
-        let workspace_ids: HashSet<String> = self
+        let workspace_ids: HashSet<String> = self.host
             .workspaces
             .workspaces()
             .iter()
@@ -10767,7 +10639,7 @@ impl DeckApp {
                 .or_insert_with(|| cx.new(|cx| StatusMarkView::new(spec, false, cx)));
         }
 
-        let tab_ids: HashSet<String> = self
+        let tab_ids: HashSet<String> = self.host
             .spaces
             .values()
             .flat_map(|space| {
@@ -10793,7 +10665,7 @@ impl DeckApp {
                 .or_insert_with(|| cx.new(|cx| StatusMarkView::new(spec, false, cx)));
         }
 
-        let session_ids: HashSet<String> = self
+        let session_ids: HashSet<String> = self.host
             .spaces
             .values()
             .flat_map(|space| {
@@ -10832,9 +10704,9 @@ impl DeckApp {
     /// frames; a visible one acknowledges its finished turn. Called whenever
     /// the active workspace, tab, zoom or pane set changes.
     fn sync_pane_visibility(&mut self, cx: &mut Context<Self>) {
-        let active = self.active_ws.clone();
+        let active = self.host.active_ws.clone();
         let visible = self.visible_pane_ids();
-        for (ws_id, space) in &self.spaces {
+        for (ws_id, space) in &self.host.spaces {
             for (pane_id, pane) in &space.panes {
                 let shown = ws_id == &active && visible.contains(pane_id);
                 if let Some(chat)=pane.chat(){
@@ -10875,7 +10747,7 @@ impl DeckApp {
             self.pty_resize_hold = false;
         }
 
-        for space in self.spaces.values() {
+        for space in self.host.spaces.values() {
             for pane in space.panes.values().filter_map(PaneItem::terminal) {
                 pane.read(cx).hold_pty(held);
             }
@@ -11021,7 +10893,7 @@ impl DeckApp {
     }
 
     pub(crate) fn collapse_files(&mut self, cx: &mut Context<Self>) {
-        if let Some(space) = self.spaces.get_mut(&self.active_ws) {
+        if let Some(space) = self.host.spaces.get_mut(&self.host.active_ws) {
             space.files.expanded.retain(String::is_empty);
             space.files.rebuild_rows();
             self.refresh_files_panel(cx);
@@ -11337,20 +11209,16 @@ mod deferred_restore_tests {
         let slot = app_slot.clone();
         let (_, cx) = cx.add_window_view(move |window, cx| {
             let app = cx.new(|cx| {
-                let mut app = DeckApp::assemble(
-                    window,
-                    cx,
-                    workspaces,
-                    layouts,
-                    workspaces_path,
-                    layouts_path,
-                    Some(remote),
+                let mut host = super::HostState::from_disk(
+                    workspaces, layouts, workspaces_path, layouts_path,
                 );
+                host.remote = Some(remote);
+                let mut app = DeckApp::assemble(window, cx, host);
                 app.last_session_path = last_session_path;
                 app.test_state_dir = state_dir.take();
                 app.reconcile_marks(cx);
                 app.init_tool_dock(window, cx);
-                let active = app.active_ws.clone();
+                let active = app.host.active_ws.clone();
                 app.activate_workspace(&active, window, cx);
                 app
             });
@@ -11409,8 +11277,8 @@ mod deferred_restore_tests {
 
     fn arm_active_search(app: &mut DeckApp, query: &str) -> cob_fs::Cancellation {
         let token = cob_fs::Cancellation::new();
-        let ws_id = app.active_ws.clone();
-        let space = app.spaces.get_mut(&ws_id).expect("active workspace space");
+        let ws_id = app.host.active_ws.clone();
+        let space = app.host.spaces.get_mut(&ws_id).expect("active workspace space");
         space.search.begin(SearchMode::Content, query.to_string());
         app.search_cancel = Some(token.clone());
         app.search_generation = app.search_generation.wrapping_add(1);
@@ -11424,7 +11292,7 @@ mod deferred_restore_tests {
         let (app, _, cx) = open_remote_app(cx, &server, initial, 1);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
-                assert!(app.remote.as_ref().unwrap().client.is_none());
+                assert!(app.host.remote.as_ref().unwrap().client.is_none());
                 let generation = app.host_generation;
                 app.reinstall_server(generation.wrapping_add(1), window, cx);
                 assert!(!app.settings.reinstalling_server);
@@ -11505,24 +11373,24 @@ mod deferred_restore_tests {
         let (app, id, cx) = open_remote_app(cx, &server, initial, 1);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
-                for workspace in app.workspaces.workspaces() {
+                for workspace in app.host.workspaces.workspaces() {
                     if workspace.id != id {
-                        app.hidden_workspaces.insert(workspace.id.clone());
+                        app.host.hidden_workspaces.insert(workspace.id.clone());
                     }
                 }
                 app.close_workspace(&id, window, cx);
-                assert!(app.active_ws.is_empty());
+                assert!(app.host.active_ws.is_empty());
                 assert!(app.workspace_rows(true, true, cx).is_empty());
-                assert!(app.workspaces.get(&id).unwrap().is_closed());
-                assert!(app.layouts.workspaces.contains_key(&id));
-                assert!(!app.spaces.contains_key(&id));
+                assert!(app.host.workspaces.get(&id).unwrap().is_closed());
+                assert!(app.host.layouts.workspaces.contains_key(&id));
+                assert!(!app.host.spaces.contains_key(&id));
 
                 app.activate_workspace(&id, window, cx);
-                assert_eq!(app.active_ws, id);
+                assert_eq!(app.host.active_ws, id);
                 assert_eq!(app.workspace_rows(true, true, cx).len(), 1);
                 app.remove_workspace_now(&id, window, cx);
-                assert!(app.workspaces.get(&id).is_none());
-                assert!(!app.layouts.workspaces.contains_key(&id));
+                assert!(app.host.workspaces.get(&id).is_none());
+                assert!(!app.host.layouts.workspaces.contains_key(&id));
                 assert!(app.workspace_rows(true, true, cx).is_empty());
             });
         });
@@ -11795,7 +11663,7 @@ mod deferred_restore_tests {
         .id();
         let control = cx.update(|_, cx| {
             app.update(cx, |app, _| {
-                app.remote.as_ref().expect("remote window").control.clone()
+                app.host.remote.as_ref().expect("remote window").control.clone()
             })
         });
 
@@ -11876,7 +11744,7 @@ mod deferred_restore_tests {
                     Some(HostConnection::Connected)
                 );
                 assert!(app.pending_deferred_activation.is_none());
-                let space = app.spaces.get(&workspace_id).expect("rebuilt workspace");
+                let space = app.host.spaces.get(&workspace_id).expect("rebuilt workspace");
                 assert_eq!(space.deferred_remote_terminals.len(), 1);
                 assert!(space.deferred_remote_terminals.contains_key("p0"));
                 assert_eq!(space.panes.len(), 1);
@@ -11898,7 +11766,7 @@ mod deferred_restore_tests {
         let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 2);
         let control = cx.update(|_, cx| {
             app.update(cx, |app, _| {
-                app.remote.as_ref().expect("remote window").control.clone()
+                app.host.remote.as_ref().expect("remote window").control.clone()
             })
         });
         let mut server = server;
@@ -11947,7 +11815,7 @@ mod deferred_restore_tests {
         let host_id = identity.id();
         let control = cx.update(|_, cx| {
             app.update(cx, |app, _| {
-                app.remote.as_ref().expect("remote window").control.clone()
+                app.host.remote.as_ref().expect("remote window").control.clone()
             })
         });
         let mut server = server;
@@ -11992,7 +11860,7 @@ mod deferred_restore_tests {
                     app.host_connection(&host_id),
                     Some(HostConnection::Connected)
                 );
-                let space = app.spaces.get(&workspace_id).expect("rebuilt workspace");
+                let space = app.host.spaces.get(&workspace_id).expect("rebuilt workspace");
                 assert_eq!(space.deferred_remote_terminals.len(), 1);
                 assert!(space.deferred_remote_terminals.contains_key("p0"));
                 assert_eq!(space.panes.len(), 1);
@@ -12430,15 +12298,10 @@ mod session_pane_zoom_tests {
         let slot_for_view = slot.clone();
         let (_, cx) = cx.add_window_view(move |window, cx| {
             let app = cx.new(|cx| {
-                let mut app = DeckApp::assemble(
-                    window,
-                    cx,
-                    workspaces,
-                    LayoutStore::default(),
-                    workspaces_path,
-                    layouts_path,
-                    None,
+                let host = super::HostState::from_disk(
+                    workspaces, LayoutStore::default(), workspaces_path, layouts_path,
                 );
+                let mut app = DeckApp::assemble(window, cx, host);
                 app.tool_visible = false;
                 let client = crate::local_server::test_client();
                 for (id, root) in [
@@ -12449,13 +12312,13 @@ mod session_pane_zoom_tests {
                         window,
                         cx,
                         id.clone(),
-                        app.server_sessions.clone(),
+                        app.host.server_sessions.clone(),
                         root.display().to_string(),
                         false,
                     );
                     space.backend =
                         Some(crate::backend::Backend::fixture(client.clone(), &root).unwrap());
-                    app.spaces.insert(id, space);
+                    app.host.spaces.insert(id, space);
                 }
                 app
             });
@@ -12503,7 +12366,7 @@ mod session_pane_zoom_tests {
         let editor = shell.cx.update(|window, cx| {
             cx.global_mut::<Prefs>().auto_save = cob_config::AutoSaveMode::Off;
             shell.app.update(cx, |app, cx| {
-                let space = app.spaces.get_mut(&workspace).unwrap();
+                let space = app.host.spaces.get_mut(&workspace).unwrap();
                 let backend = space.backend.clone().unwrap();
                 let content = backend.read_file("keep.txt").fixture();
                 let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
@@ -12519,9 +12382,9 @@ mod session_pane_zoom_tests {
             shell.app.update(cx, |app, cx| {
                 assert!(editor.read(cx).is_dirty());
                 app.persist_layouts(cx);
-                DeckApp::prepare_ssh_reconnect(&mut app.spaces, &app.layouts, cx);
-                assert_eq!(app.spaces.len(), 1);
-                let space = app.spaces.get(&workspace).unwrap();
+                DeckApp::prepare_ssh_reconnect(&mut app.host.spaces, &app.host.layouts, cx);
+                assert_eq!(app.host.spaces.len(), 1);
+                let space = app.host.spaces.get(&workspace).unwrap();
                 assert!(space.backend.is_none());
                 assert_eq!(space.panes["editor"].editor(cx), Some(&editor));
                 assert!(editor.read(cx).is_dirty());
@@ -12541,7 +12404,7 @@ mod session_pane_zoom_tests {
         shell.cx.update(|window, cx| {
             cx.global_mut::<Prefs>().auto_save = cob_config::AutoSaveMode::Off;
             shell.app.update(cx, |app, cx| {
-                app.spaces.clear();
+                app.host.spaces.clear();
                 app.local_host = Some(host.clone());
                 app.activate_workspace(&ws, window, cx);
             });
@@ -12652,7 +12515,7 @@ mod session_pane_zoom_tests {
     fn set_layout(shell: &mut TestShell<'_>, workspace_id: &str, layout: Layout) {
         shell.cx.update(|_, cx| {
             shell.app.update(cx, |app, _| {
-                app.spaces.get_mut(workspace_id).unwrap().layout = layout;
+                app.host.spaces.get_mut(workspace_id).unwrap().layout = layout;
             });
         });
     }
@@ -12724,7 +12587,7 @@ mod session_pane_zoom_tests {
         });
 
         shell.cx.update(|_, cx| {
-            let space = &shell.app.read(cx).spaces[&workspace_id];
+            let space = &shell.app.read(cx).host.spaces[&workspace_id];
             assert!(space.layout.tab("t1").is_none());
             assert_eq!(space.layout.active_tab.as_deref(), Some("t2"));
             let tab = space.layout.tab("t2").unwrap();
@@ -12996,7 +12859,7 @@ mod session_pane_zoom_tests {
         });
 
         shell.cx.update(|_, cx| {
-            let space = &shell.app.read(cx).spaces[&workspace_id];
+            let space = &shell.app.read(cx).host.spaces[&workspace_id];
             let ids: Vec<&str> = space
                 .layout
                 .tabs
@@ -13037,7 +12900,7 @@ mod session_pane_zoom_tests {
 
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            let space = &app.spaces[&workspace_id];
+            let space = &app.host.spaces[&workspace_id];
             let ids: Vec<&str> = space
                 .layout
                 .tabs
@@ -13079,7 +12942,7 @@ mod session_pane_zoom_tests {
 
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            let space = &app.spaces[&workspace_id];
+            let space = &app.host.spaces[&workspace_id];
             let source = space.layout.tab("t1").expect("source tab survives");
             assert_eq!(source.leaves(), vec!["a"]);
             let new_tab = space
@@ -13102,7 +12965,7 @@ mod session_pane_zoom_tests {
         let workspace_id = shell.workspace_a.clone();
         let root = shell
             .cx
-            .update(|_, cx| shell.app.read(cx).spaces[&workspace_id].root.clone());
+            .update(|_, cx| shell.app.read(cx).host.spaces[&workspace_id].root.clone());
         std::fs::write(root.join("one.rs"), "fn one() {}\n").expect("write one.rs");
         std::fs::write(root.join("two.rs"), "fn two() {}\n").expect("write two.rs");
 
@@ -13119,7 +12982,7 @@ mod session_pane_zoom_tests {
         shell.cx.update(|window, cx| {
             shell.app.update(cx, |app, cx| {
                 {
-                    let space = app.spaces.get_mut(&workspace_id).expect("workspace a");
+                    let space = app.host.spaces.get_mut(&workspace_id).expect("workspace a");
                     let backend = space.backend.clone().expect("local backend");
                     let content = backend.read_file("one.rs").fixture();
                     let editor =
@@ -13145,7 +13008,7 @@ mod session_pane_zoom_tests {
         });
 
         shell.cx.update(|_, cx| {
-            let space = &shell.app.read(cx).spaces[&workspace_id];
+            let space = &shell.app.read(cx).host.spaces[&workspace_id];
             let tab = space.layout.tab("preview").expect("preview tab");
             assert_eq!(tab.leaves(), vec!["new"]);
             assert!(!space.panes.contains_key("old"));
@@ -13175,7 +13038,7 @@ mod session_pane_zoom_tests {
 
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            assert!(app.spaces[&workspace_id].layout.tab("t1").is_none());
+            assert!(app.host.spaces[&workspace_id].layout.tab("t1").is_none());
             assert!(!app.pane_docks.contains_key(&key));
         });
     }
@@ -13202,7 +13065,7 @@ mod session_pane_zoom_tests {
 
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            assert!(app.spaces[&workspace_id].layout.tab("t1").is_none());
+            assert!(app.host.spaces[&workspace_id].layout.tab("t1").is_none());
             assert!(!app.pane_docks.contains_key(&key));
         });
     }
@@ -13228,8 +13091,8 @@ mod session_pane_zoom_tests {
 
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            assert!(app.workspaces.get(&workspace_id).is_none());
-            assert!(!app.spaces.contains_key(&workspace_id));
+            assert!(app.host.workspaces.get(&workspace_id).is_none());
+            assert!(!app.host.spaces.contains_key(&workspace_id));
             assert!(!app.pane_docks.contains_key(&key));
         });
     }
@@ -13260,7 +13123,7 @@ mod session_pane_zoom_tests {
         set_layout(&mut shell, &ws, layout);
         let pane = shell.cx.update(|window, cx| {
             shell.app.update(cx, |app, cx| {
-                let space = app.spaces.get_mut(&ws).unwrap();
+                let space = app.host.spaces.get_mut(&ws).unwrap();
                 DeckApp::install_local_terminal(
                     space,
                     "control-pane".into(),
@@ -13330,7 +13193,7 @@ mod session_pane_zoom_tests {
         let admin = discovery["admin_token"].as_str().unwrap();
         shell.cx.update(|_, cx| {
             shell.app.update(cx, |app, _| {
-                app.spaces.get_mut(&ws).unwrap().remote_root = Some("/remote".into());
+                app.host.spaces.get_mut(&ws).unwrap().remote_root = Some("/remote".into());
             })
         });
         let remote = exchange(&mut shell, admin, None, ControlCommand::List);
@@ -13353,8 +13216,8 @@ mod session_pane_zoom_tests {
         );
         let terminal = shell.cx.update(|window, cx| {
             shell.app.update(cx, |app, cx| {
-                let root = app.spaces[&workspace_id].root.clone();
-                let space = app.spaces.get_mut(&workspace_id).expect("workspace b");
+                let root = app.host.spaces[&workspace_id].root.clone();
+                let space = app.host.spaces.get_mut(&workspace_id).expect("workspace b");
                 super::DeckApp::install_local_terminal(space, "p1".to_string(), root, window, cx)
             })
         });
@@ -13374,8 +13237,8 @@ mod session_pane_zoom_tests {
 
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            assert!(app.workspaces.get(&workspace_id).is_none());
-            assert!(!app.spaces.contains_key(&workspace_id));
+            assert!(app.host.workspaces.get(&workspace_id).is_none());
+            assert!(!app.host.spaces.contains_key(&workspace_id));
             assert!(!app.pane_docks.contains_key(&key));
             // The test keeps its own Entity handle: dropping the Space alone
             // leaves the pane's session alive, so this only clears after the
@@ -13422,7 +13285,7 @@ mod session_pane_zoom_tests {
             });
         });
         wait_for_projection(&mut shell, |app, cx| {
-            app.spaces[&workspace_id]
+            app.host.spaces[&workspace_id]
                 .panes
                 .values()
                 .filter_map(super::PaneItem::terminal)
@@ -13436,7 +13299,7 @@ mod session_pane_zoom_tests {
         let render = render_started.elapsed();
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            let space = &app.spaces[&workspace_id];
+            let space = &app.host.spaces[&workspace_id];
             assert_eq!(space.panes.len(), count);
             let connected = space
                 .panes
@@ -13455,7 +13318,7 @@ mod session_pane_zoom_tests {
             );
         });
         let tab_ids: Vec<String> = shell.cx.update(|_, cx| {
-            shell.app.read(cx).spaces[&workspace_id]
+            shell.app.read(cx).host.spaces[&workspace_id]
                 .layout
                 .tabs
                 .iter()
@@ -13470,7 +13333,7 @@ mod session_pane_zoom_tests {
         shell.cx.run_until_parked();
         shell.cx.update(|_, cx| {
             let app = shell.app.read(cx);
-            let space = &app.spaces[&workspace_id];
+            let space = &app.host.spaces[&workspace_id];
             assert!(space.panes.is_empty(), "closed panes must leave the space");
             assert!(
                 app.pane_docks.is_empty(),
@@ -13522,7 +13385,7 @@ mod session_pane_zoom_tests {
                 let _ = app.pane_dock_area(window, cx);
                 assert!(app.pane_docks[&key].read(cx).is_zoomed(cx));
                 assert_eq!(
-                    app.spaces[&workspace_id]
+                    app.host.spaces[&workspace_id]
                         .layout
                         .tab("tab1")
                         .unwrap()
@@ -13538,7 +13401,7 @@ mod session_pane_zoom_tests {
                 let _ = app.pane_dock_area(window, cx);
                 assert!(!app.pane_docks[&key].read(cx).is_zoomed(cx));
                 assert!(
-                    app.spaces[&workspace_id]
+                    app.host.spaces[&workspace_id]
                         .layout
                         .tab("tab1")
                         .unwrap()
@@ -13578,7 +13441,7 @@ mod session_pane_zoom_tests {
                     !app.pane_docks[&key].read(cx).is_zoomed(cx),
                     "clicking a session in another tab must clear that tab's cached Dock zoom"
                 );
-                let layout = &app.spaces[&workspace_id].layout;
+                let layout = &app.host.spaces[&workspace_id].layout;
                 assert_eq!(layout.active_tab.as_deref(), Some("tab1"));
                 assert_eq!(
                     layout.tab("tab1").unwrap().active_pane.as_deref(),
@@ -13601,8 +13464,8 @@ mod session_pane_zoom_tests {
         set_layout(&mut shell, &workspace_b, layout_b);
         shell.cx.update(|_, cx| {
             shell.app.update(cx, |app, _| {
-                app.active_ws = workspace_b.clone();
-                assert!(app.workspaces.activate(&workspace_b));
+                app.host.active_ws = workspace_b.clone();
+                assert!(app.host.workspaces.activate(&workspace_b));
             });
         });
 
@@ -13622,12 +13485,12 @@ mod session_pane_zoom_tests {
 
         shell.cx.update(|_, cx| {
             shell.app.update(cx, |app, cx| {
-                assert_eq!(app.active_ws, workspace_a);
+                assert_eq!(app.host.active_ws, workspace_a);
                 assert!(
                     !app.pane_docks[&key].read(cx).is_zoomed(cx),
                     "clicking a session in another workspace must clear that tab's cached Dock zoom"
                 );
-                let layout = &app.spaces[&workspace_a].layout;
+                let layout = &app.host.spaces[&workspace_a].layout;
                 assert_eq!(layout.active_tab.as_deref(), Some("tab1"));
                 assert_eq!(
                     layout.tab("tab1").unwrap().active_pane.as_deref(),
@@ -13798,13 +13661,13 @@ mod session_pane_zoom_tests {
                 assert!(!list.hidden_here);
                 assert_eq!(list.rows.len(), 1);
                 assert!(
-                    app.workspaces
+                    app.host.workspaces
                         .get(&shell.workspace_a)
                         .unwrap()
                         .show_terminals
                 );
                 assert!(
-                    !app.workspaces
+                    !app.host.workspaces
                         .get(&shell.workspace_b)
                         .unwrap()
                         .show_terminals
@@ -14223,7 +14086,7 @@ mod session_pane_zoom_tests {
             shell.app.update(cx, |app, cx| {
                 app.pane_docks[&key].update(cx, |dock, cx| dock.sync(synced, window, cx));
                 assert!(app.pane_docks[&key].read(cx).is_zoomed(cx));
-                let layout = &app.spaces[&workspace_a].layout;
+                let layout = &app.host.spaces[&workspace_a].layout;
                 assert_eq!(layout.active_tab.as_deref(), Some("tab1"));
                 assert_eq!(
                     layout.tab("tab1").unwrap().active_pane.as_deref(),
@@ -14236,7 +14099,7 @@ mod session_pane_zoom_tests {
         // Clicking c must still keep the zoom.
         shell.cx.update(|_, cx| {
             shell.app.update(cx, |app, _| {
-                let tab = app
+                let tab = app.host
                     .spaces
                     .get_mut(&workspace_a)
                     .unwrap()
@@ -14258,19 +14121,19 @@ mod session_pane_zoom_tests {
         // preserves the zoom on c.
         shell.cx.update(|_, cx| {
             shell.app.update(cx, |app, _| {
-                app.active_ws = workspace_b.clone();
-                assert!(app.workspaces.activate(&workspace_b));
+                app.host.active_ws = workspace_b.clone();
+                assert!(app.host.workspaces.activate(&workspace_b));
             });
         });
         shell.cx.update(|window, cx| {
             shell.app.update(cx, |app, cx| {
                 app.activate_session_pane(&workspace_a, "tab1", "c", window, cx);
-                assert_eq!(app.active_ws, workspace_a);
+                assert_eq!(app.host.active_ws, workspace_a);
                 assert!(
                     app.pane_docks[&key].read(cx).is_zoomed(cx),
                     "clicking the zoomed session itself must keep its zoom in every scenario"
                 );
-                let layout = &app.spaces[&workspace_a].layout;
+                let layout = &app.host.spaces[&workspace_a].layout;
                 assert_eq!(layout.active_tab.as_deref(), Some("tab1"));
                 assert_eq!(
                     layout.tab("tab1").unwrap().active_pane.as_deref(),
@@ -14921,7 +14784,7 @@ mod session_pane_zoom_tests {
         let ws = shell.workspace_a.clone();
         let before = shell
             .cx
-            .update(|_, cx| shell.app.read(cx).spaces[&ws].layout.tabs.len());
+            .update(|_, cx| shell.app.read(cx).host.spaces[&ws].layout.tabs.len());
         click(&mut shell, "v1-new-tab", 1);
         shell.cx.simulate_input("讨论");
         shell.cx.update(|window, _| {
@@ -14945,7 +14808,7 @@ mod session_pane_zoom_tests {
         });
         click(&mut shell, "v1-prompt-confirm", 1);
         let (tab_id, first) = shell.cx.update(|_, cx| {
-            let space = &shell.app.read(cx).spaces[&ws];
+            let space = &shell.app.read(cx).host.spaces[&ws];
             assert_eq!(space.layout.tabs.len(), before + 1);
             assert!(space.active_pane().unwrap().chat().is_some());
             assert_eq!(space.active_tab().unwrap().title, "讨论");
@@ -14955,12 +14818,12 @@ mod session_pane_zoom_tests {
             )
         });
         let commands=shell.cx.update(|_,cx|{
-            let pane=shell.app.read(cx).spaces[&ws].active_pane().unwrap().chat().unwrap().clone();
+            let pane=shell.app.read(cx).host.spaces[&ws].active_pane().unwrap().chat().unwrap().clone();
             pane.update(cx, |pane,cx|pane.mock_picker(cx))
         });
         click(&mut shell, "chat-model", 1);
         let effort = shell.cx.update(|window, cx| {
-            let pane = shell.app.read(cx).spaces[&ws].active_pane().unwrap().chat().unwrap();
+            let pane = shell.app.read(cx).host.spaces[&ws].active_pane().unwrap().chat().unwrap();
             let slider = pane.read(cx).effort_slider.entity_id();
             let bounds = find_all(window, &[], &ElementId::from(("slider", slider)))[0].bounds();
             gpui_kit::point(bounds.right() - gpui_kit::px(4.), bounds.center().y)
@@ -14970,7 +14833,7 @@ mod session_pane_zoom_tests {
         assert!(matches!(commands.try_recv(),Ok(cob_server_protocol::ChatInput::Effort{level}) if level=="high"));
         click(&mut shell, "chat-split", 1);
         let split = shell.cx.update(|_, cx| {
-            let space = &shell.app.read(cx).spaces[&ws];
+            let space = &shell.app.read(cx).host.spaces[&ws];
             space
                 .layout
                 .tab(&tab_id)
@@ -14983,14 +14846,14 @@ mod session_pane_zoom_tests {
         });
         click(&mut shell, &format!("chat-close-{split}"), 1);
         shell.cx.update(|_, cx| {
-            let space = &shell.app.read(cx).spaces[&ws];
+            let space = &shell.app.read(cx).host.spaces[&ws];
             assert_eq!(space.active_tab().unwrap().id, tab_id);
             assert_eq!(space.active_pane_id(), Some(first.as_str()));
             assert_eq!(space.active_tab().unwrap().leaves().len(), 1);
         });
         click(&mut shell, &format!("chat-close-{first}"), 1);
         shell.cx.update(|_, cx| {
-            let space = &shell.app.read(cx).spaces[&ws];
+            let space = &shell.app.read(cx).host.spaces[&ws];
             assert_eq!(space.layout.tabs.len(), before);
             assert!(!space.panes.contains_key(&first));
             assert!(!space.layout.tabs.iter().any(|t| t.id == tab_id));
@@ -15008,14 +14871,14 @@ mod session_pane_zoom_tests {
         let workspace_id = shell.workspace_a.clone();
         let root = shell
             .cx
-            .update(|_, cx| shell.app.read(cx).spaces[&workspace_id].root.clone());
+            .update(|_, cx| shell.app.read(cx).host.spaces[&workspace_id].root.clone());
         std::fs::write(root.join("one.rs"), "fn one() {}\n").expect("write one.rs");
         let mut layout = Layout::new();
         layout.add_tab(TabLayout::new("t1", "one.rs", "e1"));
         set_layout(&mut shell, &workspace_id, layout);
         shell.cx.update(|window, cx| {
             shell.app.update(cx, |app, cx| {
-                let space = app.spaces.get_mut(&workspace_id).expect("workspace a");
+                let space = app.host.spaces.get_mut(&workspace_id).expect("workspace a");
                 let backend = space.backend.clone().expect("local backend");
                 let content = backend.read_file("one.rs").fixture();
                 let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
@@ -15035,7 +14898,7 @@ mod session_pane_zoom_tests {
         shell.cx.simulate_click(center, Modifiers::default());
         draw_settings(&mut shell);
         shell.cx.update(|_, cx| {
-            let space = &shell.app.read(cx).spaces[&workspace_id];
+            let space = &shell.app.read(cx).host.spaces[&workspace_id];
             assert!(!space.panes.contains_key("e1"));
             assert!(!space.layout.tabs.iter().any(|tab| tab.id == "t1"));
         });
@@ -15380,7 +15243,7 @@ mod session_pane_zoom_tests {
         shell.cx.simulate_click(center, Modifiers::default());
         draw_settings(&mut shell);
         shell.cx.update(|_, cx| {
-            let space = &shell.app.read(cx).spaces[&ws];
+            let space = &shell.app.read(cx).host.spaces[&ws];
             let tab = space.active_tab().expect("chat tab");
             assert_eq!(tab.title, "讨论");
             assert_eq!(tab.leaves().len(), 2);
@@ -15438,7 +15301,7 @@ mod session_pane_zoom_tests {
             for id in ["diff-edit", "diff-review", "diff-save"] {
                 assert!(gpui_kit::base::test_support::find_all(window, &[], &id.into()).is_empty());
             }
-            let pane = shell.app.read(cx).spaces[&ws]
+            let pane = shell.app.read(cx).host.spaces[&ws]
                 .active_pane()
                 .unwrap()
                 .diff()
@@ -15452,7 +15315,7 @@ mod session_pane_zoom_tests {
         shell.cx.simulate_input("changed ");
         draw_settings(&mut shell);
         shell.cx.update(|_,cx| {
-            let space = &shell.app.read(cx).spaces[&ws];
+            let space = &shell.app.read(cx).host.spaces[&ws];
             assert!(space.active_pane().unwrap().is_dirty(cx));
             assert!(space.preview_diff_tab_id.is_none());
         });
@@ -15462,14 +15325,14 @@ mod session_pane_zoom_tests {
         assert_eq!(std::fs::read_to_string(root.join("example.rs")).unwrap(),"changed after\n");
         let deadline = Instant::now()+Duration::from_secs(10);
         while !shell.cx.update(|_,cx| {
-            shell.app.read(cx).spaces[&ws].active_pane().unwrap().diff().unwrap().read(cx).patch_contains("changed after")
+            shell.app.read(cx).host.spaces[&ws].active_pane().unwrap().diff().unwrap().read(cx).patch_contains("changed after")
         }) {
             draw_settings(&mut shell);
             assert!(Instant::now()<deadline,"saving refreshes the diff");
             std::thread::sleep(Duration::from_millis(10));
         }
         let state = shell.cx.update(|_, cx| {
-            let pane = shell.app.read(cx).spaces[&ws]
+            let pane = shell.app.read(cx).host.spaces[&ws]
                 .active_pane()
                 .unwrap()
                 .diff()
@@ -15519,7 +15382,7 @@ mod session_pane_zoom_tests {
         let unstage = button(&mut shell, ("hunk-stage", 0usize));
         shell.cx.update(|window, cx| {
             assert!(
-                shell.app.read(cx).spaces[&ws]
+                shell.app.read(cx).host.spaces[&ws]
                     .active_pane()
                     .unwrap()
                     .diff()
@@ -15596,9 +15459,9 @@ impl DeckApp {
         let prefs = cx.global::<Prefs>();
         let width = window.viewport_size().width.as_f32();
         let compact = width < 1120.0 || prefs.ui_font_size > 17.0;
-        let current = self
+        let current = self.host
             .workspaces
-            .get(&self.active_ws)
+            .get(&self.host.active_ws)
             .map(|workspace| workspace.root_display())
             .unwrap_or_default();
         let palette_key = prefs.shortcuts.get("palette").map(String::as_str);
@@ -15903,7 +15766,7 @@ impl DeckApp {
 
     fn pane_dock_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
-        let active_ws = self.active_ws.clone();
+        let active_ws = self.host.active_ws.clone();
         let Some(space) = self.current_space() else {
             return div().flex_1().into_any_element();
         };
@@ -16274,7 +16137,7 @@ impl DeckApp {
 
     fn files_tool_data(&self, space: &Space, cx: &mut Context<Self>) -> FilesToolData {
         FilesToolData {
-            ws_id: self.active_ws.clone(),
+            ws_id: self.host.active_ws.clone(),
             root: space.root_display(),
             root_label: space.files.root_label.clone(),
             rows: space.files.rows.clone(),
@@ -16282,7 +16145,7 @@ impl DeckApp {
             comparison_paths: space.files.comparison_paths(),
             scroll_handle: space.files.scroll_handle.clone(),
             focus_handle: space.files.focus_handle.clone(),
-            clipboard: self.file_clipboard.clone(),
+            clipboard: self.host.file_clipboard.clone(),
             remote: space.is_remote(),
             git: FilesGitData {
                 repository: space.git.repo,
@@ -16316,7 +16179,7 @@ impl DeckApp {
 
     fn search_tool_data(&self, space: &Space) -> SearchToolData {
         SearchToolData {
-            ws_id: self.active_ws.clone(),
+            ws_id: self.host.active_ws.clone(),
             input: space.search_input.clone(),
             width: self.tool_width,
             query: space.search.query.clone(),
@@ -16358,7 +16221,7 @@ impl DeckApp {
             operation: space.git.operation.clone(),
             running: space.git_operation.clone(),
             upstream: space.git.upstream.clone(),
-            ws_id: self.active_ws.clone(),
+            ws_id: self.host.active_ws.clone(),
             repo: space.git.repo,
             branch: space.git.branch.clone(),
             ahead: space.git.ahead,

@@ -799,7 +799,7 @@ fn session_empty_state(hidden_here: bool, app: WeakEntity<DeckApp>, cx: &App) ->
                     .text_color(cx.theme().primary)
                     .on_click(move |_, _, cx| {
                         let _ = app.update(cx, |app, cx| {
-                            let id = app.active_ws.clone();
+                            let id = app.host.active_ws.clone();
                             app.toggle_workspace_terminals(&id, cx);
                         });
                     }),
@@ -1265,7 +1265,7 @@ impl DeckApp {
                 .host_connection(host_id)
                 .unwrap_or(HostConnection::Disconnected);
             let workspaces = if is_active {
-                &self.workspaces
+                &self.host.workspaces
             } else {
                 match self.hosts.get(host_id) {
                     Some(slot) => &slot.state.workspaces,
@@ -1281,7 +1281,7 @@ impl DeckApp {
             let collapsible = host_sidebar_collapsible(connection, ever_connected);
             let collapsed = collapsible && self.collapsed_hosts.contains(host_id);
             let hidden = if is_active {
-                Some(&self.hidden_workspaces)
+                Some(&self.host.hidden_workspaces)
             } else {
                 self.hosts
                     .get(host_id)
@@ -1434,16 +1434,16 @@ impl DeckApp {
     ) -> Vec<SidebarRow> {
         let host = self.active_host_id();
         let mut rows = Vec::new();
-        for node in self.workspaces.sidebar_nodes().to_vec() {
+        for node in self.host.workspaces.sidebar_nodes().to_vec() {
             match node {
                 SidebarNode::Workspace { id } => {
-                    if self.hidden_workspaces.contains(&id) {
+                    if self.host.hidden_workspaces.contains(&id) {
                         continue;
                     }
-                    if self.workspaces.get(&id).is_some_and(Workspace::is_closed) {
+                    if self.host.workspaces.get(&id).is_some_and(Workspace::is_closed) {
                         continue;
                     }
-                    if let Some(workspace) = self.workspaces.get(&id) {
+                    if let Some(workspace) = self.host.workspaces.get(&id) {
                         rows.push(self.workspace_sidebar_row(
                             workspace.id.clone(),
                             workspace.name.clone(),
@@ -1456,7 +1456,7 @@ impl DeckApp {
                     }
                 }
                 SidebarNode::Group { id } => {
-                    let Some(group) = self.workspaces.group(&id) else {
+                    let Some(group) = self.host.workspaces.group(&id) else {
                         continue;
                     };
                     let name = group.name.clone();
@@ -1465,10 +1465,10 @@ impl DeckApp {
                     let members: Vec<String> = group.members().to_vec();
                     let children: Vec<SidebarRow> = members
                         .iter()
-                        .filter(|member| !self.hidden_workspaces.contains(*member))
+                        .filter(|member| !self.host.hidden_workspaces.contains(*member))
                         .filter_map(|member| {
                             let workspace =
-                                self.workspaces.get(member).filter(|ws| !ws.is_closed())?;
+                                self.host.workspaces.get(member).filter(|ws| !ws.is_closed())?;
                             Some(self.workspace_sidebar_row(
                                 workspace.id.clone(),
                                 workspace.name.clone(),
@@ -1733,22 +1733,22 @@ impl DeckApp {
     ) -> SessionSidebarList {
         let workspace_ids = session_workspace_ids(
             self.sessions_show_all,
-            &self.active_ws,
-            self.workspaces
+            &self.host.active_ws,
+            self.host.workspaces
                 .workspaces()
                 .iter()
                 .map(|workspace| workspace.id.clone()),
-            &self.hidden_workspaces,
+            &self.host.hidden_workspaces,
         );
         let mut rows = Vec::new();
         let mut hidden_here = false;
         for workspace_id in workspace_ids {
-            let Some(workspace) = self.workspaces.get(&workspace_id) else {
+            let Some(workspace) = self.host.workspaces.get(&workspace_id) else {
                 continue;
             };
             let show_terminals = workspace.show_terminals;
             let workspace_name = workspace.name.clone();
-            let Some(space) = self.spaces.get(&workspace_id) else {
+            let Some(space) = self.host.spaces.get(&workspace_id) else {
                 continue;
             };
             let active_tab = space.layout.active_tab.as_deref();
@@ -1763,7 +1763,7 @@ impl DeckApp {
                     };
                     let has_agent = pane_status.agent.is_some();
                     if !sidebar_session_visible(show_terminals, has_agent) {
-                        hidden_here |= workspace_id == self.active_ws;
+                        hidden_here |= workspace_id == self.host.active_ws;
                         continue;
                     }
                     let title = if let Some(chat) = pane.chat() {
@@ -1786,7 +1786,7 @@ impl DeckApp {
                         pane_status.status,
                         pane_status.finished_unread && !pane_status.visible,
                     );
-                    let active_workspace = workspace_id == self.active_ws;
+                    let active_workspace = workspace_id == self.host.active_ws;
                     let active = active_workspace
                         && active_tab == Some(tab.id.as_str())
                         && tab.active_pane.as_deref() == Some(pane_id);
@@ -1881,7 +1881,7 @@ impl DeckApp {
         sort_session_rows(
             &mut rows,
             sort_mode,
-            &self.session_manual_order,
+            &self.host.session_manual_order,
             |item| Some(item.key()),
             SessionSidebarItem::priority_rank,
         );
@@ -1891,11 +1891,11 @@ impl DeckApp {
     pub(super) fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let show_hosts = self.host_order.len() > 1 || self.is_remote();
         let workspace_count = (!show_hosts).then(|| {
-            self.workspaces
+            self.host.workspaces
                 .workspaces()
                 .iter()
                 .filter(|workspace| {
-                    !workspace.is_closed() && !self.hidden_workspaces.contains(&workspace.id)
+                    !workspace.is_closed() && !self.host.hidden_workspaces.contains(&workspace.id)
                 })
                 .count()
         });
@@ -1978,9 +1978,9 @@ impl DeckApp {
         enabled: bool,
         cx: &mut Context<Self>,
     ) -> SidebarRow {
-        let active = id == self.active_ws;
+        let active = id == self.host.active_ws;
         let drag_label = name.clone();
-        let indicator = self
+        let indicator = self.host
             .spaces
             .get(&id)
             .and_then(|space| self.space_indicator(space, cx));

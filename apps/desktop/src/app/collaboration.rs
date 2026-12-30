@@ -33,7 +33,7 @@ impl DeckApp {
         q: &Query,
         list: &api::ListResult,
     ) -> Result<(std::sync::Arc<cob_server_client::Client>, PathBuf), Error> {
-        if list.workspace_id != self.active_ws || self.is_remote() {
+        if list.workspace_id != self.host.active_ws || self.is_remote() {
             return Err(denied());
         }
         let (target, cwd) = match &q.command {
@@ -65,7 +65,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Option<R>, Error> {
-        if list.workspace_id != self.active_ws || self.remote.is_some() {
+        if list.workspace_id != self.host.active_ws || self.host.remote.is_some() {
             return Err(denied());
         }
         let space = self.current_space().ok_or_else(denied)?;

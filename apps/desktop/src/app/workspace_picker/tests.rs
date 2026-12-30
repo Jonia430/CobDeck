@@ -147,7 +147,7 @@ fn offline_recent_resumes_after_authentication_only_on_its_own_account(cx: &mut 
             assert!(app.ssh_form.is_some());
             assert_eq!(app.active_host.as_ref(), Some(&active));
             // A different account chosen on the credential form must not get the old path.
-            app.picker_authenticated(app.remote.clone().unwrap(), window, cx);
+            app.picker_authenticated(app.host.remote.clone().unwrap(), window, cx);
             let picker = app.workspace_picker.as_ref().unwrap();
             assert_eq!(picker.target, active);
             assert_eq!(picker.input.read(cx).value().as_ref(), "~/");
@@ -181,8 +181,8 @@ fn offline_recent_resumes_after_authentication_only_on_its_own_account(cx: &mut 
     cx.update(|_, cx| {
         app.update(cx, |app, cx| {
             assert!(app.workspace_picker.is_none());
-            assert!(app.workspaces.find_remote("/srv/selected").is_some());
-            assert!(app.workspaces.find_remote("/srv/work").is_none());
+            assert!(app.host.workspaces.find_remote("/srv/selected").is_some());
+            assert!(app.host.workspaces.find_remote("/srv/work").is_none());
             app.kill_all_sessions(cx);
         })
     });
@@ -233,7 +233,7 @@ fn global_recent_round_trip_preserves_live_local_and_ssh_panes(cx: &mut TestAppC
         HashMap::new(),
     ));
     let (app, _, cx) = open_remote_app_with_client(cx, &ssh, initial, 1, Some(client));
-    assert!(wait_for_app(cx, &app, |app| app.tree.is_some()
+    assert!(wait_for_app(cx, &app, |app| app.host.tree.is_some()
         && app
             .current_space()
             .is_some_and(|s| s.panes.contains_key("p0"))));
@@ -317,7 +317,7 @@ fn global_recent_round_trip_preserves_live_local_and_ssh_panes(cx: &mut TestAppC
                 &terminal
             );
             assert_eq!(
-                app.workspaces
+                app.host.workspaces
                     .workspaces()
                     .iter()
                     .filter(|w| w.remote_root() == Some("/srv/work"))

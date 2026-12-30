@@ -178,11 +178,11 @@ impl DeckApp {
         let Some(space) = self.current_space() else {
             return;
         };
-        let ws_id = self.active_ws.clone();
+        let ws_id = self.host.active_ws.clone();
         let Some(backend) = space.backend().cloned() else {
             return;
         };
-        let target = if let Some(remote) = self.remote.as_ref() {
+        let target = if let Some(remote) = self.host.remote.as_ref() {
             palette_remote_path(query, backend.root(), &remote.home)
         } else {
             palette_local_path(query, &space.root)
@@ -197,7 +197,7 @@ impl DeckApp {
             let Ok(still_current) = this.update(cx, |this, _| {
                 this.palette_active()
                     && this.host_generation == host_generation
-                    && this.active_ws == ws_id
+                    && this.host.active_ws == ws_id
                     && this.palette.lookup.generation == generation
             }) else {
                 return;
@@ -230,7 +230,7 @@ impl DeckApp {
             let _ = this.update_in(cx, |this, _window, cx| {
                 if !this.palette_active()
                     || this.host_generation != host_generation
-                    || this.active_ws != ws_id
+                    || this.host.active_ws != ws_id
                     || this.palette.lookup.generation != generation
                 {
                     return;
@@ -373,7 +373,7 @@ impl DeckApp {
         let path_candidate = (lookup.query.as_str() == query_text)
             .then(|| lookup.resolved.clone())
             .flatten()
-            .map(|path| path.into_target(self.active_ws.clone()));
+            .map(|path| path.into_target(self.host.active_ws.clone()));
         let mut items = Vec::with_capacity(COMMANDS.len() + usize::from(path_candidate.is_some()));
         let mut command = Command::new(state);
         let mut has_previous_group = false;
