@@ -3,11 +3,12 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{
-    ActivateSelectedFile, CollapseFileSelection, CopySelectedFile, CutSelectedFile, DeckApp,
-    DeleteSelectedFile, ExpandFileSelection, MoveFileSelectionDown, MoveFileSelectionUp, PaneItem,
-    PasteSelectedFile, SelectAllFiles, Space, ToolKind, UndoSelectedFile, app_shortcut_command,
+use super::commands::{
+    ActivateSelectedFile, CollapseFileSelection, CopySelectedFile, CutSelectedFile,
+    DeleteSelectedFile, ExpandFileSelection, MoveFileSelectionDown, MoveFileSelectionUp,
+    PasteSelectedFile, SelectAllFiles, UndoSelectedFile, app_shortcut_command,
 };
+use super::{DeckApp, PaneItem, Space, ToolKind};
 use crate::diff_pane::OpenFind;
 use crate::prefs::{self, Prefs};
 
@@ -225,10 +226,11 @@ impl DeckApp {
 #[cfg(test)]
 mod app_shortcut_tests {
     use super::shortcut_can_record;
-    use crate::app::{
+    use crate::app::commands::{
         COMMANDS, Cmd, PALETTE_GROUPS, app_shortcut_command, command_text,
-        palette_shortcut_keystroke, relative_tab_index,
+        palette_shortcut_keystroke,
     };
+    use crate::app::relative_tab_index;
     use crate::prefs::Prefs;
 
     fn keystroke(control: bool, key: &str) -> gpui_kit::Keystroke {
