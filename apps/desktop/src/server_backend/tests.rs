@@ -1,3 +1,12 @@
+use cob_git::CommitOptions;
+use cob_server_protocol::{
+    GitBranchDeleteParams, GitBranchParams, GitBranchesParams, GitBranchesResult, GitCommitParams,
+    GitCommitResult, GitDiffParams, GitDiffResult, GitDiscardParams, GitLogParams, GitLogResult,
+    GitPathsParams, GitPushParams, GitShowParams, GitShowResult, GitStatusParams, GitStatusResult,
+    METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH,
+    METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG,
+    METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE,
+};
 use super::*;
 use cob_server_protocol::FileSearchHit;
 use std::collections::HashMap;
