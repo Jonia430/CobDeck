@@ -11,8 +11,9 @@
 //!
 //! Both types are UI-independent and safe to test without GPUI.
 
+mod storage;
+
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -300,63 +301,6 @@ impl RecentStore {
         self.entries.remove(index);
         true
     }
-
-    /// Load recents and report any recovery.
-    ///
-    /// A missing file is a first run and produces no warning. An unreadable or
-    /// malformed file is moved aside and described in
-    /// [`Loaded::warnings`] so the shell can tell the user instead of losing
-    /// the list silently.
-    pub fn load(path: &Path) -> Loaded<Self> {
-        let (bytes, mut warnings) = read_bytes(path, "recent");
-        let Some(bytes) = bytes else {
-            return Loaded {
-                store: Self::default(),
-                warnings,
-            };
-        };
-        let store = match serde_json::from_slice::<Self>(&bytes) {
-            Ok(mut store) => {
-                // A newer build may store fields this binary does not know.
-                // Loading and re-saving would erase them, so keep the file
-                // untouched and start with an empty list instead.
-                if store.version > RECENT_VERSION {
-                    warnings.push(broken_warning(
-                        path,
-                        "recent",
-                        &format!(
-                            "version {} is newer than this build's {RECENT_VERSION}",
-                            store.version
-                        ),
-                    ));
-                    return Loaded {
-                        store: Self::default(),
-                        warnings,
-                    };
-                }
-                store.entries.truncate(MAX_RECENT);
-                store.version = RECENT_VERSION;
-                store
-            }
-            Err(error) => {
-                warnings.push(invalid_json(path, "recent", &error));
-                Self::default()
-            }
-        };
-        Loaded { store, warnings }
-    }
-
-    /// Backwards-compatible loader for callers that do not present notices.
-    pub fn load_or_default(path: &Path) -> Self {
-        Self::load(path).store
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let mut store = self.clone();
-        store.version = RECENT_VERSION;
-        store.entries.truncate(MAX_RECENT);
-        write_json(path, &store)
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -483,41 +427,6 @@ impl SavedAuth {
         Self::OneKey {
             key_id: key_id.into(),
         }
-    }
-}
-
-impl<'de> Deserialize<'de> for SavedAuth {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(tag = "kind", rename_all = "snake_case")]
-        enum Wire {
-            Password {
-                #[serde(default)]
-                secret: Option<cob_secret::Ciphertext>,
-            },
-            Key {
-                path: PathBuf,
-                #[serde(default)]
-                passphrase: Option<cob_secret::Ciphertext>,
-            },
-            /// SSH Agent was removed as a connection method. Keep parsing old
-            /// profiles so the rest of the saved-host list remains available;
-            /// the migrated profile asks for a password on its next connect.
-            Agent,
-            OneKey {
-                key_id: String,
-            },
-        }
-
-        Ok(match Wire::deserialize(deserializer)? {
-            Wire::Password { secret } => SavedAuth::Password { secret },
-            Wire::Key { path, passphrase } => SavedAuth::Key { path, passphrase },
-            Wire::Agent => SavedAuth::Password { secret: None },
-            Wire::OneKey { key_id } => SavedAuth::OneKey { key_id },
-        })
     }
 }
 
@@ -841,69 +750,6 @@ impl SavedSessions {
         self.sessions.remove(index);
         true
     }
-
-    /// Load saved profiles and report any recovery. See [`RecentStore::load`].
-    pub fn load(path: &Path) -> Loaded<Self> {
-        let (bytes, mut warnings) = read_bytes(path, "SSH session");
-        let Some(bytes) = bytes else {
-            return Loaded {
-                store: Self::default(),
-                warnings,
-            };
-        };
-        let store = match serde_json::from_slice::<Self>(&bytes) {
-            Ok(mut store) => {
-                if store.version > SESSIONS_VERSION {
-                    warnings.push(broken_warning(
-                        path,
-                        "SSH session",
-                        &format!(
-                            "version {} is newer than this build's {SESSIONS_VERSION}",
-                            store.version
-                        ),
-                    ));
-                    return Loaded {
-                        store: Self::default(),
-                        warnings,
-                    };
-                }
-                let max_id = store
-                    .sessions
-                    .iter()
-                    .filter_map(|session| session.id.strip_prefix('s'))
-                    .filter_map(|suffix| suffix.parse::<u64>().ok())
-                    .max()
-                    .unwrap_or(0);
-                let max_one_key_id = store
-                    .one_keys
-                    .iter()
-                    .filter_map(|key| key.id.strip_prefix('k'))
-                    .filter_map(|suffix| suffix.parse::<u64>().ok())
-                    .max()
-                    .unwrap_or(0);
-                store.next_id = store.next_id.max(max_id.saturating_add(1));
-                store.next_one_key_id = store.next_one_key_id.max(max_one_key_id.saturating_add(1));
-                store.version = SESSIONS_VERSION;
-                store
-            }
-            Err(error) => {
-                warnings.push(invalid_json(path, "SSH session", &error));
-                Self::default()
-            }
-        };
-        Loaded { store, warnings }
-    }
-
-    /// Backwards-compatible loader for callers that do not present notices.
-    pub fn load_or_default(path: &Path) -> Self {
-        Self::load(path).store
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let mut store = self.clone();
-        store.version = SESSIONS_VERSION;
-        write_json(path, &store)
-    }
 }
 
 fn one_key_label_key(label: &str) -> String {
@@ -963,70 +809,6 @@ fn same_remote_path(left: &str, right: &str) -> bool {
     left.trim_end_matches('/') == right.trim_end_matches('/')
 }
 
-/// Read one store. A missing file is a first run, not a problem to report.
-fn read_bytes(path: &Path, label: &str) -> (Option<Vec<u8>>, Vec<LoadWarning>) {
-    match fs::read(path) {
-        Ok(bytes) => (Some(bytes), Vec::new()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, Vec::new()),
-        Err(error) => (
-            None,
-            vec![LoadWarning {
-                path: path.to_path_buf(),
-                backup: None,
-                message: format!("{label} state could not be read: {error}"),
-            }],
-        ),
-    }
-}
-
-// Serde errors can quote arbitrary field values, including a misplaced
-// ciphertext. Neither a log entry nor a user-facing notice needs the value.
-fn invalid_json(path: &Path, label: &str, error: &serde_json::Error) -> LoadWarning {
-    let reason = format!("JSON at line {}, column {}", error.line(), error.column());
-    broken_warning(path, label, &reason)
-}
-
-fn broken_warning(path: &Path, label: &str, error: &str) -> LoadWarning {
-    let backup = backup_broken(path, label, error);
-    let message = match &backup {
-        Some(backup) => format!(
-            "{label} state was invalid ({error}) and was moved to {}",
-            backup.display()
-        ),
-        None => format!("{label} state was invalid ({error}) and could not be backed up"),
-    };
-    LoadWarning {
-        path: path.to_path_buf(),
-        backup,
-        message,
-    }
-}
-
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-    cob_persist::write_atomic(path, text.as_bytes()).map_err(|error| error.to_string())
-}
-
-/// Move an unusable store aside. Returns the backup path when the rename
-/// succeeded, so the load result can point the user at it.
-fn backup_broken(path: &Path, label: &str, error: &str) -> Option<PathBuf> {
-    match cob_persist::move_aside(path) {
-        Ok(backup) => {
-            log::warn!(
-                "{label} state was invalid ({error}); moved to {}",
-                backup.display()
-            );
-            Some(backup)
-        }
-        Err(rename_error) => {
-            log::warn!(
-                "{label} state was invalid ({error}) and could not be moved aside ({rename_error})"
-            );
-            None
-        }
-    }
-}
-
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1037,6 +819,7 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
