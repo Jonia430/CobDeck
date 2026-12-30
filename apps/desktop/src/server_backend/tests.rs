@@ -1,50 +1,48 @@
-use cob_git::CommitOptions;
-use cob_server_protocol::{
-    GitBranchDeleteParams, GitBranchParams, GitBranchesParams, GitBranchesResult, GitCommitParams,
-    GitCommitResult, GitDiffParams, GitDiffResult, GitDiscardParams, GitLogParams, GitLogResult,
-    GitPathsParams, GitPushParams, GitShowParams, GitShowResult, GitStatusParams, GitStatusResult,
-    METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH,
-    METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG,
-    METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE,
-};
-use cob_server_protocol::{EventsSinceParams, EventsSinceResult};
+use super::{ServerFs, ensure_operation, map_client_error, map_protocol_error};
 use cob_fs::{
-    DeleteOutcome, EntryKind, LineEnding as FsLineEnding, TextEncoding as FsTextEncoding,
+    Cancellation, DeleteOutcome, EntryKind, FsError, LineEnding as FsLineEnding,
+    TextEncoding as FsTextEncoding,
 };
-use cob_server_protocol::{
-    CreateFileParams, CreateKind, DeleteFileParams, DeleteFileResult,
-    FileBytes as ProtocolFileBytes, FileContent as ProtocolFileContent,
-    FileEntry as ProtocolFileEntry, FileKind, FileListing, FilePathParams, FileWriteResult,
-    LineEnding as ProtocolLineEnding, ListFilesParams, METHOD_FILES_COPY, METHOD_FILES_CREATE,
-    METHOD_FILES_DELETE, METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES,
-    METHOD_FILES_RENAME, METHOD_FILES_RESTORE_TRASH, METHOD_FILES_STAT, METHOD_FILES_WRITE,
-    RestoreTrashParams, TextEncoding as ProtocolTextEncoding, TransferFileParams, WriteFileParams,
-};
-use std::path::PathBuf;
+use cob_git::CommitOptions;
 use cob_search::SearchOptions;
+use cob_server_client::{Client, ClientError, ClientIdentity};
 use cob_server_protocol::{
-    FileFindHit, FilesFindParams, FilesFindResult, FilesSearchParams, FilesSearchResult,
-    METHOD_FILES_FIND, METHOD_FILES_SEARCH, SearchOptionsParams,
+    ClientMessage, CreateFileParams, CreateKind, DeleteFileParams, DeleteFileResult,
+    DownloadBeginParams, DownloadBeginResult, DownloadCancelParams, DownloadChunkParams,
+    DownloadFinishParams, DownloadStatusParams, DownloadStatusResult, ErrorCode, EventRecord,
+    EventsSinceParams, EventsSinceResult, FileBytes as ProtocolFileBytes, FileChunk,
+    FileContent as ProtocolFileContent, FileEntry as ProtocolFileEntry, FileFindHit, FileKind,
+    FileListing, FilePathParams, FileSearchHit, FileWriteResult, FilesChangedPayload,
+    FilesFindParams, FilesFindResult, FilesSearchParams, FilesSearchResult, GitBranchDeleteParams,
+    GitBranchEntry, GitBranchParams, GitBranchesParams, GitBranchesResult, GitChangedPayload,
+    GitCommitEntry, GitCommitParams, GitCommitResult, GitDiffParams, GitDiffResult,
+    GitDiscardParams, GitFileEntry, GitLogParams, GitLogResult, GitPathsParams, GitPushParams,
+    GitShowParams, GitShowResult, GitStatusParams, GitStatusResult,
+    LineEnding as ProtocolLineEnding, ListFilesParams, METHOD_EVENTS_SINCE,
+    METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_COPY, METHOD_FILES_CREATE,
+    METHOD_FILES_DELETE, METHOD_FILES_DOWNLOAD_BEGIN, METHOD_FILES_DOWNLOAD_CANCEL,
+    METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH, METHOD_FILES_DOWNLOAD_STATUS,
+    METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES,
+    METHOD_FILES_RENAME, METHOD_FILES_RESTORE_TRASH, METHOD_FILES_SEARCH, METHOD_FILES_STAT,
+    METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK,
+    METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE,
+    METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT,
+    METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW,
+    METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_OPEN,
+    OpenWorkspaceParams, OperationResult, PROTOCOL_VERSION, PlatformInfo, ProtocolError,
+    RestoreTrashParams, SearchOptionsParams, ServerMessage, SubscribeEventsParams,
+    SubscribeEventsResult, TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED,
+    TextEncoding as ProtocolTextEncoding, TransferFileParams, UnsubscribeEventsParams,
+    UnsubscribeEventsResult, UploadBeginParams, UploadBeginResult, UploadCancelParams,
+    UploadChunkParams, UploadFinishParams, UploadProgress, WorkspaceInfo, WriteFileParams, decode,
+    decode_file_bytes, encode, encode_file_bytes,
 };
-use super::*;
-use cob_server_protocol::FileSearchHit;
-use std::collections::HashMap;
-use std::sync::Mutex;
-
-use cob_server_protocol::{
-    ClientMessage, DownloadBeginResult, DownloadCancelParams, DownloadChunkParams,
-    DownloadFinishParams, DownloadStatusParams, DownloadStatusResult, EventRecord, FileChunk,
-    FilesChangedPayload, GitBranchEntry, GitChangedPayload, GitCommitEntry, GitFileEntry,
-    METHOD_EVENTS_SINCE, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE,
-    METHOD_FILES_DOWNLOAD_BEGIN, METHOD_FILES_DOWNLOAD_CANCEL, METHOD_FILES_DOWNLOAD_CHUNK,
-    METHOD_FILES_DOWNLOAD_FINISH, METHOD_FILES_DOWNLOAD_STATUS, METHOD_FILES_UPLOAD_BEGIN,
-    METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK, METHOD_FILES_UPLOAD_FINISH,
-    PROTOCOL_VERSION, PlatformInfo, ServerMessage, SubscribeEventsParams,
-    SubscribeEventsResult, TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED, UnsubscribeEventsParams,
-    UnsubscribeEventsResult, UploadBeginResult, UploadCancelParams, UploadChunkParams,
-    UploadFinishParams, UploadProgress, decode, encode, encode_file_bytes,
-};
+use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
 use tokio::task::JoinHandle;
 
