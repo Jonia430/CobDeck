@@ -14,8 +14,9 @@ use cob_gitcmd::{GitCommand, PathPlatform};
 
 mod patch;
 pub use patch::{GitHunk, parse_hunks, unified_patch, full_context_patch};
+mod worktrees;
+pub use worktrees::{GitWorktree};
 mod review;
-pub use review::GitWorktree;
 
 const EXPANDED_CONTEXT_BUDGET: usize = 2 * 1024 * 1024;
 /// Lines of context shown around each change, matching Git's default.
@@ -1533,98 +1534,6 @@ impl GitRepo {
         }
     }
 
-    /// Revert one hunk in the working tree by rewriting the file from the new
-    /// side and the hunk's old side. The write is refused if the file changed
-    /// since the diff was loaded.
-    pub fn revert_worktree_hunk(&self, diff: &FileDiff, hunk_index: usize) -> Result<(), GitError> {
-        let raw_path = decode_status_path(&diff.path);
-        check_rel_bytes(&raw_path)?;
-        self.check_escape(&raw_path)?;
-        let current = self.read_worktree(&raw_path)?;
-        let matches = match (&current, diff.new_exists) {
-            (RawSide::Missing, false) => true,
-            (RawSide::Data(bytes), true) => diff.worktree_matches(bytes),
-            _ => false,
-        };
-        if !matches {
-            return Err(GitError::new(
-                "file changed on disk since the diff was loaded; reopen it",
-            ));
-        }
-        let (bytes, delete) = diff.reverted_worktree_bytes(hunk_index)?;
-        let target = self.root.join(os_path(&raw_path));
-        if delete {
-            match fs::remove_file(&target) {
-                Ok(()) => return Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    return Err(GitError::permission_denied(format!(
-                        "cannot remove {}: {error}",
-                        diff.path
-                    )));
-                }
-                Err(error) => return Err(GitError::io(format!("cannot remove file: {error}"))),
-            }
-        }
-        if let Some(parent) = target.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        fs::write(&target, bytes).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::PermissionDenied {
-                GitError::permission_denied(format!("cannot write {}: {error}", diff.path))
-            } else {
-                GitError::io(format!("cannot write {}: {error}", diff.path))
-            }
-        })
-    }
-
-    /// Revert one hunk in the index, used for staged changes.
-    pub fn revert_index_hunk(&self, diff: &FileDiff, hunk_index: usize) -> Result<(), GitError> {
-        // The index may have been staged again after the diff was loaded.
-        // `git apply` would reject a mismatched context, but checking here
-        // gives the user a reload message instead of a raw apply failure.
-        let raw_path = decode_status_path(&diff.path);
-        let current = self.read_blob(None, &raw_path)?;
-        let stale = match (&current, diff.new_exists) {
-            (RawSide::Missing, false) => false,
-            (RawSide::Data(bytes), true) => !diff.worktree_matches(bytes),
-            _ => true,
-        };
-        if stale {
-            return Err(GitError::new(
-                "staged content changed since the diff was loaded; reopen it",
-            ));
-        }
-        let patch = diff.patch_for_hunk(hunk_index)?;
-        let root = self.root.to_string_lossy();
-        self.run_stdin_command(&cob_gitcmd::apply(&root, true, true), &patch)
-            .map(|_| ())
-    }
-
-    /// Re-apply a hunk patch to the working tree. This is how the editor undoes
-    /// a working-tree hunk revert: the revert wrote the old side directly, so
-    /// the forward patch restores the new side.
-    pub fn apply_worktree_patch(&self, patch: &str) -> Result<(), GitError> {
-        let root = self.root.to_string_lossy();
-        self.run_stdin_command(&cob_gitcmd::apply(&root, false, false), patch)
-            .map(|_| ())
-    }
-
-    /// Re-apply a hunk patch to the index, undoing a staged hunk revert.
-    pub fn apply_index_patch(&self, patch: &str) -> Result<(), GitError> {
-        self.apply_index_hunk_patch(patch, false)
-    }
-
-    /// Apply a one-hunk patch to the index in either direction: forward
-    /// stages an unstaged hunk, reverse unstages a staged one. The patch comes
-    /// from the `FileDiff`, so its paths and side are the ones it was built
-    /// from.
-    pub fn apply_index_hunk_patch(&self, patch: &str, reverse: bool) -> Result<(), GitError> {
-        let root = self.root.to_string_lossy();
-        self.run_stdin_command(&cob_gitcmd::apply(&root, true, reverse), patch)
-            .map(|_| ())
-    }
-
     fn read_blob(&self, revision: Option<&str>, path: &[u8]) -> Result<RawSide, GitError> {
         let root = self.root.to_string_lossy();
         let command = cob_gitcmd::show_file_bytes(&root, revision, path, PathPlatform::host())
@@ -1685,17 +1594,6 @@ impl GitRepo {
         file.read_to_end(&mut bytes)
             .map_err(|error| worktree_read_error(path, error))?;
         Ok(RawSide::Data(bytes))
-    }
-
-    /// Stage (or unstage, for a hunk parsed from a staged diff) one hunk. The
-    /// path and side come from the hunk itself, so a hunk cannot be applied to
-    /// a different file than the one it was parsed for.
-    pub fn stage_hunk(&self, hunk: &GitHunk) -> Result<(), GitError> {
-        check_rel_bytes(&hunk.path_bytes())?;
-        let patch = hunk.patch();
-        let root = self.root.to_string_lossy();
-        self.run_stdin_command(&cob_gitcmd::apply(&root, true, hunk.staged()), &patch)
-            .map(|_| ())
     }
 
     /// `git reset -- <paths>` needs a HEAD to reset to; before the first
