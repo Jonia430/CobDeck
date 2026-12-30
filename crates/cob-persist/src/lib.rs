@@ -14,8 +14,9 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -49,6 +50,39 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+/// Preserve a file a store has already read and determined it cannot use.
+/// The caller owns validation, recovery policy and any subsequent merge.
+///
+/// Include the process and a per-call id because multiple windows can recover
+/// different contents at the same path within a single second. Skip names
+/// left by an earlier process even if its process id has been reused.
+pub fn move_aside(path: &Path) -> io::Result<PathBuf> {
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    loop {
+        let mut filename = name.to_os_string();
+        filename.push(format!(
+            ".broken-{stamp}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let backup = path.with_file_name(filename);
+        match fs::symlink_metadata(&backup) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::rename(path, &backup)?;
+        return Ok(backup);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,6 +95,23 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn repeated_recovery_keeps_each_original_file() {
+        let dir = temp_dir("recover");
+        let path = dir.join("workspaces.json");
+        fs::write(&path, [0xff, 0x00]).unwrap();
+        let first = move_aside(&path).unwrap();
+        fs::write(&path, b"unreadable").unwrap();
+        let second = move_aside(&path).unwrap();
+        assert_ne!(first, second);
+        assert!(!path.exists());
+        assert_eq!(fs::read(first).unwrap(), [0xff, 0x00]);
+        assert_eq!(fs::read(second).unwrap(), b"unreadable");
+        assert!(move_aside(&dir).is_err());
+        assert!(dir.is_dir());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
