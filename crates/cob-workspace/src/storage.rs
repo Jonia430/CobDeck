@@ -103,18 +103,27 @@ impl WorkspaceSet {
     /// that can be resolved inside the server-side workspace. A corrupt file
     /// must not put SFTP outside that subtree.
     pub fn load_remote(path: &Path) -> Option<Self> {
-        let mut set = Self::load(path)?;
+        Self::load(path).map(Self::into_remote)
+    }
+
+    /// Apply the remote-root checks to a legacy file without moving it on
+    /// parse or version errors. A failed import must be retryable.
+    pub fn load_remote_readonly(path: &Path) -> Option<Self> {
+        Self::load_readonly(path).map(Self::into_remote)
+    }
+
+    fn into_remote(mut self) -> Self {
         // Remote state files written by older builds have no `remote` flag;
         // this whole set belongs to an SSH window, so mark every root remote.
-        for workspace in &mut set.workspaces {
+        for workspace in &mut self.workspaces {
             workspace.remote = true;
         }
-        set.workspaces
+        self.workspaces
             .retain(|workspace| is_remote_root(&workspace.root));
-        set.normalize_sidebar();
-        set.sync_workspace_order();
-        set.validate_active();
-        Some(set)
+        self.normalize_sidebar();
+        self.sync_workspace_order();
+        self.validate_active();
+        self
     }
 
     /// Load state, migrate/validate it, and fall back to a workspace at

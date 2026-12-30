@@ -142,9 +142,9 @@ fn migrate_scope(
             log::info!("0.1 compatibility: keeping existing {}", current.display());
         } else {
             let workspaces = if remote {
-                WorkspaceSet::load_remote(&legacy_workspaces)
+                WorkspaceSet::load_remote_readonly(&legacy_workspaces)
             } else {
-                WorkspaceSet::load(&legacy_workspaces)
+                WorkspaceSet::load_readonly(&legacy_workspaces)
             }
             .ok_or_else(|| {
                 format!(
@@ -377,6 +377,50 @@ mod tests {
                 .is_file()
         );
         assert!(!legacy_state_present(&dir));
+    }
+
+    #[test]
+    fn failed_imports_preserve_local_and_remote_sources_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote").join("dev@example-22");
+        std::fs::create_dir_all(&remote).unwrap();
+        let local_source = dir.path().join(LEGACY_STATE_FILE);
+        let remote_source = remote.join(LEGACY_STATE_FILE);
+        let future = br#"{"version":99,"unknown":"retained"}"#;
+        std::fs::write(&local_source, b"{bad").unwrap();
+        std::fs::write(&remote_source, future).unwrap();
+        assert!(migrate_if_needed(dir.path()).is_err());
+        assert_eq!(std::fs::read(&local_source).unwrap(), b"{bad");
+        assert_eq!(std::fs::read(&remote_source).unwrap(), future);
+        for scope in [dir.path(), remote.as_path()] {
+            assert!(!scope.join(MIGRATION_MARKER).exists());
+            assert!(!scope.join(CURRENT_WORKSPACES_FILE).exists());
+        }
+
+        std::fs::write(&local_source, br#"{"version":1,"workspaces":[]}"#).unwrap();
+        std::fs::write(
+            &remote_source,
+            br#"{"version":1,"workspaces":[
+            {"id":"w1","name":"app","root":"/srv/app","created_at":1},
+            {"id":"w2","name":"bad","root":"../other","created_at":2}
+        ]}"#,
+        )
+        .unwrap();
+        let report = migrate_if_needed(dir.path()).unwrap();
+        assert_eq!(report.workspaces, 2);
+        let restored = WorkspaceSet::load_readonly(&remote.join(CURRENT_WORKSPACES_FILE)).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored.get("w1").unwrap().remote_root(), Some("/srv/app"));
+        assert_eq!(
+            std::fs::read(
+                dir.path()
+                    .join(BACKUP_DIR)
+                    .join("local")
+                    .join(LEGACY_STATE_FILE)
+            )
+            .unwrap(),
+            b"{bad"
+        );
     }
 
     #[test]
