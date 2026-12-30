@@ -1,3 +1,7 @@
+use cob_server_protocol::{
+    DownloadEventState, DownloadProgressEvent, OperationResult, TOPIC_FILES_DOWNLOAD_PROGRESS,
+    TOPIC_FILES_UPLOAD_PROGRESS, UploadEventState, UploadProgressEvent,
+};
 use super::*;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
