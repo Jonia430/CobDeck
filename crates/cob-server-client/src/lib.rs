@@ -257,6 +257,11 @@ impl Client {
         self.request_typed(METHOD_TREE_RENAME, &TreeRename { workspace_id, name })
             .await
     }
+    pub async fn delete_workspace(&self, workspace_id: String) -> Result<bool, ClientError> {
+        use cob_server_protocol::*;
+        self.request_typed(METHOD_TREE_DELETE, &CloseWorkspaceParams { workspace_id })
+            .await
+    }
     pub async fn detach_workspace(&self, workspace_id: String) -> Result<bool, ClientError> {
         use cob_server_protocol::*;
         self.request_typed(METHOD_TREE_DETACH, &CloseWorkspaceParams { workspace_id })

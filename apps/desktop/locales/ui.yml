@@ -445,9 +445,6 @@ _version: 2
 "二进制文件，无法显示文本 diff":
   en: "Binary file, text diff unavailable"
   zh-CN: "二进制文件，无法显示文本 diff"
-"从侧栏删除「{name}」？磁盘上的文件不会被删除。":
-  en: "Remove “{name}” from the sidebar? Files on disk are kept."
-  zh-CN: "从侧栏删除「{name}」？磁盘上的文件不会被删除。"
 "代码字号":
   en: "Code font size"
   zh-CN: "代码字号"
@@ -484,9 +481,6 @@ _version: 2
 "全局":
   en: "Global"
   zh-CN: "全局"
-"关闭「{name}」的全部工作区？磁盘上的文件不会被删除。":
-  en: "Close all workspaces in “{name}”? Files on disk are kept."
-  zh-CN: "关闭「{name}」的全部工作区？磁盘上的文件不会被删除。"
 "关闭全部":
   en: "Close all"
   zh-CN: "关闭全部"
@@ -511,9 +505,6 @@ _version: 2
 "关闭当前窗格":
   en: "Close current pane"
   zh-CN: "关闭当前窗格"
-"关闭所有工作区":
-  en: "Close all workspaces"
-  zh-CN: "关闭所有工作区"
 "关闭标签页":
   en: "Close tab"
   zh-CN: "关闭标签页"
@@ -1006,18 +997,12 @@ _version: 2
 "断开":
   en: "Disconnect"
   zh-CN: "断开"
-"断开「{name}」？正在运行的终端会被关闭，工作区与布局会保留。":
-  en: "Disconnect “{name}”? Running terminals close; workspaces and layouts are kept."
-  zh-CN: "断开「{name}」？正在运行的终端会被关闭，工作区与布局会保留。"
 "断开主机":
   en: "Disconnect host"
   zh-CN: "断开主机"
 "断开该主机前，请先保存或关闭其中未保存的文件":
   en: "Save or close unsaved files in this host before disconnecting"
   zh-CN: "断开该主机前，请先保存或关闭其中未保存的文件"
-"断开连接":
-  en: "Disconnect"
-  zh-CN: "断开连接"
 "新分组":
   en: "New group"
   zh-CN: "新分组"
@@ -2771,3 +2756,12 @@ _version: 2
 "返回":
   en: "Back"
   zh-CN: "返回"
+"断开连接":
+  en: "Disconnect"
+  zh-CN: "断开连接"
+"断开「{name}」并从侧栏移除？远端会话将继续运行。":
+  en: "Disconnect “{name}” and remove it from the sidebar? Remote sessions will keep running."
+  zh-CN: "断开「{name}」并从侧栏移除？远端会话将继续运行。"
+"删除「{name}」？将终止该工作区的全部会话并删除布局，保留磁盘文件。":
+  en: "Delete “{name}”? All sessions in this workspace will end and its layout will be deleted. Files on disk are kept."
+  zh-CN: "删除「{name}」？将终止该工作区的全部会话并删除布局，保留磁盘文件。"

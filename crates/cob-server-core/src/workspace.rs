@@ -1166,6 +1166,23 @@ impl Core {
                 }
                 to_value(&true)
             }
+            cob_server_protocol::METHOD_TREE_DELETE => {
+                let request: CloseWorkspaceParams = parse_params(params)?;
+                let mut manager = self.manager();
+                let mut next = manager.session.clone();
+                let index = next
+                    .workspaces
+                    .iter()
+                    .position(|ws| ws.id == request.workspace_id)
+                    .ok_or_else(|| CoreError::workspace_not_found(&request.workspace_id))?;
+                let removed = next.workspaces.remove(index);
+                manager.commit(next)?;
+                for id in terminal_ids(&removed) {
+                    let _ = self.manager.default.terminals.close(id);
+                }
+                self.release_workspace(&request.workspace_id, false);
+                to_value(&true)
+            }
             METHOD_TREE_DETACH => {
                 let request: CloseWorkspaceParams = parse_params(params)?;
                 self.manager().detach(&request.workspace_id)?;
@@ -2926,6 +2943,27 @@ mod tests {
                 assert_eq!(entry.health, AgentHealthDto::Missing, "{}", entry.id);
             }
         }
+    }
+
+    #[test]
+    fn tree_delete_forgets_only_the_selected_workspace_after_restart() {
+        let state = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let open = || Core::new().with_session_store(state.path().into()).unwrap();
+        let core = open();
+        let first = core.open_workspace(&a.path().to_string_lossy()).unwrap();
+        let second = core.open_workspace(&b.path().to_string_lossy()).unwrap();
+        core.call(
+            cob_server_protocol::METHOD_TREE_DELETE,
+            &serde_json::json!({"workspace_id": first.id}),
+        )
+        .unwrap();
+        drop(core);
+        let core = open();
+        let manager = core.manager();
+        assert_eq!(manager.session.workspaces.len(), 1);
+        assert_eq!(manager.session.workspaces[0].id, second.id);
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub struct TreeRename {
 
 pub const METHOD_TREE_ATTACH: &str = "tree.attach";
 pub const METHOD_TREE_UPDATE: &str = "tree.update";
+pub const METHOD_TREE_DELETE: &str = "tree.deleteWorkspace";
 pub const METHOD_TREE_DETACH: &str = "tree.detachWorkspace";
 pub const METHOD_TREE_RETENTION: &str = "tree.retention";
 pub const TOPIC_TREE_CHANGED: &str = "tree.changed";

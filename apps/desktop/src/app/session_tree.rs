@@ -23,6 +23,7 @@ enum Command {
     Refresh,
     Open { id: String, root: String },
     Detach(String),
+    Delete(String),
     Rename(String, String),
     Retention(u32),
     Finish(async_channel::Sender<()>),
@@ -106,6 +107,14 @@ impl Tree {
             let _ = self.tx.try_send(Command::Rename(row.id.clone(), name));
         }
     }
+    pub(super) fn delete(&mut self, id: &str) {
+        if let Some(row) = self.rows.remove(id) {
+            self.deferred.remove(id);
+            self.chains.remove(id);
+            let _ = self.tx.try_send(Command::Delete(row.id));
+        }
+    }
+
     pub(super) fn detach(&mut self, id: &str) {
         if let Some(row) = self.rows.get_mut(id) {
             row.attached = false;
@@ -151,6 +160,7 @@ async fn drive(
                         })
                     }
                     Command::Rename(id,name)=>client.rename_tree_workspace(id,name).await.map(|_|()).map_err(|e|e.to_string()),
+                    Command::Delete(id)=>client.delete_workspace(id).await.map(|_|()).map_err(|e|e.to_string()),
                     Command::Detach(id)=>client.detach_workspace(id).await.map(|_|()).map_err(|e|e.to_string()),
                     Command::Retention(days)=>client.set_tree_retention(days).await.map(|_|()).map_err(|e|e.to_string()),
                     Command::Open { id, root } => {

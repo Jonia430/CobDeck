@@ -5700,8 +5700,7 @@ fn insertion_after_last<T: PartialEq>(
 /// A host menu action that must be confirmed before it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostAction {
-    Disconnect,
-    CloseAll,
+    Detach,
     PopOut,
 }
 
@@ -7414,10 +7413,14 @@ impl DeckApp {
         self.open_host(&host_id, window, cx);
     }
 
-    /// End one host's sessions, drop its control channel and keep its
-    /// workspaces (they stay as a disconnected row).
-    fn disconnect_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if host_id == "local" {
+    /// Detach projections without closing server sessions or deleting layouts.
+    fn detach_host(
+        &mut self,
+        host_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if host_id == "local" || self.host_identity(host_id).is_none() {
             return;
         }
         if self.host_has_dirty_editors(host_id, cx) {
@@ -7430,7 +7433,8 @@ impl DeckApp {
         self.clear_pending_deferred_for_host(host_id);
         self.host_generation = self.host_generation.wrapping_add(1);
         self.git_generation = self.git_generation.wrapping_add(1);
-        if self.active_host_id().as_deref() == Some(host_id) {
+        let is_active = self.active_host_id().as_deref() == Some(host_id);
+        if is_active {
             self.cancel_search();
             self.stop_file_updates();
             self.persist_layouts(cx);
@@ -7445,9 +7449,11 @@ impl DeckApp {
             self.tree = None;
             self.remote = None;
             self.active_host_error = None;
-            self.record_last_session();
-            self.refresh_tool_panels(cx);
-            self.sync_pane_visibility(cx);
+            if self.workspace_save_pending {
+                self.save_workspaces();
+            }
+            drop(HostState::take_active(self));
+            self.active_host = None;
         } else if let Some(slot) = self.hosts.get_mut(host_id) {
             for space in slot.state.spaces.values() {
                 for pane in space.panes.values() {
@@ -7456,15 +7462,8 @@ impl DeckApp {
                     }
                 }
             }
-            slot.state.kill_sessions();
-            slot.connection = HostConnection::Disconnected;
-            slot.error = None;
         }
-        // Both the active and background branches cleared this host's spaces;
-        // release every cached Dock keyed under it so their panels cannot pin
-        // the killed terminal/editor entities.
-        self.drop_host_pane_docks(host_id);
-        cx.notify();
+        self.finish_host_removal(host_id, is_active, window, cx);
     }
 
     /// Unsaved buffers that belong to one host only; a dirty buffer on another
@@ -7484,109 +7483,13 @@ impl DeckApp {
         })
     }
 
-    /// Close every workspace of one host and remove the host from the window.
-    fn close_all_on_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.host_has_dirty_editors(host_id, cx) {
-            window.push_notification(
-                Notification::error(tr("关闭这些工作区前，请先保存或关闭其中未保存的文件")),
-                cx,
-            );
-            return;
-        }
-        self.clear_pending_deferred_for_host(host_id);
-        self.host_generation = self.host_generation.wrapping_add(1);
-        self.git_generation = self.git_generation.wrapping_add(1);
-        let is_active = self.active_host_id().as_deref() == Some(host_id);
-        if is_active {
-            self.cancel_search();
-            self.stop_file_updates();
-            self.persist_layouts(cx);
-            let ids: Vec<String> = self
-                .workspaces
-                .workspaces()
-                .iter()
-                .map(|workspace| workspace.id.clone())
-                .collect();
-            let mut deferred_ids = Vec::new();
-            for space in self.spaces.values() {
-                Self::collect_remote_close_ids(space, &mut deferred_ids);
-                for pane in space.panes.values() {
-                    if let Some(terminal) = pane.terminal() {
-                        terminal.update(cx, |pane, cx| {
-                            if pane.is_server_session() {
-                                pane.close_server_session(cx);
-                            }
-                            pane.kill(cx);
-                        });
-                    }
-                }
-            }
-            for id in &ids {
-                if let Some(tree) = &mut self.tree {
-                    tree.detach(id);
-                }
-                self.layouts.workspaces.remove(id);
-                self.server_sessions.remove_workspace(id);
-                if !self.removed_layouts.contains(id) {
-                    self.removed_layouts.push(id.clone());
-                }
-                let _ = self.workspaces.remove(id);
-            }
-            self.save_workspaces();
-            self.persist_layouts(cx);
-            self.spaces.clear();
-            self.close_server_sessions_by_id(deferred_ids);
-            self.tree = None;
-            self.remote = None;
-            self.active_ws.clear();
-            self.active_host = None;
-            self.active_host_error = None;
-        } else if let Some(mut slot) = self.hosts.remove(host_id) {
-            let mut deferred_ids = Vec::new();
-            for space in slot.state.spaces.values() {
-                Self::collect_remote_close_ids(space, &mut deferred_ids);
-                for pane in space.panes.values() {
-                    if let Some(terminal) = pane.terminal() {
-                        terminal.update(cx, |pane, cx| {
-                            if pane.is_server_session() {
-                                pane.close_server_session(cx);
-                            }
-                            pane.kill(cx);
-                        });
-                    }
-                }
-            }
-            slot.state.spaces.clear();
-            let ids: Vec<String> = slot
-                .state
-                .workspaces
-                .workspaces()
-                .iter()
-                .map(|workspace| workspace.id.clone())
-                .collect();
-            for id in &ids {
-                if let Some(tree) = &mut slot.state.tree {
-                    tree.detach(id);
-                }
-                slot.state.layouts.workspaces.remove(id);
-                slot.state.server_sessions.remove_workspace(id);
-                let _ = slot.state.workspaces.remove(id);
-            }
-            let _ = slot
-                .state
-                .workspaces
-                .save_merging(&slot.state.workspaces_path, &slot.state.workspaces_baseline);
-            let live = std::collections::BTreeMap::new();
-            let _ = slot
-                .state
-                .layouts
-                .save_merged(&slot.state.layouts_path, &live, &ids);
-            if host_id == "local" {
-                Self::close_client_sessions(self.local_client.clone(), deferred_ids);
-            } else {
-                self.close_server_sessions_on(slot.state.remote.as_ref(), deferred_ids);
-            }
-        }
+    fn finish_host_removal(
+        &mut self,
+        host_id: &str,
+        is_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.drop_host_pane_docks(host_id);
         self.host_order.retain(|id| id != host_id);
         self.collapsed_hosts.remove(host_id);
@@ -7595,8 +7498,10 @@ impl DeckApp {
             match self.host_order.first().cloned() {
                 Some(next) => self.switch_host(&next, window, cx),
                 None => {
-                    // The last host left; this window has nothing to show.
-                    self.record_last_session();
+                    // No active host remains for record_last_session.
+                    if !self.last_session_path.as_os_str().is_empty() {
+                        last_session::save(&self.last_session_path, &LastSession::Local);
+                    }
                     window.remove_window();
                     return;
                 }
@@ -7766,21 +7671,13 @@ impl DeckApp {
             return;
         }
         let (title, body, confirm) = match action {
-            HostAction::Disconnect => (
-                tr("断开主机"),
+            HostAction::Detach => (
+                tr("断开连接"),
                 tr_args(
-                    "断开「{name}」？正在运行的终端会被关闭，工作区与布局会保留。",
+                    "断开「{name}」并从侧栏移除？远端会话将继续运行。",
                     &[("name", name.clone())],
                 ),
-                tr("断开"),
-            ),
-            HostAction::CloseAll => (
-                tr("关闭所有工作区"),
-                tr_args(
-                    "关闭「{name}」的全部工作区？磁盘上的文件不会被删除。",
-                    &[("name", name.clone())],
-                ),
-                tr("关闭全部"),
+                tr("断开连接"),
             ),
             HostAction::PopOut => (
                 tr("移动到新窗口"),
@@ -7816,11 +7713,8 @@ impl DeckApp {
                                     let host_id = host_id.clone();
                                     window.defer(cx, move |window, cx| {
                                         let _ = weak.update(cx, |this, cx| match action {
-                                            HostAction::Disconnect => {
-                                                this.disconnect_host(&host_id, window, cx)
-                                            }
-                                            HostAction::CloseAll => {
-                                                this.close_all_on_host(&host_id, window, cx)
+                                            HostAction::Detach => {
+                                                this.detach_host(&host_id, window, cx)
                                             }
                                             HostAction::PopOut => {
                                                 this.pop_out_host(&host_id, window, cx)
@@ -7874,7 +7768,10 @@ impl DeckApp {
             let workspace_count = workspaces
                 .workspaces()
                 .iter()
-                .filter(|workspace| !hidden.is_some_and(|hidden| hidden.contains(&workspace.id)))
+                .filter(|workspace| {
+                    !workspace.is_closed()
+                        && !hidden.is_some_and(|hidden| hidden.contains(&workspace.id))
+                })
                 .count();
             // The active host keeps its full grouped rows and menus; a
             // background host lists its workspaces for navigation only, and
@@ -8049,7 +7946,7 @@ impl DeckApp {
                     let name = menu_name.clone();
                     menu = menu.item(menu_action(
                         tr("断开连接"),
-                        !is_local && connection.is_connected(),
+                        !is_local && connection != HostConnection::Connecting,
                         move |window, cx| {
                             let weak = weak.clone();
                             let host = host.clone();
@@ -8057,34 +7954,9 @@ impl DeckApp {
                             window.defer(cx, move |window, cx| {
                                 let _ = weak.update(cx, |this, cx| {
                                     this.confirm_host_action(
-                                        HostAction::Disconnect,
-                                        host.clone(),
-                                        name.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            });
-                        },
-                    ));
-                }
-                {
-                    let weak = weak.clone();
-                    let host = menu_host.clone();
-                    let name = menu_name.clone();
-                    menu = menu.item(menu_action(
-                        tr("关闭所有工作区"),
-                        true,
-                        move |window, cx| {
-                            let weak = weak.clone();
-                            let host = host.clone();
-                            let name = name.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.confirm_host_action(
-                                        HostAction::CloseAll,
-                                        host.clone(),
-                                        name.clone(),
+                                        HostAction::Detach,
+                                        host,
+                                        name,
                                         window,
                                         cx,
                                     );
@@ -8885,21 +8757,6 @@ impl DeckApp {
         }
         self.workspaces
             .touch_opened(&self.active_ws, unix_now_secs())
-    }
-
-    /// Collect persisted server session ids from panes that have no live
-    /// terminal entity yet (deferred or pending remote-pane records).
-    fn collect_remote_close_ids(space: &Space, ids: &mut Vec<String>) {
-        for record in space.deferred_remote_terminals.values() {
-            if let Some(identity) = record.server_session.as_ref() {
-                ids.push(identity.session_id.clone());
-            }
-        }
-        for pending in space.pending_remote_panes.values() {
-            if let Some(identity) = pending.record().server_session.as_ref() {
-                ids.push(identity.session_id.clone());
-            }
-        }
     }
 
     /// Persist the active workspace once switching has settled. Any other
@@ -9933,16 +9790,6 @@ impl DeckApp {
     }
 
     fn request_remove_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let visible = self
-            .workspaces
-            .workspaces()
-            .iter()
-            .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
-            .count();
-        if visible <= 1 {
-            window.push_notification(Notification::error(tr("至少保留一个工作区")), cx);
-            return;
-        }
         let Some(name) = self
             .workspaces
             .get(id)
@@ -9976,7 +9823,7 @@ impl DeckApp {
                 .w(px(460.0))
                 .child(
                     Label::new(tr_args(
-                        "从侧栏删除「{name}」？磁盘上的文件不会被删除。",
+                        "删除「{name}」？将终止该工作区的全部会话并删除布局，保留磁盘文件。",
                         &[("name", name.clone())],
                     ))
                     .text_sm(),
@@ -10009,27 +9856,9 @@ impl DeckApp {
         });
     }
 
-    /// Close a workspace from the sidebar. Closing keeps its row and saved
-    /// layout but detaches its remote sessions; opening it again reattaches
-    /// them until the idle retention deadline has passed.
+    /// Detach the workspace while preserving its server layout and sessions.
     fn close_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(workspace) = self.workspaces.get(id) else {
-            return;
-        };
-        if workspace.is_closed() {
-            self.activate_workspace(id, window, cx);
-            return;
-        }
-        let open_visible = self
-            .workspaces
-            .workspaces()
-            .iter()
-            .filter(|workspace| {
-                !workspace.is_closed() && !self.hidden_workspaces.contains(&workspace.id)
-            })
-            .count();
-        if open_visible <= 1 && self.tree.is_none() {
-            window.push_notification(Notification::error(tr("至少保留一个打开的工作区")), cx);
+        if self.workspaces.get(id).is_none() {
             return;
         }
         if self
@@ -10063,13 +9892,14 @@ impl DeckApp {
         }
         if let Some(tree) = self.tree.as_mut() {
             tree.detach(id);
-            if let Some(host) = self.active_host_id() {
-                self.drop_workspace_pane_docks(&host, id);
-            }
-            if was_active && open_visible <= 1 {
-                self.stop_file_updates();
-                self.active_ws.clear();
-            }
+        }
+        if let Some(host) = self.active_host_id() {
+            self.drop_workspace_pane_docks(&host, id);
+        }
+        if was_active {
+            self.cancel_search();
+            self.stop_file_updates();
+            self.active_ws.clear();
         }
         self.workspaces.set_closed(id, true);
         self.save_workspaces();
@@ -10089,6 +9919,7 @@ impl DeckApp {
             }
         }
         self.persist_layouts(cx);
+        self.refresh_tool_panels(cx);
         self.reconcile_marks(cx);
         self.sync_pane_visibility(cx);
         cx.notify();
@@ -10102,6 +9933,8 @@ impl DeckApp {
         }
         if was_active {
             self.cancel_search();
+            self.stop_file_updates();
+            self.active_ws.clear();
         }
         let mut deferred_ids = Vec::new();
         if let Some(space) = self.spaces.remove(id) {
@@ -10132,7 +9965,7 @@ impl DeckApp {
         }
         self.server_sessions.remove_workspace(id);
         if let Some(tree) = self.tree.as_mut() {
-            tree.detach(id);
+            tree.delete(id);
         }
         self.close_server_sessions_by_id(deferred_ids);
         self.drop_workspace_pane_docks(&host_id, id);
@@ -10144,7 +9977,9 @@ impl DeckApp {
                 .workspaces
                 .workspaces()
                 .iter()
-                .find(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+                .find(|workspace| {
+                    !workspace.is_closed() && !self.hidden_workspaces.contains(&workspace.id)
+                })
                 .map(|workspace| workspace.id.clone());
             if let Some(next) = next {
                 self.activate_workspace(&next, window, cx);
@@ -10180,7 +10015,7 @@ impl DeckApp {
             .workspaces
             .workspaces()
             .iter()
-            .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+            .filter(|workspace| !workspace.is_closed() && !self.hidden_workspaces.contains(&workspace.id))
             .count();
         if visible <= 1 {
             window.push_notification(Notification::error(tr("至少保留一个工作区")), cx);
@@ -18382,6 +18217,37 @@ mod deferred_restore_tests {
     }
 
     #[gpui_kit::test]
+    fn workspace_detach_hides_last_row_and_preserves_layout(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (mut server, initial) = start_server_and_session();
+        let (app, id, cx) = open_remote_app(cx, &server, initial, 1);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                for workspace in app.workspaces.workspaces() {
+                    if workspace.id != id {
+                        app.hidden_workspaces.insert(workspace.id.clone());
+                    }
+                }
+                app.close_workspace(&id, window, cx);
+                assert!(app.active_ws.is_empty());
+                assert!(app.workspace_rows(true, true, cx).is_empty());
+                assert!(app.workspaces.get(&id).unwrap().is_closed());
+                assert!(app.layouts.workspaces.contains_key(&id));
+                assert!(!app.spaces.contains_key(&id));
+
+                app.activate_workspace(&id, window, cx);
+                assert_eq!(app.active_ws, id);
+                assert_eq!(app.workspace_rows(true, true, cx).len(), 1);
+                app.remove_workspace_now(&id, window, cx);
+                assert!(app.workspaces.get(&id).is_none());
+                assert!(!app.layouts.workspaces.contains_key(&id));
+                assert!(app.workspace_rows(true, true, cx).is_empty());
+            });
+        });
+        server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
     fn detaching_a_workspace_for_pop_out_cancels_its_search(cx: &mut TestAppContext) {
         init_gpui(cx);
         let (mut server, initial) = start_server_and_session();
@@ -22893,6 +22759,9 @@ impl DeckApp {
                     if self.hidden_workspaces.contains(&id) {
                         continue;
                     }
+                    if self.workspaces.get(&id).is_some_and(Workspace::is_closed) {
+                        continue;
+                    }
                     if let Some(workspace) = self.workspaces.get(&id) {
                         rows.push(self.workspace_sidebar_row(
                             workspace.id.clone(),
@@ -22917,17 +22786,16 @@ impl DeckApp {
                         .iter()
                         .filter(|member| !self.hidden_workspaces.contains(*member))
                         .filter_map(|member| {
-                            self.workspaces.get(member).map(|workspace| {
-                                self.workspace_sidebar_row(
-                                    workspace.id.clone(),
-                                    workspace.name.clone(),
-                                    true,
-                                    nested_under_host,
-                                    host.clone(),
-                                    enabled,
-                                    cx,
-                                )
-                            })
+                            let workspace = self.workspaces.get(member).filter(|ws| !ws.is_closed())?;
+                            Some(self.workspace_sidebar_row(
+                                workspace.id.clone(),
+                                workspace.name.clone(),
+                                true,
+                                nested_under_host,
+                                host.clone(),
+                                enabled,
+                                cx,
+                            ))
                         })
                         .collect();
                     // A group whose every member moved out has nothing to
@@ -23058,7 +22926,10 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) -> Vec<SidebarRow> {
         let host = Some(host_id.to_string());
-        let is_hidden = |id: &str| hidden.is_some_and(|hidden| hidden.contains(id));
+        let is_hidden = |id: &str| {
+            hidden.is_some_and(|hidden| hidden.contains(id))
+                || workspaces.get(id).is_some_and(Workspace::is_closed)
+        };
         let mut rows = Vec::new();
         for node in workspaces.sidebar_nodes().to_vec() {
             match node {
@@ -23401,7 +23272,7 @@ impl DeckApp {
             self.workspaces
                 .workspaces()
                 .iter()
-                .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+                .filter(|workspace| !workspace.is_closed() && !self.hidden_workspaces.contains(&workspace.id))
                 .count()
         });
         // A local-only window keeps the compact list. A lone SSH row still needs reconnect actions.
@@ -23492,7 +23363,6 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) -> SidebarRow {
         let active = id == self.active_ws;
-        let closed = self.workspaces.get(&id).is_some_and(Workspace::is_closed);
         let drag_label = name.clone();
         let indicator = self
             .spaces
@@ -23521,15 +23391,6 @@ impl DeckApp {
             }
         }));
         item = style_workspace_sidebar_item(item, self.sidebar_collapsed, active, cx);
-        if closed && indicator.is_none() && !self.sidebar_collapsed {
-            let muted = cx.theme().muted_foreground;
-            item = item.suffix(move |_, _| {
-                Label::new(tr("已关闭"))
-                    .text_xs()
-                    .text_color(muted)
-                    .into_any_element()
-            });
-        }
         if let Some(indicator) = indicator {
             let fallback = indicator_color(cx, indicator.tone);
             match mark.clone() {
@@ -23570,8 +23431,9 @@ impl DeckApp {
             .workspaces
             .workspaces()
             .iter()
-            .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+            .filter(|workspace| !workspace.is_closed() && !self.hidden_workspaces.contains(&workspace.id))
             .count();
+        let can_delete = !self.is_remote() || self.server_client().is_some();
         let can_pop_out = visible_count > 1 && (!self.is_remote() || self.remote_connected());
         let show_terminals = self
             .workspaces
@@ -23687,12 +23549,7 @@ impl DeckApp {
             {
                 let weak = weak.clone();
                 let id = id.clone();
-                let label = if closed {
-                    tr("打开工作区")
-                } else {
-                    tr("关闭工作区")
-                };
-                menu = menu.item(menu_action(label, true, move |window, cx| {
+                menu = menu.item(menu_action(tr("关闭工作区"), true, move |window, cx| {
                     let weak = weak.clone();
                     let id = id.clone();
                     window.defer(cx, move |window, cx| {
@@ -23707,7 +23564,7 @@ impl DeckApp {
                 let id = id.clone();
                 menu = menu.item(menu_action(
                     tr("删除工作区…"),
-                    visible_count > 1,
+                    can_delete,
                     move |window, cx| {
                         let weak = weak.clone();
                         let id = id.clone();
