@@ -199,17 +199,29 @@ impl ThemePackage {
         self.terminal.selection
     }
 
-    /// Sample the actual terminal colours without installing the package or
-    /// parsing any of the JSON strings while the picker is open.
-    pub fn terminal_sample(&self) -> [Hsla; 6] {
-        let colors = self.terminal;
+    /// Sidebar, selected row, primary accent, terminal background and text.
+    pub fn workspace_sample(&self) -> [Hsla; 5] {
+        let colors = &self.chrome.colors;
+        let background = self.terminal.background;
+        let accent = self.terminal.cursor;
         [
-            colors.background,
-            colors.cursor,
-            colors.ansi[1],
-            colors.ansi[3],
-            colors.ansi[2],
-            colors.ansi[4],
+            colors
+                .sidebar
+                .as_deref()
+                .and_then(parse_hex)
+                .unwrap_or(background),
+            colors
+                .sidebar_accent
+                .as_deref()
+                .and_then(parse_hex)
+                .unwrap_or(self.terminal.selection),
+            colors
+                .primary
+                .as_deref()
+                .and_then(parse_hex)
+                .unwrap_or(accent),
+            background,
+            self.terminal.foreground,
         ]
         .map(|hex| gpui_kit::rgb(hex).into())
     }

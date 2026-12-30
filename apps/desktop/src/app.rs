@@ -23020,51 +23020,18 @@ impl DeckApp {
         let prefs = cx.global::<Prefs>();
         let width = window.viewport_size().width.as_f32();
         let compact = width < 1120.0 || prefs.ui_font_size > 17.0;
-        // Leave room for the English label at larger interface sizes. Give up
-        // the key hint before taking space away from the draggable caption.
-        let palette_width = if compact {
-            (prefs.ui_font_size * 11.5).max(160.0)
-        } else {
-            (width * 0.22).clamp((prefs.ui_font_size * 18.0).max(250.0), 340.0)
-        };
         let current = self
             .workspaces
             .get(&self.active_ws)
             .map(|workspace| workspace.root_display())
             .unwrap_or_default();
         let palette_key = prefs.shortcuts.get("palette").map(String::as_str);
-        let palette_label = tr("命令面板");
         let palette = Button::new("v1-palette")
-            .small()
-            .w(px(palette_width))
-            .h(px(28.0))
-            .px_2()
-            .bg(theme.background)
-            .border_color(theme.border)
-            .accessibility_label(palette_label.clone())
-            .tooltip(title_button_tooltip(palette_label.clone(), palette_key))
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .text_color(muted)
-                    .child(Icon::new(IconName::Search).small())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .child(palette_label),
-                    )
-                    .when(!compact, |bar| {
-                        bar.children(
-                            palette_key
-                                .and_then(palette_shortcut_keystroke)
-                                .map(Kbd::new),
-                        )
-                    }),
-            )
+            .ghost()
+            .xsmall()
+            .icon(IconName::Command)
+            .accessibility_label(tr("命令面板"))
+            .tooltip(title_button_tooltip(tr("命令面板"), palette_key))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_palette(window, cx);
             }));
@@ -23211,7 +23178,6 @@ impl DeckApp {
                                 cx,
                             )),
                     )
-                    .child(palette)
                     .child(
                         h_flex()
                             .occlude()
@@ -23220,6 +23186,7 @@ impl DeckApp {
                             .gap_0p5()
                             .items_center()
                             .children(branch)
+                            .child(palette)
                             .child(
                                 Button::new("v1-quick-commands")
                                     .ghost()
