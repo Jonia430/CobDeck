@@ -125,47 +125,6 @@ pub(crate) fn empty_icon(icon: IconName, color: Hsla, cx: &App) -> EmptyMedia {
         .child(Icon::new(icon).size_5().text_color(color))
 }
 
-pub(crate) fn theme_sample(theme: &crate::theme::ThemePackage, cx: &App) -> Div {
-    let [sidebar, selected, primary, background, text] = theme.workspace_sample();
-    h_flex()
-        .flex_shrink_0()
-        .h(px(24.0))
-        .rounded(cx.theme().radius)
-        .overflow_hidden()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(background)
-        .child(
-            h_flex().h_full().px(px(3.0)).bg(sidebar).child(
-                div()
-                    .w(px(24.0))
-                    .h(px(14.0))
-                    .rounded(px(2.0))
-                    .bg(selected)
-                    .border_l_2()
-                    .border_color(primary),
-            ),
-        )
-        .child(
-            h_flex()
-                .px(px(6.0))
-                .gap(px(5.0))
-                .child(
-                    Icon::new(IconName::Terminal)
-                        .size(px(14.0))
-                        .text_color(primary),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_medium()
-                        .text_color(text)
-                        .child("Aa"),
-                )
-                .child(div().w(px(12.0)).h(px(14.0)).rounded(px(2.0)).bg(primary)),
-        )
-}
-
 /// A file keeps its glyph across the explorer, search results, Git and tabs.
 fn file_glyph(path: &str) -> IconName {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);

@@ -6497,6 +6497,7 @@ pub(crate) mod repository;
 mod control;
 mod session_tree;
 mod server_actions;
+mod theme_picker;
 mod workspace_picker;
 #[cfg(test)]
 mod ssh_acceptance;
@@ -20933,22 +20934,50 @@ mod session_pane_zoom_tests {
                 "Enter on the dropdown moves focus to its popup menu"
             );
             use gpui_kit::base::test_support::find;
-            let menu = find(window, &[], &"popup-menu".into()).expect("theme choices");
             let selected = cx.global::<Prefs>().theme_package();
             for (index, theme) in crate::theme::catalog().iter().enumerate() {
-                let item = find(window, menu.path(), &index.into()).expect("theme choice");
+                let item =
+                    find(window, &[], &("theme-choice", index).into()).expect("theme choice");
                 assert_eq!(item.label(), Some(theme.label(crate::i18n::is_english())));
-                assert_eq!(item.checked() == Some(true), theme.id == selected.id);
+                assert_eq!(item.selected(), Some(theme.id == selected.id));
             }
         });
-        // Arrow keys belong to the open popup menu, not the page list.
+        assert!(shell.cx.debug_bounds("theme-grid").is_some());
+        // Arrow keys belong to the theme picker, not the page list.
+        let original = shell
+            .cx
+            .update(|_, cx| cx.global::<Prefs>().theme_package());
+        assert!(shell.cx.debug_bounds("theme-preview-current").is_some());
         shell.cx.simulate_keystrokes("down");
         draw_settings(&mut shell);
+        assert!(shell.cx.debug_bounds("theme-preview-candidate").is_some());
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
             assert_eq!(app.settings_nav, None);
             assert!(!app.settings_content_focused(window, cx));
+            assert_eq!(cx.global::<Prefs>().theme_package().id, original.id);
         });
+        shell.cx.simulate_keystrokes("escape");
+        draw_settings(&mut shell);
+        assert!(shell.cx.debug_bounds("theme-grid").is_none());
+        shell.cx.update(|window, cx| {
+            let app = shell.app.read(cx);
+            assert!(app.settings_open);
+            assert!(app.settings_content_focused(window, cx));
+            assert_eq!(cx.global::<Prefs>().theme_package().id, original.id);
+        });
+
+        // A dismissed preview is not restored when the picker reopens.
+        shell.cx.simulate_keystrokes("enter");
+        draw_settings(&mut shell);
+        assert!(shell.cx.debug_bounds("theme-preview-current").is_some());
+        let other_column = if original.is_dark() { "right" } else { "left" };
+        shell.cx.simulate_keystrokes(other_column);
+        draw_settings(&mut shell);
+        assert!(shell.cx.debug_bounds("theme-preview-candidate").is_some());
+        shell.cx.simulate_keystrokes("escape");
+        draw_settings(&mut shell);
+        assert!(shell.cx.debug_bounds("theme-grid").is_none());
     }
 
     fn press_settings_key(shell: &mut TestShell<'_>, key: &str) {
@@ -26027,7 +26056,7 @@ fn settings_view(
                 .default_open(true)
                 .group(
                     SettingGroup::new().items([
-                        theme_setting(),
+                        theme_picker::setting(),
                         SettingItem::new(
                             tr("圆角"),
                             SettingField::number_input(
@@ -27071,53 +27100,6 @@ fn default_local_root() -> PathBuf {
 
 const BUNDLED_FONT: &str = "内置 Nerd Font";
 const SYSTEM_UI_FONT: &str = "系统默认";
-
-/// Keep a single keyboard stop for the theme setting. The popup owns focus,
-/// arrow navigation, scrolling and the checked state just like a KIT dropdown.
-fn theme_setting() -> SettingItem {
-    let field = SettingField::<SharedString>::render(|options, _, cx| {
-        let selected = cx.global::<Prefs>().theme_package();
-        let english = crate::i18n::is_english();
-        let name = selected.label(english);
-        Button::new("v1-theme-picker")
-            .outline()
-            .with_size(options.size())
-            .disabled(options.is_disabled())
-            .accessibility_label(format!("{} {name}", tr("主题")))
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .gap_2()
-                    .child(chrome::theme_sample(selected, cx))
-                    .child(div().min_w_0().truncate().child(name)),
-            )
-            .dropdown_caret(true)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let menu = menu.min_w(px(248.0)).max_h(px(408.0)).scrollable(true);
-                crate::theme::catalog().iter().fold(menu, |menu, theme| {
-                    let label = theme.label(english);
-                    menu.item(
-                        PopupMenuItem::element(move |_, cx| {
-                            h_flex()
-                                .gap_3()
-                                .child(chrome::theme_sample(theme, cx))
-                                .child(label)
-                        })
-                        .accessibility_label(label)
-                        .checked(theme.id == selected.id)
-                        .on_click(move |_, _, cx| {
-                            prefs::update(cx, |prefs| prefs.theme = theme.id.clone().into());
-                        }),
-                    )
-                })
-            })
-    });
-    SettingItem::new(tr("主题"), field).keywords(
-        crate::theme::catalog()
-            .iter()
-            .flat_map(|theme| [theme.label(true), theme.label(false)]),
-    )
-}
 
 /// Common interface families plus the platform default and bundled Nerd Font.
 /// Font names are proper nouns; only the two synthetic choices are localized.

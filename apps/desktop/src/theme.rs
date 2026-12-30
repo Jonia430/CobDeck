@@ -199,31 +199,30 @@ impl ThemePackage {
         self.terminal.selection
     }
 
-    /// Sidebar, selected row, primary accent, terminal background and text.
-    pub fn workspace_sample(&self) -> [Hsla; 5] {
-        let colors = &self.chrome.colors;
-        let background = self.terminal.background;
-        let accent = self.terminal.cursor;
-        [
-            colors
-                .sidebar
-                .as_deref()
-                .and_then(parse_hex)
-                .unwrap_or(background),
-            colors
-                .sidebar_accent
-                .as_deref()
-                .and_then(parse_hex)
-                .unwrap_or(self.terminal.selection),
-            colors
-                .primary
-                .as_deref()
-                .and_then(parse_hex)
-                .unwrap_or(accent),
-            background,
-            self.terminal.foreground,
-        ]
-        .map(|hex| gpui_kit::rgb(hex).into())
+    /// Render a sample without touching the currently installed theme.
+    pub fn preview_theme(&self) -> Theme {
+        let mut theme = Theme::default();
+        self.apply_colors(&Rc::new(self.chrome.clone()), &mut theme);
+        theme
+    }
+
+    pub fn swatch(&self) -> (Hsla, Hsla) {
+        let primary = self
+            .chrome
+            .colors
+            .primary
+            .as_deref()
+            .and_then(parse_hex)
+            .unwrap_or(self.terminal.cursor);
+        (
+            gpui_kit::rgb(self.terminal.background).into(),
+            gpui_kit::rgb(primary).into(),
+        )
+    }
+
+    pub fn terminal_sample(&self) -> [Hsla; 4] {
+        let t = self.terminal;
+        [t.background, t.foreground, t.cursor, t.ansi[3]].map(|value| gpui_kit::rgb(value).into())
     }
 
     /// The colour of FILES tree icons. Falls back to the theme's `primary`
@@ -248,20 +247,8 @@ impl ThemePackage {
         cx: &mut App,
     ) {
         let config = Rc::new(self.chrome_with_corner_radius(corner_radius));
-        let highlight = self.chrome.highlight.is_none().then(|| {
-            if self.is_dark() {
-                HighlightTheme::default_dark()
-            } else {
-                HighlightTheme::default_light()
-            }
-        });
         Theme::update(cx, |theme| {
-            theme.apply_config(&config);
-            // Keep the focused border tint, but omit KIT's outer focus ring.
-            theme.focus_ring = false;
-            if let Some(highlight) = highlight {
-                theme.highlight_theme = highlight;
-            }
+            self.apply_colors(&config, theme);
             let selected =
                 deepen_list_selection(theme.list_active, theme.foreground, theme.is_dark());
             theme.list_active = selected;
@@ -275,6 +262,18 @@ impl ThemePackage {
             theme.font_size = px(interface_rem_size(ui_font_size));
             theme.mono_font_size = px(code_font_size);
         });
+    }
+
+    fn apply_colors(&self, config: &Rc<ThemeConfig>, theme: &mut Theme) {
+        theme.apply_config(config);
+        theme.focus_ring = false;
+        if config.highlight.is_none() {
+            theme.highlight_theme = if self.is_dark() {
+                HighlightTheme::default_dark()
+            } else {
+                HighlightTheme::default_light()
+            };
+        }
     }
 
     /// Derive the package chrome with one user-selected corner scale. Every
@@ -541,6 +540,18 @@ mod tests {
     }
 
     #[test]
+    fn picker_samples_the_installed_colors_for_each_package() {
+        for package in catalog() {
+            let preview = package.preview_theme();
+            let (background, primary) = package.swatch();
+            assert_eq!(primary, preview.primary, "{}", package.id);
+            assert_eq!(background, package.terminal_sample()[0]);
+            assert_eq!(preview.is_dark(), package.is_dark());
+            assert_eq!(preview.highlight_theme.appearance, package.mode());
+        }
+    }
+
+    #[test]
     fn tide_and_sea_salt_keep_code_and_terminal_text_legible() {
         for id in ["tide", "sea-salt"] {
             let theme = get(id).unwrap();
@@ -557,6 +568,15 @@ mod tests {
                 );
             }
             let rgb = |color: Hsla| u32::from(color.to_rgb()) >> 8;
+            let ui = theme.preview_theme();
+            for (text, surface) in [
+                (ui.primary_foreground, ui.primary),
+                (ui.primary, ui.background),
+                (ui.sidebar_accent_foreground, ui.sidebar_accent),
+                (ui.muted_foreground, ui.popover),
+            ] {
+                assert!(contrast(rgb(text), rgb(surface)) >= 4.5, "{id}");
+            }
             let editor = theme.chrome.highlight.as_ref().expect("syntax palette");
             let active_line = rgb(editor.editor_active_line.unwrap());
             for token in [
