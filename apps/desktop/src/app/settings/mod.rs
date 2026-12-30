@@ -17,7 +17,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{DeckApp, Overlay, PaneItem, Space, shortcut_can_record};
+use super::shortcuts::shortcut_can_record;
+use super::{DeckApp, Overlay, PaneItem, Space};
 use crate::i18n::{tr, tr_args};
 use crate::prefs::{self, Prefs};
 use crate::server_backend::ServerFs;
