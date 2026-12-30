@@ -1,10 +1,7 @@
 //! The picker owns a local preview. Only a click or Enter writes preferences.
 use super::*;
 use crate::theme::{self, ThemePackage};
-use gpui_kit::component::{
-    Theme,
-    popover::{Popover, PopoverState},
-};
+use gpui_kit::component::popover::{Popover, PopoverState};
 
 pub(super) fn setting() -> SettingItem {
     let field = SettingField::<SharedString>::render(|options, window, cx| {
@@ -30,7 +27,6 @@ pub(super) fn setting() -> SettingItem {
                     focus: focus.clone(),
                     popover,
                     preview: selected,
-                    colors: selected.preview_theme(),
                 })
             })
     });
@@ -45,7 +41,6 @@ struct Picker {
     focus: FocusHandle,
     popover: WeakEntity<PopoverState>,
     preview: &'static ThemePackage,
-    colors: Theme,
 }
 
 fn column(dark: bool) -> impl Iterator<Item = (usize, &'static ThemePackage)> {
@@ -78,7 +73,6 @@ impl Picker {
     fn preview(&mut self, item: &'static ThemePackage, cx: &mut Context<Self>) {
         if self.preview.id != item.id {
             self.preview = item;
-            self.colors = item.preview_theme();
             cx.notify();
         }
     }
@@ -146,6 +140,15 @@ impl Picker {
                     })
                     .child(
                         h_flex()
+                            .when(self.preview.id == item.id, |row| {
+                                row.debug_selector(|| {
+                                    if selected {
+                                        "theme-preview-current".into()
+                                    } else {
+                                        "theme-preview-candidate".into()
+                                    }
+                                })
+                            })
                             .w_full()
                             .gap_2()
                             .child(swatch(item, cx))
@@ -178,8 +181,6 @@ impl Render for Picker {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .w(px(width).min(window.viewport_size().width - px(64.0)))
-            .gap_2()
-            .child(sample(self.preview, &self.colors, cx))
             .child(
                 h_flex()
                     .items_start()
@@ -204,129 +205,4 @@ fn swatch(item: &ThemePackage, cx: &App) -> Div {
         ))
         .border_1()
         .border_color(cx.theme().foreground.opacity(0.15))
-}
-
-/// Reuse one small workspace so every palette is compared against identical content.
-fn sample(item: &ThemePackage, theme: &Theme, cx: &App) -> Div {
-    let [background, foreground, cursor, command] = item.terminal_sample();
-    let editor_style = &theme.highlight_theme.style;
-    let syntax = &editor_style.syntax;
-    let font_size = (cx.global::<Prefs>().ui_font_size * 0.85).clamp(12.0, 16.0);
-    let radius = (cx.theme().radius - px(1.0)).max(px(0.0));
-    let token = |kind: &str, text: &'static str| {
-        div()
-            .text_color(
-                syntax
-                    .style(kind)
-                    .and_then(|s| s.color)
-                    .unwrap_or(theme.foreground),
-            )
-            .child(text)
-    };
-    let file = |icon, name: &'static str, active| {
-        h_flex()
-            .h(px(24.0))
-            .px(px(7.0))
-            .gap(px(6.0))
-            .rounded(px(4.0))
-            .when(active, |row| {
-                row.bg(theme.sidebar_accent)
-                    .text_color(theme.sidebar_accent_foreground)
-            })
-            .child(Icon::new(icon).size(px(13.0)))
-            .child(name)
-    };
-    let tree = v_flex()
-        .flex_none()
-        .w(px(font_size * 10.5))
-        .h_full()
-        .justify_center()
-        .px(px(7.0))
-        .gap(px(2.0))
-        .bg(theme.sidebar)
-        .rounded_tl(radius)
-        .rounded_bl(radius)
-        .text_color(theme.sidebar_foreground)
-        .border_r_1()
-        .border_color(theme.sidebar_border)
-        .child(file(IconName::FolderOpen, "cob-deck", false))
-        .child(file(IconName::FileCode, "main.rs", true))
-        .child(file(IconName::FileCog, "Cargo.toml", false));
-    let code_line = |n: &'static str| {
-        h_flex().child(
-            div()
-                .w(px(25.0))
-                .text_color(
-                    editor_style
-                        .editor_line_number
-                        .unwrap_or(theme.muted_foreground),
-                )
-                .child(n),
-        )
-    };
-    let editor = v_flex()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .text_color(editor_style.editor_foreground.unwrap_or(theme.foreground))
-        .font_family(crate::fonts::family())
-        .child(
-            v_flex()
-                .flex_1()
-                .justify_center()
-                .pl(px(16.0))
-                .line_height(px(font_size * 1.46))
-                .child(
-                    code_line("1")
-                        .child(token("keyword", "fn "))
-                        .child(token("function", "main"))
-                        .child("() {"),
-                )
-                .child(
-                    code_line("2")
-                        .child(token("function", "  println!"))
-                        .child("(")
-                        .child(token("string", "\"CobDeck\""))
-                        .child(");"),
-                )
-                .child(code_line("3").child("}")),
-        )
-        .child(
-            h_flex()
-                .h(px(32.0))
-                .px(px(14.0))
-                .gap(px(7.0))
-                .border_t_1()
-                .border_color(theme.border)
-                .bg(background)
-                .rounded_br(radius)
-                .text_color(foreground)
-                .child(
-                    Icon::new(IconName::ChevronRight)
-                        .size(px(14.0))
-                        .text_color(cursor),
-                )
-                .child(div().text_color(command).child("cargo"))
-                .child("run")
-                .child(div().w(px(6.0)).h(px(13.0)).bg(cursor)),
-        );
-    h_flex()
-        .debug_selector(|| {
-            if item.id == cx.global::<Prefs>().theme_package().id {
-                "theme-preview-current".into()
-            } else {
-                "theme-preview-candidate".into()
-            }
-        })
-        .h(px(54.0 + font_size * 5.0))
-        .w_full()
-        .flex_none()
-        .text_size(px(font_size))
-        .bg(theme.background)
-        .rounded(cx.theme().radius)
-        .overflow_hidden()
-        .border_1()
-        .border_color(cx.theme().border)
-        .child(tree)
-        .child(editor)
 }

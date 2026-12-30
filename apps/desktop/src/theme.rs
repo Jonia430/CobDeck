@@ -199,8 +199,8 @@ impl ThemePackage {
         self.terminal.selection
     }
 
-    /// Render a sample without touching the currently installed theme.
-    pub fn preview_theme(&self) -> Theme {
+    #[cfg(test)]
+    fn preview_theme(&self) -> Theme {
         let mut theme = Theme::default();
         self.apply_colors(&Rc::new(self.chrome.clone()), &mut theme);
         theme
@@ -218,11 +218,6 @@ impl ThemePackage {
             gpui_kit::rgb(self.terminal.background).into(),
             gpui_kit::rgb(primary).into(),
         )
-    }
-
-    pub fn terminal_sample(&self) -> [Hsla; 4] {
-        let t = self.terminal;
-        [t.background, t.foreground, t.cursor, t.ansi[3]].map(|value| gpui_kit::rgb(value).into())
     }
 
     /// The colour of FILES tree icons. Falls back to the theme's `primary`
@@ -545,7 +540,10 @@ mod tests {
             let preview = package.preview_theme();
             let (background, primary) = package.swatch();
             assert_eq!(primary, preview.primary, "{}", package.id);
-            assert_eq!(background, package.terminal_sample()[0]);
+            assert_eq!(
+                background,
+                Hsla::from(gpui_kit::rgb(package.terminal.background))
+            );
             assert_eq!(preview.is_dark(), package.is_dark());
             assert_eq!(preview.highlight_theme.appearance, package.mode());
         }
