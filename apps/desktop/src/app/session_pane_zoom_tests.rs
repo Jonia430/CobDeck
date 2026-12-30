@@ -1,8 +1,12 @@
 use super::{
-    DeckApp, Layout, LayoutStore, PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnapshot,
-    PaneKindTag, PaneNode, Prefs, SharedString, Space, SplitDirection, TabDrag, TabLayout,
-    TabLayoutDropPreview, WorkspaceSet, pane_dock_key, prefs,
+    DeckApp, PaneKindTag, Space, TabDrag, TabLayoutDropPreview, pane_dock_key,
 };
+use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
+use cob_workspace::WorkspaceSet;
+use crate::layout_store::LayoutStore;
+use crate::pane_dock::{PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnapshot};
+use crate::prefs::{self, Prefs};
+use gpui_kit::SharedString;
 use crate::editor::EditorPane;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use std::{cell::RefCell, rc::Rc};

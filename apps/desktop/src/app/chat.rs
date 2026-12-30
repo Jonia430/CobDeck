@@ -1,4 +1,12 @@
-use super::*;
+use super::{DeckApp, PaneItem, PaneKind, PaneKindTag, Space};
+use crate::backend::Backend;
+use crate::i18n::tr;
+use cob_layout::{SplitDirection, TabLayout};
+use gpui_kit::component::{WindowExt as _, notification::Notification};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use std::collections::HashSet;
+use crate::chat_pane::{ChatPane, ChatPaneEvent};
 use cob_server_protocol::ChatRecord;
 
 impl DeckApp {
