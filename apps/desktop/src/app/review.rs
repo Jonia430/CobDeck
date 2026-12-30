@@ -1,6 +1,9 @@
-use super::*;
+use super::DeckApp;
 use crate::backend::RepoCommand;
+use crate::diff_pane::{DiffPane, DiffPaneEvent};
+use crate::i18n::tr;
 use cob_server_protocol::GitIntegrationAction;
+use gpui_kit::{Context, Entity, Window};
 
 impl DeckApp {
     pub(super) fn on_diff_event(
