@@ -21,6 +21,11 @@ use cob_server_protocol::{
     RestoreTrashParams, TextEncoding as ProtocolTextEncoding, TransferFileParams, WriteFileParams,
 };
 use std::path::PathBuf;
+use cob_search::SearchOptions;
+use cob_server_protocol::{
+    FileFindHit, FilesFindParams, FilesFindResult, FilesSearchParams, FilesSearchResult,
+    METHOD_FILES_FIND, METHOD_FILES_SEARCH, SearchOptionsParams,
+};
 use super::*;
 use cob_server_protocol::FileSearchHit;
 use std::collections::HashMap;
