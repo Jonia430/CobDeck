@@ -6,6 +6,8 @@
 //! `COBDECK_STATE_DIR` overrides the location for tests and portable runs.
 //! `COBDECK_V1_STATE_DIR` remains a compatibility alias.
 
+mod change;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -567,7 +569,7 @@ impl Default for PersistedPrefs {
 
 /// The 1.0 global preferences. Every setting is applied through [`update`], so
 /// the theme, the panes and the persisted file change together.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Prefs {
     pub theme: SharedString,
     /// Applied to every themed radius token, so changing themes cannot make
@@ -972,16 +974,14 @@ fn load() -> Prefs {
     migrate_persisted_defaults(&mut persisted);
     let terminal_selection =
         migrate_terminal_selection(persisted.terminal_selection, persisted.copy_on_select);
-    let mut shortcuts = persisted.shortcuts;
-    normalize_shortcuts(&mut shortcuts);
-    Prefs {
+    let mut prefs = Prefs {
         theme: crate::theme::normalize_id(&persisted.theme).into(),
-        corner_radius: normalize_corner_radius(persisted.corner_radius),
-        terminal_font_size: persisted.terminal_font_size.clamp(8.0, 32.0),
+        corner_radius: persisted.corner_radius,
+        terminal_font_size: persisted.terminal_font_size,
         terminal_font_family: persisted.terminal_font_family,
         ui_font_family: persisted.ui_font_family,
-        ui_font_size: persisted.ui_font_size.clamp(11.0, 22.0),
-        code_font_size: persisted.code_font_size.clamp(8.0, 32.0),
+        ui_font_size: persisted.ui_font_size,
+        code_font_size: persisted.code_font_size,
         diff_mode: persisted.diff_mode,
         auto_save: persisted.auto_save,
         preview_tabs: persisted.preview_tabs,
@@ -991,17 +991,15 @@ fn load() -> Prefs {
         terminal_middle_click: persisted.terminal_middle_click,
         default_terminal_line_timestamps: persisted.default_terminal_line_timestamps,
         terminal_title_buttons: normalize_terminal_title_buttons(persisted.terminal_title_buttons),
-        shortcuts,
+        shortcuts: persisted.shortcuts,
         status_motion: persisted.status_motion,
         agent_notifications: persisted.agent_notifications,
         default_chat_agent: persisted.default_chat_agent,
         remember_ssh_sessions: persisted.remember_ssh_sessions,
         recent_current_host_only: persisted.recent_current_host_only,
         show_hidden_files: persisted.show_hidden_files,
-        language: crate::i18n::normalize(&persisted.language).to_string(),
-        sidebar_workspaces_ratio: persisted
-            .sidebar_workspaces_ratio
-            .clamp(MIN_SIDEBAR_WORKSPACES_RATIO, MAX_SIDEBAR_WORKSPACES_RATIO),
+        language: persisted.language,
+        sidebar_workspaces_ratio: persisted.sidebar_workspaces_ratio,
         update_source: persisted.update_source,
         auto_check_updates: persisted.auto_check_updates,
         window_width: persisted
@@ -1010,10 +1008,11 @@ fn load() -> Prefs {
         window_height: persisted
             .window_height
             .filter(|size| size.is_finite() && *size > 0.0),
-        workspace_session_idle_days: normalize_workspace_session_idle_days(
-            persisted.workspace_session_idle_days,
-        ),
-    }
+        workspace_session_idle_days: persisted.workspace_session_idle_days,
+    };
+    prefs.normalize_values();
+    normalize_shortcuts(&mut prefs.shortcuts);
+    prefs
 }
 
 fn migrate_terminal_selection(
@@ -1079,26 +1078,22 @@ pub fn install(cx: &mut App) {
     cx.set_global(TerminalZoom::default());
 }
 
-/// Change one preference, persist it and publish the new global so the shell's
-/// `observe_global::<Prefs>` handler re-styles open panes.
+/// Persist and publish a normalized change once. Locale-only changes still
+/// refresh all windows, just as gpui-kit's theme update does.
 pub fn update(cx: &mut App, change: impl FnOnce(&mut Prefs)) {
-    let mut prefs = cx.global::<Prefs>().clone();
-    change(&mut prefs);
-    prefs.corner_radius = normalize_corner_radius(prefs.corner_radius);
-    prefs.terminal_font_size = prefs.terminal_font_size.clamp(8.0, 32.0);
-    prefs.ui_font_size = prefs.ui_font_size.clamp(11.0, 22.0);
-    prefs.code_font_size = prefs.code_font_size.clamp(8.0, 32.0);
-    prefs.sidebar_workspaces_ratio = prefs
-        .sidebar_workspaces_ratio
-        .clamp(MIN_SIDEBAR_WORKSPACES_RATIO, MAX_SIDEBAR_WORKSPACES_RATIO);
-    prefs.language = crate::i18n::normalize(&prefs.language).to_string();
-    prefs.workspace_session_idle_days =
-        normalize_workspace_session_idle_days(prefs.workspace_session_idle_days);
-    normalize_shortcuts(&mut prefs.shortcuts);
-    save(&prefs);
-    crate::i18n::set_language(&prefs.language);
-    apply_theme(&prefs, cx);
-    cx.set_global(prefs);
+    let Some(update) = change::Update::prepare(cx.global::<Prefs>(), change) else {
+        return;
+    };
+    save(&update.next);
+    if update.language_changed {
+        crate::i18n::set_language(&update.next.language);
+    }
+    if update.theme_changed {
+        apply_theme(&update.next, cx);
+    } else if update.language_changed {
+        cx.refresh_windows();
+    }
+    cx.set_global(update.next);
 }
 
 /// The size the window opens at: the size the last run left, clamped so a
@@ -1119,20 +1114,7 @@ pub fn initial_window_size(prefs: &Prefs, display_width: f32, display_height: f3
 /// Record the windowed size for the next launch. The theme and the fonts are
 /// untouched, so no window needs restyling; only a real change is written.
 pub fn save_window_size(cx: &mut App, width: f32, height: f32) {
-    let mut prefs = cx.global::<Prefs>().clone();
-    let unchanged = prefs
-        .window_width
-        .is_some_and(|saved| (saved - width).abs() <= 2.0)
-        && prefs
-            .window_height
-            .is_some_and(|saved| (saved - height).abs() <= 2.0);
-    if unchanged {
-        return;
-    }
-    prefs.window_width = Some(width);
-    prefs.window_height = Some(height);
-    save(&prefs);
-    cx.set_global(prefs);
+    update(cx, |prefs| prefs.set_window_size(width, height));
 }
 
 /// Apply the selected theme package and the interface scale to the gpui-kit
