@@ -8,10 +8,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use cob_server_protocol::{
@@ -32,10 +30,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+mod command;
+pub use command::{CommandConnection, connect_command};
 mod agent;
 mod runtime;
 mod host;
@@ -973,78 +972,6 @@ pub struct WelcomeView {
     pub platform: cob_server_protocol::PlatformInfo,
     pub capabilities: Vec<String>,
     pub heartbeat_interval_ms: u64,
-}
-
-/// Spawn a local server process and handshake over its stdio.
-pub struct CommandConnection {
-    pub client: Client,
-    pub welcome: WelcomeView,
-    pub child: Child,
-}
-
-/// Spawn `command` with piped stdio and connect a client to it.
-pub async fn connect_command(
-    command: &mut Command,
-    identity: ClientIdentity,
-) -> Result<CommandConnection, ClientError> {
-    command
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn()?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| ClientError::Io(io::Error::other("child process has no stdin pipe")))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| ClientError::Io(io::Error::other("child process has no stdout pipe")))?;
-    let stream = ChildIo { stdin, stdout };
-    match Client::connect(stream, identity).await {
-        Ok((client, welcome)) => Ok(CommandConnection {
-            client,
-            welcome,
-            child,
-        }),
-        Err(error) => {
-            let _ = child.kill().await;
-            Err(error)
-        }
-    }
-}
-
-struct ChildIo {
-    stdin: ChildStdin,
-    stdout: ChildStdout,
-}
-
-impl AsyncRead for ChildIo {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stdout).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for ChildIo {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stdin).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stdin).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stdin).poll_shutdown(cx)
-    }
 }
 
 fn decode_download_chunk(chunk: &FileChunk) -> Result<Vec<u8>, ClientError> {

@@ -253,12 +253,6 @@ async fn expect_download_finish(server: &mut ScriptServer) {
     server.reply_ok(id, &OperationResult::ok()).await;
 }
 
-#[test]
-fn child_io_is_send() {
-    fn assert_send<T: Send>() {}
-    assert_send::<ChildIo>();
-}
-
 #[tokio::test]
 async fn resume_download_appends_missing_chunks_from_partial() {
     let payload = b"abcdefghijklmnopqrstuvwxyz";
