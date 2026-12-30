@@ -1,27 +1,55 @@
 //! Convert the preferences file to normalized runtime settings and back.
 //! The defaults marker only controls one-time product migrations.
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use super::{
     PREFERENCES_DEFAULTS_VERSION, PersistedPrefs, Prefs, migrate_persisted_defaults,
     migrate_terminal_selection, normalize_shortcuts, normalize_terminal_title_buttons,
 };
 
-pub(super) fn load(path: &Path) -> Prefs {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Prefs::default();
-    };
-    let Ok(persisted) = serde_json::from_slice::<PersistedPrefs>(&bytes) else {
-        log::warn!("1.0 prefs: ignoring unreadable {}", path.display());
-        return Prefs::default();
-    };
-    persisted.into()
+/// Only a successful initial read, first run or completed recovery enables
+/// writes. Defaults from a transient I/O error must never replace the original.
+pub(super) struct PreferenceFile(Option<PathBuf>);
+
+impl PreferenceFile {
+    pub(super) fn open(path: PathBuf) -> (Self, Prefs) {
+        match load(&path) {
+            Ok(prefs) => (Self(Some(path)), prefs),
+            Err(error) => {
+                log::warn!(
+                    "cannot load or preserve {}, preferences will remain in memory: {error}",
+                    path.display()
+                );
+                (Self(None), Prefs::default())
+            }
+        }
+    }
+
+    pub(super) fn save(&self, prefs: &Prefs) -> io::Result<()> {
+        if let Some(path) = &self.0 {
+            let bytes = serde_json::to_vec_pretty(&PersistedPrefs::from(prefs))?;
+            cob_persist::write_atomic(path, &bytes)?;
+        }
+        Ok(())
+    }
 }
 
-pub(super) fn save(path: &Path, prefs: &Prefs) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(&PersistedPrefs::from(prefs))?;
-    cob_persist::write_atomic(path, &bytes)
+fn load(path: &Path) -> io::Result<Prefs> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Prefs::default()),
+        Err(error) => return Err(error),
+    };
+    match serde_json::from_slice::<PersistedPrefs>(&bytes) {
+        Ok(persisted) => Ok(persisted.into()),
+        Err(_) => {
+            let backup = cob_persist::move_aside(path)?;
+            log::warn!("invalid preferences moved to {}", backup.display());
+            Ok(Prefs::default())
+        }
+    }
 }
 
 impl From<PersistedPrefs> for Prefs {
@@ -114,15 +142,49 @@ impl From<&Prefs> for PersistedPrefs {
 
 #[cfg(test)]
 mod tests {
-    use super::{PREFERENCES_DEFAULTS_VERSION, Prefs, load, save};
+    use super::{PREFERENCES_DEFAULTS_VERSION, PreferenceFile, Prefs, load};
     use cob_config::TerminalSelectionAction;
     use std::fs;
+
+    #[test]
+    fn malformed_preferences_survive_a_later_settings_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        fs::write(&path, b"{bad").unwrap();
+        let (file, mut prefs) = PreferenceFile::open(path.clone());
+        assert_eq!(prefs, Prefs::default());
+        let backup = dir
+            .path()
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_ne!(path, backup);
+        prefs.terminal_font_size = 17.0;
+        file.save(&prefs).unwrap();
+        assert_eq!(load(&path).unwrap(), prefs);
+        assert_eq!(fs::read(backup).unwrap(), b"{bad");
+    }
+
+    #[test]
+    fn an_io_error_does_not_authorize_a_later_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        fs::create_dir(&path).unwrap();
+        let (file, prefs) = PreferenceFile::open(path.clone());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"original").unwrap();
+        file.save(&prefs).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+    }
 
     #[test]
     fn legacy_preferences_round_trip_through_the_current_wire_format() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("prefs.json");
-        assert_eq!(load(&path), Prefs::default());
+        assert_eq!(load(&path).unwrap(), Prefs::default());
         assert!(!path.exists());
         let legacy = br#"{
             "copy_on_select": false, "terminal_line_timestamps": true,
@@ -131,7 +193,7 @@ mod tests {
             "language": "en", "terminal_title_buttons": ["close", "zoom", "close"]
         }"#;
         fs::write(&path, legacy).unwrap();
-        let prefs = load(&path);
+        let (file, prefs) = PreferenceFile::open(path.clone());
         assert_eq!(fs::read(&path).unwrap(), legacy);
         assert_eq!(prefs.terminal_selection, TerminalSelectionAction::KeepOnly);
         assert!(prefs.default_terminal_line_timestamps);
@@ -141,7 +203,7 @@ mod tests {
         assert_eq!(prefs.window_width, None);
         assert_eq!(prefs.window_height, Some(750.0));
         assert_eq!(prefs.language, "en");
-        save(&path, &prefs).unwrap();
+        file.save(&prefs).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["defaults_version"], PREFERENCES_DEFAULTS_VERSION);
         assert!(saved.get("copy_on_select").is_none());
@@ -150,6 +212,6 @@ mod tests {
             saved["terminal_title_buttons"],
             serde_json::json!(["zoom", "close"])
         );
-        assert_eq!(load(&path), prefs);
+        assert_eq!(load(&path).unwrap(), prefs);
     }
 }

@@ -629,6 +629,7 @@ pub struct Prefs {
 }
 
 impl Global for Prefs {}
+impl Global for storage::PreferenceFile {}
 
 impl Default for Prefs {
     fn default() -> Self {
@@ -945,7 +946,8 @@ fn migrate_terminal_selection(
 
 /// Load the prefs, install them as the global and apply the gpui-kit theme.
 pub fn install(cx: &mut App) {
-    let prefs = storage::load(&prefs_path());
+    let (file, prefs) = storage::PreferenceFile::open(prefs_path());
+    cx.set_global(file);
     crate::i18n::set_language(&prefs.language);
     apply_theme(&prefs, cx);
     cx.set_global(prefs);
@@ -958,7 +960,7 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Prefs)) {
     let Some(update) = change::Update::prepare(cx.global::<Prefs>(), change) else {
         return;
     };
-    if let Err(error) = storage::save(&prefs_path(), &update.next) {
+    if let Err(error) = cx.global::<storage::PreferenceFile>().save(&update.next) {
         log::warn!("1.0 prefs: write failed: {error}");
     }
     if update.language_changed {
