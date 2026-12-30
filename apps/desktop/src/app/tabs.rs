@@ -1218,6 +1218,7 @@ impl DeckApp {
                 let has_right = active_target
                     .as_ref()
                     .is_some_and(|(_, _, index)| *index + 1 < tab_count);
+                let close_target = active_target.as_ref().map(|(id, _, _)| id.clone());
                 let rename_target = active_target.map(|(tab_id, title, _)| (tab_id, title));
                 menu.item(
                     PopupMenuItem::new(tr("新建标签页"))
@@ -1243,16 +1244,15 @@ impl DeckApp {
                 .item(
                     PopupMenuItem::new(tr("关闭标签"))
                         .icon(IconName::Close)
+                        .disabled(close_target.is_none())
                         .on_click(move |_, window, cx| {
                             let _ = close_tab.update(cx, |this, cx| {
-                                let index = this
-                                    .current_space()
-                                    .and_then(|space| {
-                                        let active = space.layout.active_tab.as_deref()?;
-                                        space.layout.tabs.iter().position(|tab| tab.id == active)
-                                    })
-                                    .unwrap_or(0);
-                                this.close_tab(index, window, cx);
+                                if let Some(index) = this.current_space().and_then(|space| {
+                                    let target = close_target.as_deref()?;
+                                    space.layout.tabs.iter().position(|tab| tab.id == target)
+                                }) {
+                                    this.close_tab(index, window, cx);
+                                }
                             });
                         }),
                 )
