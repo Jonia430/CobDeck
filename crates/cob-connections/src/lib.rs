@@ -308,14 +308,14 @@ impl RecentStore {
     /// [`Loaded::warnings`] so the shell can tell the user instead of losing
     /// the list silently.
     pub fn load(path: &Path) -> Loaded<Self> {
-        let (text, mut warnings) = read_text(path, "recent");
-        let Some(text) = text else {
+        let (bytes, mut warnings) = read_bytes(path, "recent");
+        let Some(bytes) = bytes else {
             return Loaded {
                 store: Self::default(),
                 warnings,
             };
         };
-        let store = match serde_json::from_str::<Self>(&text) {
+        let store = match serde_json::from_slice::<Self>(&bytes) {
             Ok(mut store) => {
                 // A newer build may store fields this binary does not know.
                 // Loading and re-saving would erase them, so keep the file
@@ -339,7 +339,7 @@ impl RecentStore {
                 store
             }
             Err(error) => {
-                warnings.push(broken_warning(path, "recent", &error.to_string()));
+                warnings.push(invalid_json(path, "recent", &error));
                 Self::default()
             }
         };
@@ -844,14 +844,14 @@ impl SavedSessions {
 
     /// Load saved profiles and report any recovery. See [`RecentStore::load`].
     pub fn load(path: &Path) -> Loaded<Self> {
-        let (text, mut warnings) = read_text(path, "SSH session");
-        let Some(text) = text else {
+        let (bytes, mut warnings) = read_bytes(path, "SSH session");
+        let Some(bytes) = bytes else {
             return Loaded {
                 store: Self::default(),
                 warnings,
             };
         };
-        let store = match serde_json::from_str::<Self>(&text) {
+        let store = match serde_json::from_slice::<Self>(&bytes) {
             Ok(mut store) => {
                 if store.version > SESSIONS_VERSION {
                     warnings.push(broken_warning(
@@ -887,7 +887,7 @@ impl SavedSessions {
                 store
             }
             Err(error) => {
-                warnings.push(broken_warning(path, "SSH session", &error.to_string()));
+                warnings.push(invalid_json(path, "SSH session", &error));
                 Self::default()
             }
         };
@@ -964,9 +964,9 @@ fn same_remote_path(left: &str, right: &str) -> bool {
 }
 
 /// Read one store. A missing file is a first run, not a problem to report.
-fn read_text(path: &Path, label: &str) -> (Option<String>, Vec<LoadWarning>) {
-    match fs::read_to_string(path) {
-        Ok(text) => (Some(text), Vec::new()),
+fn read_bytes(path: &Path, label: &str) -> (Option<Vec<u8>>, Vec<LoadWarning>) {
+    match fs::read(path) {
+        Ok(bytes) => (Some(bytes), Vec::new()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, Vec::new()),
         Err(error) => (
             None,
@@ -977,6 +977,13 @@ fn read_text(path: &Path, label: &str) -> (Option<String>, Vec<LoadWarning>) {
             }],
         ),
     }
+}
+
+// Serde errors can quote arbitrary field values, including a misplaced
+// ciphertext. Neither a log entry nor a user-facing notice needs the value.
+fn invalid_json(path: &Path, label: &str, error: &serde_json::Error) -> LoadWarning {
+    let reason = format!("JSON at line {}, column {}", error.line(), error.column());
+    broken_warning(path, label, &reason)
 }
 
 fn broken_warning(path: &Path, label: &str, error: &str) -> LoadWarning {
@@ -1003,15 +1010,8 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 /// Move an unusable store aside. Returns the backup path when the rename
 /// succeeded, so the load result can point the user at it.
 fn backup_broken(path: &Path, label: &str, error: &str) -> Option<PathBuf> {
-    let backup = path.with_file_name(format!(
-        "{}.broken-{}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("store.json"),
-        now_secs()
-    ));
-    match fs::rename(path, &backup) {
-        Ok(()) => {
+    match cob_persist::move_aside(path) {
+        Ok(backup) => {
             log::warn!(
                 "{label} state was invalid ({error}); moved to {}",
                 backup.display()
@@ -1526,6 +1526,29 @@ mod tests {
 
         loaded.clear_secret(&id).unwrap();
         assert!(!loaded.get(&id).unwrap().has_secret());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_session_data_is_preserved_without_echoing_payloads_in_warnings() {
+        let dir = temp_dir("session-warning");
+        let path = dir.join("ssh-sessions.json");
+        let bad = br#"{"version":2,"sessions":[{"id":"s1","port":"dpapi:v1:private-value"}]}"#;
+        fs::write(&path, bad).unwrap();
+        let loaded = SavedSessions::load(&path);
+        assert!(loaded.store.is_empty());
+        assert_eq!(loaded.warnings.len(), 1);
+        let warning = &loaded.warnings[0];
+        assert!(warning.message.contains("line"));
+        assert!(!warning.message.contains("private-value"));
+        assert!(!format!("{loaded:?}").contains("dpapi:"));
+        assert_eq!(fs::read(warning.backup.as_ref().unwrap()).unwrap(), bad);
+
+        fs::write(&path, [0xff, 0x00]).unwrap();
+        let second = SavedSessions::load(&path);
+        let backup = second.warnings[0].backup.as_ref().unwrap();
+        assert_eq!(fs::read(backup).unwrap(), [0xff, 0x00]);
+        assert_eq!(fs::read(warning.backup.as_ref().unwrap()).unwrap(), bad);
         let _ = fs::remove_dir_all(dir);
     }
 
