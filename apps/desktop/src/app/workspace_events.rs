@@ -3,6 +3,7 @@
 use super::DeckApp;
 use crate::file_ops::parent_of;
 use crate::prefs::Prefs;
+use crate::server_backend::EventSubscription;
 use crate::server_events::{
     BackfillDecision, EventDecision, ServerEventAction, ServerEventCursor, ServerEventGuard,
     WatchBatch, guard_is_current, subscription_topics,
@@ -93,17 +94,18 @@ impl DeckApp {
             .start(&self.host.active_ws, self.host_generation);
         let topics = subscription_topics();
         cx.spawn_in(window, async move |this, cx| {
-            let mut subscription = match server.subscribe_events(topics.clone()).resolve().await {
-                Ok(subscription) => subscription,
-                Err(error) => {
-                    log::warn!("1.0 server events: subscribe failed: {error}");
-                    let guard = guard.clone();
-                    let _ = this.update_in(cx, move |this, _window, _cx| {
-                        this.server_events.finished(&guard);
-                    });
-                    return;
-                }
-            };
+            let mut subscription: EventSubscription =
+                match server.subscribe_events(topics.clone()).resolve().await {
+                    Ok(subscription) => subscription,
+                    Err(error) => {
+                        log::warn!("1.0 server events: subscribe failed: {error}");
+                        let guard = guard.clone();
+                        let _ = this.update_in(cx, move |this, _window, _cx| {
+                            this.server_events.finished(&guard);
+                        });
+                        return;
+                    }
+                };
             // A stop requested while `events.subscribe` was in flight still
             // has to remove the server-side topic filter before exiting.
             if !matches!(stop_rx.try_recv(), Err(async_channel::TryRecvError::Empty)) {

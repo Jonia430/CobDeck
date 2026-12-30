@@ -7,6 +7,7 @@ use cob_server_protocol::{
     METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG,
     METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE,
 };
+use cob_server_protocol::{EventsSinceParams, EventsSinceResult};
 use super::*;
 use cob_server_protocol::FileSearchHit;
 use std::collections::HashMap;
