@@ -1063,6 +1063,7 @@ where
     tokio::spawn(async move {
         let mut reader = BufReader::new(reader);
         let mut handshaked = false;
+        let mut parts = HashMap::<u64, String>::new();
         loop {
             let frame = match read_frame_async(&mut reader).await {
                 Ok(Some(frame)) => frame,
@@ -1141,7 +1142,28 @@ where
                         break;
                     }
                 }
-                ServerMessage::Response { id, result, error } => {
+                ServerMessage::Response { id, mut result, mut error } => {
+                    if error.is_none()
+                        && let Some(value) = &result
+                        && let Some(part) = value.get("_cob_git_part").and_then(Value::as_str)
+                    {
+                        if !shared.pending.lock().await.contains_key(&id) {
+                            parts.remove(&id);
+                            continue;
+                        }
+                        parts.entry(id).or_default().push_str(part);
+                        if value.get("last").and_then(Value::as_bool) == Some(false) {
+                            continue;
+                        }
+                        match serde_json::from_str(&parts.remove(&id).unwrap()) {
+                            Ok(value) => result = Some(value),
+                            Err(e) => {
+                                result = None;
+                                error = Some(ProtocolError::new(ErrorCode::MalformedFrame, e.to_string()));
+                            }
+                        }
+                    }
+                    parts.remove(&id);
                     let sender = shared.pending.lock().await.remove(&id);
                     if let Some(sender) = sender {
                         let outcome = match (result, error) {
@@ -1905,6 +1927,21 @@ mod tests {
         }
         assert!(progress.is_empty(), "unexpected progress: {progress:?}");
         client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_git_patch_round_trips_across_frames() {
+        let (client, server) = scripted_client(|mut server| async move {
+            let (id, _) = server.expect_request("git.show").await;
+            let mut wire = Vec::new();
+            let patch = "+\u{6587}\n".repeat(MAX_FRAME_BYTES / 5 + 1);
+            cob_server_protocol::write_git_result(&mut wire, id, json!({"patch":patch})).unwrap();
+            server.writer.write_all(&wire).await.unwrap();
+        })
+        .await;
+        let result = client.request("git.show", json!({})).await.unwrap();
+        assert_eq!(result["patch"], "+\u{6587}\n".repeat(MAX_FRAME_BYTES / 5 + 1));
         server.await.unwrap();
     }
 

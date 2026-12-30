@@ -47,10 +47,6 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// expansion keeps the resulting JSON frame below [`MAX_FRAME_BYTES`].
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Largest unified patch text returned by `git.show` (after which the patch
-/// is truncated).
-pub const MAX_PATCH_BYTES: usize = 2 * 1024 * 1024;
-
 /// Largest raw payload carried by one file transfer chunk. Base64 expansion
 /// keeps one JSON frame comfortably below [`MAX_FRAME_BYTES`].
 pub const MAX_FILE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -1196,7 +1192,7 @@ pub struct GitShowResult {
     /// Full commit message: subject, blank line, body.
     pub message: String,
     pub patch: String,
-    /// The patch was cut at [`MAX_PATCH_BYTES`].
+    /// Whether the server returned an incomplete patch.
     pub truncated: bool,
 }
 
@@ -1560,6 +1556,34 @@ pub fn write_message<W: Write, T: Serialize>(
     bytes.push(b'\n');
     writer.write_all(&bytes)?;
     writer.flush()?;
+    Ok(())
+}
+
+/// A large Git result travels as consecutive response frames with the same id.
+/// Split the serialized result on UTF-8 boundaries before escaping it again.
+pub fn write_git_result<W: Write>(out: &mut W, id: u64, value: Value) -> Result<(), FrameError> {
+    let response = ServerMessage::response_ok(id, value);
+    match write_message(out, &response) {
+        Err(FrameError::TooLarge { .. }) => {}
+        result => return result,
+    }
+    let ServerMessage::Response { result: Some(value), .. } = response else {
+        unreachable!()
+    };
+    if !(value.get("patch").is_some() || value.get("text").is_some()) {
+        return write_message(out, &ServerMessage::response_err(id,
+            ProtocolError::new(ErrorCode::FrameTooLarge, "response exceeds frame limit")));
+    }
+    let json = serde_json::to_string(&value).map_err(FrameError::Encode)?;
+    let mut rest = json.as_str();
+    while !rest.is_empty() {
+        // JSON text only needs quotes and backslashes escaped a second time.
+        let end = rest.floor_char_boundary((MAX_FRAME_BYTES / 3).min(rest.len()));
+        let (part, tail) = rest.split_at(end);
+        let chunk = serde_json::json!({"_cob_git_part": part, "last": tail.is_empty()});
+        write_message(out, &ServerMessage::response_ok(id, chunk))?;
+        rest = tail;
+    }
     Ok(())
 }
 

@@ -39,7 +39,8 @@ use crate::runtime;
 use crate::server_backend::ServerFs;
 use crate::server_git::commit_detail_from_protocol;
 
-const REMOTE_DIFF_LIMIT: usize = 2 * 1024 * 1024;
+#[cfg(test)]
+const FORMER_DIFF_LIMIT: usize = 2 * 1024 * 1024;
 const SELECTION_SCROLL_EDGE: Pixels = px(16.0);
 const SELECTION_SCROLL_RAMP: Pixels = px(80.0);
 const SELECTION_SCROLL_MIN_STEP: Pixels = px(12.0);
@@ -225,7 +226,7 @@ fn patch_is_binary(patch: &str) -> bool {
 }
 
 fn remote_patch_document(bytes: &[u8], truncated: bool) -> DiffDocument {
-    if truncated || bytes.len() >= REMOTE_DIFF_LIMIT {
+    if truncated {
         return DiffDocument::Truncated;
     }
     if bytes.is_empty() {
@@ -1291,10 +1292,15 @@ async fn load_git_commit(fs: &Backend, revision: &str) -> Result<DiffDocument, S
 async fn read_server_comparison_file(
     fs: &ServerFs,
     path: &str,
-) -> Result<(Option<Vec<u8>>, bool), String> {
+) -> Result<Vec<u8>, String> {
     match fs.read_bytes(path).resolve().await {
-        Ok(file) => Ok((Some(file.bytes), false)),
-        Err(FsError::TooLarge(_)) => Ok((None, true)),
+        Ok(file) => Ok(file.bytes),
+        Err(FsError::TooLarge(_)) => fs
+            .download_bytes(path, None, |_, _| {})
+            .resolve()
+            .await
+            .map(|file| file.bytes)
+            .map_err(|error| comparison_read_error(path, error)),
         Err(error) => Err(comparison_read_error(path, error)),
     }
 }
@@ -1304,14 +1310,14 @@ async fn load_server_comparison(
     left_path: &str,
     right_path: &str,
 ) -> Result<Option<FileDiff>, String> {
-    let (left, left_truncated) = read_server_comparison_file(fs, left_path).await?;
-    let (right, right_truncated) = read_server_comparison_file(fs, right_path).await?;
+    let left = read_server_comparison_file(fs, left_path).await?;
+    let right = read_server_comparison_file(fs, right_path).await?;
     Ok(Some(FileDiff::compare(
         right_path,
         left_path,
-        left.as_deref(),
-        right.as_deref(),
-        left_truncated || right_truncated,
+        Some(&left),
+        Some(&right),
+        false,
     )))
 }
 
@@ -2362,6 +2368,9 @@ mod tests {
     #[test]
     fn remote_patch_documents_classify_empty_text_binary_and_truncation() {
         assert_eq!(remote_patch_document(b"", false), DiffDocument::Empty);
+        let large = "x".repeat(FORMER_DIFF_LIMIT + 1);
+        assert_eq!(remote_patch_document(large.as_bytes(), false), DiffDocument::Patch(large));
+        assert_eq!(remote_patch_document(b"partial", true), DiffDocument::Truncated);
 
         let patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n";
         assert_eq!(
@@ -2373,10 +2382,6 @@ mod tests {
         assert_eq!(
             remote_patch_document(binary.as_bytes(), false),
             DiffDocument::Binary
-        );
-        assert_eq!(
-            remote_patch_document(&vec![b'x'; REMOTE_DIFF_LIMIT], false),
-            DiffDocument::Truncated
         );
     }
 
@@ -2429,17 +2434,17 @@ mod tests {
         );
         let empty = load_git_commit(&backend, "HEAD").await.unwrap();
         assert!(matches!(empty, DiffDocument::Commit { patch, .. } if patch.is_empty()));
-        // Local IPC allows complete patches up to the frame limit.
+        // Local IPC returns the complete commit patch.
         fs::write(
             root.path().join("large.txt"),
-            "x".repeat(REMOTE_DIFF_LIMIT + 1),
+            "x".repeat(FORMER_DIFF_LIMIT + 1),
         )
         .unwrap();
         git(root.path(), &["add", "large.txt"]);
         git(root.path(), &["commit", "--quiet", "-m", "large"]);
         let large = load_git_commit(&backend, "HEAD").await.unwrap();
         assert!(
-            matches!(large, DiffDocument::Commit { patch,.. } if patch.len()>REMOTE_DIFF_LIMIT)
+            matches!(large, DiffDocument::Commit { patch,.. } if patch.len()>FORMER_DIFF_LIMIT)
         );
     }
 
@@ -2704,8 +2709,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn server_comparison_reads_bytes_and_maps_too_large_and_errors() {
-        let (fs, requests, _server) = open_server_fs(|_method, params| {
+    async fn server_comparison_downloads_large_files_and_maps_errors() {
+        let (fs, requests, _server) = open_server_fs(|method, params| {
+            match method {
+                "files.download.begin" => return Ok(serde_json::json!({
+                    "download_id":"d", "workspace_id":"ws-7", "path":"big.bin",
+                    "size":4, "mtime":1, "etag":"e", "chunk_size":4
+                })),
+                "files.download.chunk" => return Ok(serde_json::json!({
+                    "download_id":"d", "offset":0, "data":encode_file_bytes(b"big\n"), "eof":true
+                })),
+                "files.download.finish" => return Ok(serde_json::json!({"ok":true})),
+                _ => {}
+            }
             let params: FilePathParams = serde_json::from_value(params).unwrap();
             match params.path.as_str() {
                 "left.rs" => Ok(serde_json::to_value(ProtocolFileBytes {
@@ -2752,18 +2768,17 @@ mod tests {
         );
         assert_eq!(diff_document(Some(diff)), DiffDocument::Patch(patch));
 
-        let left_too_large = load_server_comparison(&fs, "big.bin", "right.rs")
+        let large_left = load_server_comparison(&fs, "big.bin", "right.rs")
             .await
             .unwrap()
             .unwrap();
-        assert!(left_too_large.truncated);
-        assert_eq!(diff_document(Some(left_too_large)), DiffDocument::Truncated);
+        assert!(matches!(diff_document(Some(large_left)), DiffDocument::Patch(_)));
 
-        let right_too_large = load_server_comparison(&fs, "left.rs", "big.bin")
+        let large_right = load_server_comparison(&fs, "left.rs", "big.bin")
             .await
             .unwrap()
             .unwrap();
-        assert!(right_too_large.truncated);
+        assert!(matches!(diff_document(Some(large_right)), DiffDocument::Patch(_)));
 
         let error = load_server_comparison(&fs, "missing.rs", "right.rs")
             .await

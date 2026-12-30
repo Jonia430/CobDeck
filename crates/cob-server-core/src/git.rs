@@ -15,7 +15,7 @@ use cob_server_protocol::{
     ErrorCode, GitBranchDeleteParams, GitBranchEntry, GitBranchParams, GitBranchesResult,
     GitCommitEntry, GitCommitParams, GitCommitResult, GitDiffParams, GitDiffResult,
     GitDiscardParams, GitFileEntry, GitLogParams, GitLogResult, GitPathsParams, GitPushParams,
-    GitShowParams, GitShowResult, GitStatusResult, MAX_PATCH_BYTES, OperationResult,
+    GitShowParams, GitShowResult, GitStatusResult, OperationResult,
 };
 use gix::bstr::{BStr, ByteSlice};
 
@@ -255,14 +255,13 @@ impl Query<'_> {
         params: GitShowParams,
     ) -> Result<GitShowResult, CoreError> {
         self.check()?;
-        let mut result = self.show_native(workspace_id, root, generation, params)?;
+        let result = self.show_native(workspace_id, root, generation, params)?;
         self.check()?;
-        (result.patch, result.truncated) = truncate_patch(result.patch);
         Ok(result)
     }
 }
 
-/// Local views share commit lookup and metadata without imposing the wire size cap.
+/// Local views share commit lookup and metadata with the server.
 pub fn show_native(
     workspace_id: &str,
     root: &Path,
@@ -298,19 +297,6 @@ impl Query<'_> {
             truncated: false,
         })
     }
-}
-
-fn truncate_patch(patch: String) -> (String, bool) {
-    if patch.len() <= MAX_PATCH_BYTES {
-        return (patch, false);
-    }
-    let mut end = MAX_PATCH_BYTES;
-    while end > 0 && !patch.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut truncated = patch;
-    truncated.truncate(end);
-    (truncated, true)
 }
 
 impl Query<'_> {
@@ -829,12 +815,10 @@ fn gix_status(
     }))
 }
 
-const GIX_FILE_LIMIT: usize = 2 * 1024 * 1024;
 const GIX_LOG_LIMIT: usize = 100;
 
 enum GixSide {
     Missing,
-    TooLarge,
     Data(Vec<u8>),
 }
 
@@ -950,14 +934,13 @@ fn gix_diff(
         gix_worktree_file(&root_canonical, &raw_path)?
     };
     query.check()?;
-    let truncated = matches!(old, GixSide::TooLarge) || matches!(new, GixSide::TooLarge);
     let old_bytes = match old {
         GixSide::Data(bytes) => Some(bytes),
-        GixSide::Missing | GixSide::TooLarge => None,
+        GixSide::Missing => None,
     };
     let new_bytes = match new {
         GixSide::Data(bytes) => Some(bytes),
-        GixSide::Missing | GixSide::TooLarge => None,
+        GixSide::Missing => None,
     };
     query.check()?;
     let file_diff = FileDiff::build(
@@ -966,7 +949,7 @@ fn gix_diff(
         params.staged,
         old_bytes.as_deref(),
         new_bytes.as_deref(),
-        truncated,
+        false,
     );
     query.check()?;
     let text = cob_git::unified_patch(&file_diff).unwrap_or_default();
@@ -1037,9 +1020,6 @@ fn gix_os_path(bytes: &[u8]) -> std::path::PathBuf {
 
 fn read_gix_blob(repo: &gix::Repository, id: gix::ObjectId) -> Result<GixSide, CoreError> {
     let mut blob = repo.find_blob(id).map_err(gix_error)?;
-    if blob.data.len() > GIX_FILE_LIMIT {
-        return Ok(GixSide::TooLarge);
-    }
     Ok(GixSide::Data(blob.take_data()))
 }
 
@@ -1091,16 +1071,10 @@ fn gix_worktree_file(root: &Path, path: &[u8]) -> Result<GixSide, CoreError> {
             format!("{} is a directory", String::from_utf8_lossy(path)),
         ));
     }
-    if metadata.len() > GIX_FILE_LIMIT as u64 {
-        return Ok(GixSide::TooLarge);
-    }
     let mut file = std::fs::File::open(&target).map_err(|e| worktree_read_error(path, e))?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.read_to_end(&mut bytes)
         .map_err(|e| worktree_read_error(path, e))?;
-    if bytes.len() > GIX_FILE_LIMIT {
-        return Ok(GixSide::TooLarge);
-    }
     Ok(GixSide::Data(bytes))
 }
 
@@ -2078,7 +2052,7 @@ mod tests {
     }
 
     #[test]
-    fn show_commit_detail_and_patch_limit() {
+    fn show_commit_detail() {
         let (_dir, path) = temp_repo();
         let shown = Query::default()
             .show(
@@ -2121,12 +2095,6 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(invalid.code, cob_server_protocol::ErrorCode::InvalidParams);
-
-        let oversized = "é".repeat(MAX_PATCH_BYTES / 2 + 16);
-        let (patch, truncated) = truncate_patch(oversized);
-        assert!(truncated);
-        assert!(patch.len() <= MAX_PATCH_BYTES);
-        assert!(std::str::from_utf8(patch.as_bytes()).is_ok());
     }
 
     #[test]
@@ -2237,7 +2205,7 @@ mod tests {
     }
 
     #[test]
-    fn gix_diff_reports_binary_and_truncated_sides() {
+    fn gix_diff_reports_binary_and_preserves_large_text() {
         let (_dir, path) = temp_repo();
         std::fs::write(path.join("tracked.txt"), b"one\0two\n").unwrap();
         let binary_params = GitDiffParams {
@@ -2254,20 +2222,20 @@ mod tests {
         assert!(binary.binary);
         assert!(binary.text.is_empty());
 
-        let large = vec![b'a'; GIX_FILE_LIMIT + 1];
+        let large = vec![b'a'; 2 * 1024 * 1024 + 1];
         std::fs::write(path.join("tracked.txt"), &large).unwrap();
-        let truncated_params = GitDiffParams {
+        let large_params = GitDiffParams {
             workspace_id: "ws-1".into(),
             path: "tracked.txt".into(),
             orig_path: None,
             staged: false,
         };
-        let truncated = gix_diff(&Query::default(), "ws-1", &path, 0, &truncated_params)
+        let large_diff = gix_diff(&Query::default(), "ws-1", &path, 0, &large_params)
             .unwrap()
-            .expect("gix truncated diff");
-        assert!(truncated.truncated);
-        assert!(!truncated.binary);
-        assert!(truncated.text.is_empty());
+            .expect("gix large diff");
+        assert!(!large_diff.truncated);
+        assert!(!large_diff.binary);
+        assert!(large_diff.text.len() > large.len());
     }
 
     #[test]

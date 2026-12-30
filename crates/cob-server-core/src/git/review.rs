@@ -18,10 +18,10 @@ pub fn stash_show(workspace_id: &str, root: &Path, generation: u64, commit: &str
     let repo = open_repo(root)?;
     let stash = repo.stash_list().map_err(CoreError::from_git)?.into_iter().find(|s| s.commit == commit)
         .ok_or_else(|| CoreError::invalid_params("stash no longer exists"))?;
-    let (patch, truncated) = truncate_patch(repo.stash_diff(commit).map_err(CoreError::from_git)?);
+    let patch = repo.stash_diff(commit).map_err(CoreError::from_git)?;
     Ok(GitShowResult {
         workspace_id: workspace_id.into(), generation, hash: stash.commit,
-        author: String::new(), date: stash.date, message: stash.name, patch, truncated,
+        author: String::new(), date: stash.date, message: stash.name, patch, truncated: false,
     })
 }
 

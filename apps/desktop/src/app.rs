@@ -7878,7 +7878,11 @@ impl DeckApp {
                     }
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_host(&host_for_click, window, cx);
+                    if collapsible {
+                        this.toggle_host_collapsed(&host_for_click, cx);
+                    } else {
+                        this.open_host(&host_for_click, window, cx);
+                    }
                 }));
             let weak = cx.entity().downgrade();
             let menu_host = host_id.clone();

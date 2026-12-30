@@ -1391,30 +1391,9 @@ impl Core {
             }
             METHOD_GIT_SHOW => {
                 let query = git::Query::new(cancel)?;
-                let complete = params
-                    .get("allow_large")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
                 let params: GitShowParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
-                    if complete {
-                        let mut result = query.show_native(
-                            &workspace.id,
-                            &workspace.root,
-                            workspace.state.generation(),
-                            params,
-                        )?;
-                        if result.patch.len() > cob_server_protocol::MAX_FRAME_BYTES / 7
-                            && serde_json::to_vec(&result).map_or(true, |bytes| {
-                                bytes.len() > cob_server_protocol::MAX_FRAME_BYTES - 1024
-                            })
-                        {
-                            result.patch.clear();
-                            result.truncated = true;
-                        }
-                        return Ok(result);
-                    }
                     query.show(
                         &workspace.id,
                         &workspace.root,

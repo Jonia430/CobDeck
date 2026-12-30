@@ -402,6 +402,9 @@ impl PendingJobs {
         let jobs = std::mem::take(&mut self.jobs);
         for job in jobs {
             match job.receiver.try_recv() {
+                Ok(Ok(value)) if job.kind == JobKind::GitQuery => {
+                    cob_server_protocol::write_git_result(out, job.id, value)?;
+                }
                 Ok(Ok(value)) => {
                     write_message(out, &ServerMessage::response_ok(job.id, value))?;
                 }

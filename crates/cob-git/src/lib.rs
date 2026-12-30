@@ -15,15 +15,10 @@ use cob_gitcmd::{GitCommand, PathPlatform};
 mod review;
 pub use review::GitWorktree;
 
-/// Largest single file the diff viewer handles. A file larger than this is
-/// reported as truncated instead of being loaded into memory; the same limit
-/// caps `git diff` text so the viewer never sees more than one such file.
-const FILE_LIMIT: usize = 2 * 1024 * 1024;
+const EXPANDED_CONTEXT_BUDGET: usize = 2 * 1024 * 1024;
 /// Lines of context shown around each change, matching Git's default.
 const CONTEXT_LINES: usize = 3;
-/// Hunk rows are not rendered past this point; the viewer shows a notice and
-/// disables per-change reversions instead.
-const MAX_DIFF_LINES: usize = 50_000;
+const HISTORY_CONTEXT_LINES: usize = 50_000;
 const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
 /// A hook, editor or network operation must never block the UI forever.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
@@ -679,10 +674,7 @@ impl FileDiff {
         diff.old_lines = old_decoded.lines;
         diff.new_lines = new_decoded.lines;
 
-        if diff.truncated
-            || diff.old_lines.len().saturating_add(diff.new_lines.len()) > MAX_DIFF_LINES
-        {
-            diff.truncated = true;
+        if diff.truncated {
             diff.old_lines.clear();
             diff.new_lines.clear();
             return diff;
@@ -731,14 +723,6 @@ impl FileDiff {
         // revert must write the original EOL/BOM back.
         self.new_exists = true;
         self.binary = false;
-        if self.old_lines.len().saturating_add(self.new_lines.len()) > MAX_DIFF_LINES {
-            // The edited buffer can still be larger than the aligned-diff
-            // budget; do not build a rows vector the view refuses to paint.
-            self.truncated = true;
-            self.rows.clear();
-            self.hunks.clear();
-            return;
-        }
         let (rows, hunks) = build_aligned_diff(&self.old_lines, &self.new_lines);
         let (additions, deletions) = count_diff_rows(&rows);
         self.additions = additions;
@@ -1134,7 +1118,6 @@ struct DecodedText {
 enum RawSide {
     Missing,
     Data(Vec<u8>),
-    TooLarge,
 }
 
 /// Decode UTF-8 text, normalising CRLF for comparison/display. Returns `None`
@@ -1854,14 +1837,13 @@ impl GitRepo {
             .map_err(|error| GitError::new(error.to_string()))?;
         let bytes = self.run_command_bytes(&command)?;
         let binary = bytes.contains(&0);
-        let truncated = bytes.len() > FILE_LIMIT;
-        let text = String::from_utf8_lossy(&bytes[..bytes.len().min(FILE_LIMIT)]).to_string();
+        let text = String::from_utf8_lossy(&bytes).to_string();
         Ok(GitDiff {
             path: path.to_string(),
             staged,
             text,
             binary,
-            truncated,
+            truncated: false,
         })
     }
 
@@ -1915,7 +1897,6 @@ impl GitRepo {
                 self.read_worktree(&raw_path)?,
             )
         };
-        let truncated = matches!(old, RawSide::TooLarge) || matches!(new, RawSide::TooLarge);
         let old_bytes = match old {
             RawSide::Data(bytes) => Some(bytes),
             _ => None,
@@ -1930,7 +1911,7 @@ impl GitRepo {
             staged,
             old_bytes.as_deref(),
             new_bytes.as_deref(),
-            truncated,
+            false,
         );
         // `git diff --raw` reports the real modes; the fallback (a new file
         // Git does not track yet) uses the worktree executable bit on POSIX.
@@ -2084,7 +2065,6 @@ impl GitRepo {
         let command = cob_gitcmd::show_file_bytes(&root, revision, path, PathPlatform::host())
             .map_err(|error| GitError::new(error.to_string()))?;
         match self.run_command_bytes(&command) {
-            Ok(bytes) if bytes.len() > FILE_LIMIT => Ok(RawSide::TooLarge),
             Ok(bytes) => Ok(RawSide::Data(bytes)),
             Err(error) if blob_side_missing(&error) => Ok(RawSide::Missing),
             Err(error) => Err(error),
@@ -2135,16 +2115,10 @@ impl GitRepo {
                 String::from_utf8_lossy(path)
             )));
         }
-        if metadata.len() > FILE_LIMIT as u64 {
-            return Ok(RawSide::TooLarge);
-        }
         let mut file = fs::File::open(&target).map_err(|error| worktree_read_error(path, error))?;
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
         file.read_to_end(&mut bytes)
             .map_err(|error| worktree_read_error(path, error))?;
-        if bytes.len() > FILE_LIMIT {
-            return Ok(RawSide::TooLarge);
-        }
         Ok(RawSide::Data(bytes))
     }
 
@@ -2615,7 +2589,7 @@ impl GitRepo {
     /// The index copy of `path`, for the editor's quick diff.
     ///
     /// `None` means the path is not in the index (untracked or ignored), is
-    /// binary, or exceeds the diff limit; the caller shows no marks then.
+    /// binary; the caller shows no marks then.
     pub fn index_text(&self, path: &str) -> Result<Option<String>, GitError> {
         let raw_path = decode_status_path(path);
         match self.read_blob(None, &raw_path)? {
@@ -2626,7 +2600,7 @@ impl GitRepo {
                 }
                 text
             })),
-            RawSide::Missing | RawSide::TooLarge => Ok(None),
+            RawSide::Missing => Ok(None),
         }
     }
 
@@ -2667,16 +2641,16 @@ impl GitRepo {
         let mut command = pinned_command(&self.root);
         command
             .arg("-c")
-            .arg(format!("diff.context={MAX_DIFF_LINES}"))
+            .arg(format!("diff.context={HISTORY_CONTEXT_LINES}"))
             .args(args);
         let child = command
             .spawn()
             .map_err(|error| GitError::io(format!("git not available: {error}")))?;
-        let output = wait_with_output_limit(child, None, COMMAND_TIMEOUT, FILE_LIMIT as u64 + 1)?;
+        let output = wait_with_output_limit(child, None, COMMAND_TIMEOUT, EXPANDED_CONTEXT_BUDGET as u64 + 1)?;
         if !output.status.success() {
             return Err(git_failure(&output));
         }
-        if output.stdout.len() > FILE_LIMIT {
+        if output.stdout.len() > EXPANDED_CONTEXT_BUDGET {
             return self.run(args);
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -4256,6 +4230,18 @@ mod tests {
 
     fn numbered(lines: usize) -> String {
         (1..=lines).map(|line| format!("line {line}\n")).collect()
+    }
+
+    #[test]
+    fn large_diff_survives_initial_load_and_edit() {
+        let old = "line\n".repeat(25_001);
+        let new = format!("{old}added\n");
+        let mut diff = FileDiff::build("a", "a", false, Some(old.as_bytes()), Some(new.as_bytes()), false);
+        assert!(!diff.truncated);
+        assert_eq!(diff.additions, 1);
+        diff.update_working_text(&format!("{new}another\n"));
+        assert!(!diff.truncated);
+        assert_eq!(diff.additions, 2);
     }
 
     #[test]
