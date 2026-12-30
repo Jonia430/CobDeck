@@ -1459,6 +1459,30 @@ mod tests {
     }
 
     #[test]
+    fn merge_preserves_malformed_bytes_and_refuses_a_failed_read() {
+        let dir = temp_dir("recover-merge");
+        let path = dir.join("workspaces.json");
+        let mut baseline = WorkspaceSet::default();
+        baseline.add_remote("/srv/original").unwrap();
+        let mut edited = baseline.clone();
+        edited.add_remote("/srv/new").unwrap();
+        fs::write(&path, [0xff, 0x00]).unwrap();
+        assert!(WorkspaceSet::load_readonly(&path).is_none());
+        assert_eq!(fs::read(&path).unwrap(), [0xff, 0x00]);
+        edited.save_merging(&path, &baseline).unwrap();
+        let backup = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|file| *file != path)
+            .unwrap();
+        assert_eq!(fs::read(backup).unwrap(), [0xff, 0x00]);
+        assert_eq!(WorkspaceSet::load(&path).unwrap().len(), 2);
+        assert!(edited.save_merging(&dir, &baseline).is_err());
+        assert!(dir.is_dir());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn save_merging_keeps_the_other_windows_edits() {
         let state_dir = temp_dir("merge");
         let path = state_dir.join("state.json");

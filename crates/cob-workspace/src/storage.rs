@@ -1,13 +1,14 @@
 //! Workspace file versions, migration reads, recovery and per-window merges.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use super::{
     STATE_VERSION, SidebarNode, Workspace, WorkspaceError, WorkspaceGroup, WorkspaceSet,
-    default_next_id, now_secs, simplify_path,
+    default_next_id, simplify_path,
 };
 
 /// A remote workspace root is an absolute POSIX path with no `..` segment.
@@ -22,80 +23,90 @@ impl WorkspaceSet {
     /// directory the SSH shell reported. Returns `None` when the file is
     /// missing or unreadable.
     pub fn load(path: &Path) -> Option<Self> {
-        Self::load_with_error_handler(path, log_broken)
+        Self::read_recovering(path).unwrap_or_else(|error| {
+            log::warn!("cannot load or preserve {}: {error}", path.display());
+            None
+        })
     }
 
     /// A migration source belongs to the old version. Even a malformed or
     /// unsupported source must remain byte-for-byte intact at its old path.
     pub fn load_readonly(path: &Path) -> Option<Self> {
-        Self::load_with_error_handler(path, |_, _| {})
+        Self::read(path).ok().flatten()
     }
 
-    fn load_with_error_handler(path: &Path, on_error: fn(&Path, &str)) -> Option<Self> {
-        let text = fs::read_to_string(path).ok()?;
-        match serde_json::from_str::<PersistedState>(&text) {
-            Ok(mut state) => {
-                // A file from a newer build may use fields this binary does
-                // not understand. Loading it would silently drop them and the
-                // next save would overwrite the user's state; preserve the
-                // file and start fresh instead.
-                if state.version > STATE_VERSION {
-                    on_error(
-                        path,
-                        &format!(
-                            "state version {} is newer than this build's {STATE_VERSION}",
-                            state.version
-                        ),
-                    );
-                    return None;
-                }
-                // Duplicate ids make two rows address the same workspace, and
-                // an empty id/root cannot be selected at all. Drop them before
-                // anything indexes the list by id.
-                let mut seen = std::collections::HashSet::new();
-                state.workspaces.retain(|workspace| {
-                    !workspace.id.is_empty()
-                        && !workspace.root.as_os_str().is_empty()
-                        && seen.insert(workspace.id.clone())
-                });
-                let max_id = state
-                    .workspaces
-                    .iter()
-                    .filter_map(|workspace| workspace.id.strip_prefix('w'))
-                    .chain(
-                        state
-                            .groups
-                            .iter()
-                            .filter_map(|group| group.id.strip_prefix('g')),
-                    )
-                    .filter_map(|suffix| suffix.parse::<u64>().ok())
-                    .max()
-                    .unwrap_or(0);
-                state.next_id = state.next_id.max(max_id + 1);
-                let mut set = Self {
-                    workspaces: state.workspaces,
-                    active_workspace: state.active_workspace,
-                    next_id: state.next_id,
-                    sidebar_order: state.sidebar_order,
-                    groups: state.groups,
-                };
-                for workspace in &mut set.workspaces {
-                    // Only local roots use OS path semantics. A remote root is
-                    // a POSIX string and must stay byte-for-byte as saved.
-                    if !workspace.remote {
-                        workspace.root = simplify_path(workspace.root.clone());
-                    }
-                }
-                set.normalize_sidebar();
-                set.sync_workspace_order();
-                set.validate_active();
-                Some(set)
+    fn read_recovering(path: &Path) -> io::Result<Option<Self>> {
+        match Self::read(path) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                let backup = cob_persist::move_aside(path)?;
+                log::warn!(
+                    "invalid workspace state ({error}), moved to {}",
+                    backup.display()
+                );
+                Ok(None)
             }
-            Err(error) => {
-                on_error(path, &error.to_string());
-                None
+            result => result,
+        }
+    }
+
+    fn read(path: &Path) -> io::Result<Option<Self>> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut state = serde_json::from_slice::<PersistedState>(&bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "malformed workspace data"))?;
+        if state.version > STATE_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "state version {} is newer than {STATE_VERSION}",
+                    state.version
+                ),
+            ));
+        }
+        // Duplicate ids make two rows address the same workspace, and
+        // an empty id/root cannot be selected at all. Drop them before
+        // anything indexes the list by id.
+        let mut seen = std::collections::HashSet::new();
+        state.workspaces.retain(|workspace| {
+            !workspace.id.is_empty()
+                && !workspace.root.as_os_str().is_empty()
+                && seen.insert(workspace.id.clone())
+        });
+        let max_id = state
+            .workspaces
+            .iter()
+            .filter_map(|workspace| workspace.id.strip_prefix('w'))
+            .chain(
+                state
+                    .groups
+                    .iter()
+                    .filter_map(|group| group.id.strip_prefix('g')),
+            )
+            .filter_map(|suffix| suffix.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        state.next_id = state.next_id.max(max_id + 1);
+        let mut set = Self {
+            workspaces: state.workspaces,
+            active_workspace: state.active_workspace,
+            next_id: state.next_id,
+            sidebar_order: state.sidebar_order,
+            groups: state.groups,
+        };
+        for workspace in &mut set.workspaces {
+            // Only local roots use OS path semantics. A remote root is
+            // a POSIX string and must stay byte-for-byte as saved.
+            if !workspace.remote {
+                workspace.root = simplify_path(workspace.root.clone());
             }
         }
+        set.normalize_sidebar();
+        set.sync_workspace_order();
+        set.validate_active();
+        Ok(Some(set))
     }
 
     /// Load a remote window's state. Remote roots are POSIX paths on the SSH
@@ -178,7 +189,16 @@ impl WorkspaceSet {
     /// added, removed or changed since then are applied, so a second window's
     /// concurrent edits survive instead of being erased by a whole-file write.
     pub fn save_merging(&self, path: &Path, baseline: &Self) -> Result<(), WorkspaceError> {
-        let disk = Self::load(path).unwrap_or_else(|| baseline.clone());
+        // Missing or successfully preserved state can fall back to the
+        // baseline. A failed read or backup must not turn into a blind write.
+        let disk = Self::read_recovering(path)
+            .map_err(|error| {
+                WorkspaceError::Io(format!(
+                    "cannot read or preserve {}: {error}",
+                    path.display()
+                ))
+            })?
+            .unwrap_or_else(|| baseline.clone());
         self.merge_onto(disk, baseline).save(path)
     }
 
@@ -324,14 +344,4 @@ struct PersistedState {
     sidebar_order: Vec<SidebarNode>,
     #[serde(default)]
     groups: Vec<WorkspaceGroup>,
-}
-
-fn log_broken(path: &Path, error: &str) {
-    let stamp = now_secs();
-    let backup = path.with_file_name(format!("state.json.broken-{stamp}"));
-    let _ = fs::rename(path, &backup);
-    log::warn!(
-        "workspace state was invalid ({error}); moved to {}",
-        backup.display()
-    );
 }
