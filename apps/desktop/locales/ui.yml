@@ -1363,9 +1363,6 @@ _version: 2
 "终端":
   en: "Terminal"
   zh-CN: "终端"
-"聊天":
-  en: "Chat"
-  zh-CN: "聊天"
 "终端字体":
   en: "Terminal font"
   zh-CN: "终端字体"

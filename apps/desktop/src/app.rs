@@ -7890,7 +7890,7 @@ impl DeckApp {
             let collapse_host = host_id.clone();
             let host_for_click = host_id.clone();
             let mut item = SidebarMenuItem::new(identity.label())
-                .icon(IconName::Globe)
+                .icon(IconName::Server)
                 .active(is_active)
                 .suffix({
                     move |_, cx| {
@@ -24442,7 +24442,7 @@ impl DeckApp {
                     .is_some_and(|(_, _, index)| *index + 1 < tab_count);
                 let rename_target = active_target.map(|(tab_id, title, _)| (tab_id, title));
                 menu.item(
-                    PopupMenuItem::new(tr("新建终端"))
+                    PopupMenuItem::new(tr("新建标签页"))
                         .icon(IconName::Plus)
                         .on_click(move |_, window, cx| {
                             let _ = new_tab.update(cx, |this, cx| this.new_tab(window, cx));
@@ -24561,16 +24561,6 @@ impl DeckApp {
                             .px_2()
                             .gap_1()
                             .child(
-                                Button::new("v1-new-chat")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(IconName::Bot).text_color(cx.theme().primary))
-                                    .tooltip(command_tooltip(Cmd::NewChat, cx))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.run_command(Cmd::NewChat, window, cx);
-                                    })),
-                            )
-                            .child(
                                 Button::new("v1-new-tab")
                                     .ghost()
                                     .small()
@@ -24604,7 +24594,7 @@ impl DeckApp {
                 };
             let show_keys = available >= prefs.ui_font_size * 26.0;
             let actions = [
-                ("v1-empty-new-tab", Cmd::NewTab, tr("新建终端")),
+                ("v1-empty-new-tab", Cmd::NewTab, tr("新建标签页")),
                 ("v1-empty-new-chat", Cmd::NewChat, tr("新建 Agent 对话")),
                 ("v1-empty-find", Cmd::FindFiles, tr("快速打开文件")),
                 (
@@ -25774,12 +25764,51 @@ impl DeckApp {
             .w_full()
             .gap_3()
             .pt_4()
-            .child(Input::new(&input))
             .children(new_tab_kind.map(|kind| {
+                let theme = cx.theme();
+                let choice = |id: &'static str, value, icon: IconName, label: String| {
+                    let active = kind == value;
+                    Radio::new(id)
+                        .accessibility_label(label.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .px_3()
+                        .py_3()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(if active { theme.primary } else { theme.border })
+                        .bg(if active {
+                            theme.primary.opacity(0.09)
+                        } else {
+                            theme.background
+                        })
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(Icon::new(icon).small().text_color(if active {
+                                    theme.primary
+                                } else {
+                                    theme.muted_foreground
+                                }))
+                                .child(Label::new(label).text_sm().font_medium()),
+                        )
+                };
                 RadioGroup::horizontal("v1-new-tab-kind")
                     .selected_index(Some(if kind == NewTabKind::Chat { 1 } else { 0 }))
-                    .child(Radio::new("v1-new-tab-kind-terminal").label(tr("终端")))
-                    .child(Radio::new("v1-new-tab-kind-chat").label(tr("聊天")))
+                    .w_full()
+                    .gap_2()
+                    .child(choice(
+                        "v1-new-tab-kind-terminal",
+                        NewTabKind::Terminal,
+                        IconName::SquareTerminal,
+                        tr("终端"),
+                    ))
+                    .child(choice(
+                        "v1-new-tab-kind-chat",
+                        NewTabKind::Chat,
+                        IconName::Bot,
+                        tr("Agent 对话"),
+                    ))
                     .on_click(cx.listener(|this, index: &usize, _window, cx| {
                         if let Some(prompt) = &mut this.prompt
                             && let PromptKind::NewTab { kind } = &mut prompt.kind
@@ -25793,6 +25822,14 @@ impl DeckApp {
                         }
                     }))
             }))
+            .when(new_tab_kind.is_some(), |card| {
+                card.child(
+                    Label::new(tr("标签名称"))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                )
+            })
+            .child(Input::new(&input))
             .children(error.map(|error| Label::new(error).text_xs().text_color(danger)))
             .child(
                 h_flex()
@@ -25806,7 +25843,11 @@ impl DeckApp {
                     .child(
                         Button::new("v1-prompt-confirm")
                             .primary()
-                            .label(tr("确定"))
+                            .label(match new_tab_kind {
+                                Some(NewTabKind::Terminal) => tr("新建终端"),
+                                Some(NewTabKind::Chat) => tr("新建 Agent 对话"),
+                                None => tr("确定"),
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_prompt(window, cx);
                             })),
