@@ -587,7 +587,7 @@ fn denied_workspace_is_retryable_without_falling_back_to_ssh(cx: &mut TestAppCon
                 assert!(!terminal.read(cx).is_plain_ssh());
                 if expected == 1 {
                     terminal
-                        .update(cx, |_, cx| cx.emit(super::PaneEvent::BackendRetryRequested));
+                        .update(cx, |_, cx| cx.emit(crate::terminal_pane::PaneEvent::BackendRetryRequested));
                 } else {
                     app.kill_all_sessions(cx);
                 }
