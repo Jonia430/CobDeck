@@ -1,8 +1,9 @@
 //! Dispatch restricted to the role negotiated on this IPC channel.
-use super::*;
+use super::{Connection, Progress};
 use cob_server_protocol::{
-    METHOD_CHAT, METHOD_HOST_STATUS, METHOD_HOST_STOP, METHOD_SERVICE_STOP, METHOD_WORKSPACE_CLOSE,
-    RuntimeRole, session_method,
+    CAPABILITY_ECHO, CAPABILITY_HEALTH, ErrorCode, METHOD_CHAT, METHOD_HOST_STATUS,
+    METHOD_HOST_STOP, METHOD_SERVICE_STOP, METHOD_WORKSPACE_CLOSE, ProtocolError, RuntimeRole,
+    ServerMessage, session_method,
 };
 
 impl Connection {

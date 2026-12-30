@@ -1,10 +1,25 @@
 mod routing;
-use crate::jobs::PendingJob;
-use cob_server_protocol::{METHOD_AGENT_DISCOVER, METHOD_FILES_FIND, METHOD_FILES_SEARCH, METHOD_GIT_STATUS, METHOD_GIT_LOG};
-use std::sync::mpsc;
+
 use super::*;
+use crate::jobs::{JobKind, PendingJob};
+use cob_server_protocol::{
+    AgentChangedEnvelope, AgentDiscoveryResult, AgentHealthDto, AgentListResult,
+    AgentRespondResult, AgentSnapshot, HealthResult, HostDirResult, HostInfoResult,
+    HostListDirsResult, METHOD_AGENT_DISCOVER, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND,
+    METHOD_AGENT_SEEN, METHOD_AGENT_SNAPSHOT, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE,
+    METHOD_FILES_FIND, METHOD_FILES_SEARCH, METHOD_GIT_LOG, METHOD_GIT_STATUS,
+    METHOD_HOST_CANONICAL_DIR, METHOD_HOST_INFO, METHOD_HOST_LIST_DIRS, METHOD_SESSION_ACK,
+    METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE, METHOD_SESSION_DETACH,
+    METHOD_SESSION_INPUT, METHOD_SESSION_LIST, METHOD_SESSION_RESIZE, METHOD_SESSION_SET_PALETTE,
+    METHOD_TERMINAL_SNAPSHOT, OperationResult, SessionAttachMode, SessionAttachResult,
+    SessionCreateParams, SessionCreateResult, SessionEventDto, SessionEventEnvelope, SessionInput,
+    SessionInputParams, SessionListResult, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA,
+    TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta, TerminalSnapshotEnvelope,
+    TerminalSnapshotResult, UnsubscribeEventsResult,
+};
 use serde_json::{Value, json};
 use std::io::Cursor;
+use std::sync::mpsc;
 
 fn config() -> ServerConfig {
     ServerConfig {
@@ -1506,15 +1521,6 @@ fn malformed_frame_reports_error_and_keeps_connection() {
     assert!(matches!(&replies[2], ServerMessage::Response { id: 1, .. }));
 }
 
-use cob_server_protocol::{
-    AgentChangedEnvelope, AgentDiscoveryResult, AgentHealthDto, AgentListResult,
-    AgentRespondResult, AgentSnapshot, HostDirResult, HostInfoResult, HostListDirsResult,
-    METHOD_HOST_CANONICAL_DIR, METHOD_HOST_INFO, METHOD_HOST_LIST_DIRS, SessionAttachMode,
-    SessionAttachResult, SessionCreateParams, SessionCreateResult, SessionEventDto, SessionEventEnvelope,
-    SessionInput, SessionListResult, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA,
-    TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta, TerminalSnapshotEnvelope,
-    TerminalSnapshotResult,
-};
 
 fn session_config() -> ServerConfig {
     ServerConfig::new().with_heartbeat_interval(Duration::from_secs(60))
